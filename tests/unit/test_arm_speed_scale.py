@@ -20,7 +20,7 @@ def test_scaled_limits_survive_reset_and_preserve_physics():
             np.testing.assert_allclose(b.base_env._arm_velocity_limits,2*a.base_env._arm_velocity_limits)
             assert b.base_env.config.hand_linear_velocity_limit==1.8
             assert b.base_env.config.hand_angular_velocity_limit==8.
-            assert b._full6_control_profile.angular_velocity_limit==2.8
+            assert b._full6_control_profile.angular_velocity_limit==8.
             assert b.base_env.config.hand_cartesian_velocity_limit_enabled
             assert b.base_env.config.gripper_finger_velocity_limit==.2
             assert b.execution_configuration()['compiled_hashes']==a.execution_configuration()['compiled_hashes']
@@ -37,7 +37,7 @@ def test_scaled_limits_survive_reset_and_preserve_physics():
 def test_profile_preserves_other_terms_and_saved_scale_restores(tmp_path):
     from panda_cable_grasp.rl.evaluate import evaluation_rl_config
     baseline=scaled_full6_profile();scaled=scaled_full6_profile(2.)
-    assert scaled==replace(baseline,linear_velocity_limit=1.8,angular_velocity_limit=2.8)
+    assert scaled==replace(baseline,linear_velocity_limit=1.8,angular_velocity_limit=8.)
     (tmp_path/'training_config.json').write_text(json.dumps({'rl_config':{'arm_velocity_limit_scale':2.}}))
     assert evaluation_rl_config(argparse.Namespace(model=tmp_path/'model.zip')).arm_velocity_limit_scale==2.
     for bad in (-1,0,True,float('nan'),float('inf')):

@@ -10,7 +10,7 @@ class Full6ControlProfile:
     linear_gain: float = 6.0
     angular_gain: float = 10.0
     linear_velocity_limit: float = 0.90
-    angular_velocity_limit: float = 1.40
+    angular_velocity_limit: float = 4.0
     damping: float = 0.04
     ready_posture_gain: float = 0.8
     target_horizon: float = 0.11
@@ -26,7 +26,7 @@ def scaled_full6_profile(scale=1.0):
         raise ValueError('arm_velocity_limit_scale must be finite and positive')
     return replace(ENHANCED6_BOUNDED_DLS_V1,
                    linear_velocity_limit=.90*scale,
-                   angular_velocity_limit=1.40*scale)
+                   angular_velocity_limit=4.0*scale)
 
 
 def configure_profile(config, profile):

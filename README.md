@@ -84,6 +84,8 @@ panda-cable-motion-diagnostics --help
 PPO 训练与评估：
 
 普通 PPO 和指定点 PPO 的新训练共用 NERO 执行默认值；奖励、任务类型和场景分别配置。
+增强控制器的末端目标角速度上限与外层执行上限均为 `4 × 速度倍率 rad/s`；
+这是末端旋转约束，各关节仍分别遵守自身的速度上限。
 复现 Panda 历史执行配置请加 `--execution-profile legacy`。续训默认从 checkpoint 旁的
 `training_config.json` 恢复执行配置，缺失信息时要求显式补齐；单项命令行参数优先。
 启动日志和配置文件记录最终执行配置及其来源，详见[默认配置规则](docs/experiments/policies/target_node_ppo_defaults.md)。
