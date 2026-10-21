@@ -40,7 +40,7 @@ def configure_profile(config, profile):
         config.arm_acceleration_limit_enabled = False
         config.hand_cartesian_velocity_limit_enabled = config.arm_velocity_limits_enabled
         config.hand_linear_velocity_limit = 0.90*config.arm_velocity_limit_scale
-        config.hand_angular_velocity_limit = 2.0*config.arm_velocity_limit_scale
+        config.hand_angular_velocity_limit = 4.0*config.arm_velocity_limit_scale
     config.controller_profile = profile
     return config
 

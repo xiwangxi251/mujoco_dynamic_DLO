@@ -106,7 +106,7 @@ def test_actuation_and_original_limits_are_preserved(enhanced):
             np.testing.assert_array_equal(getattr(env.model, attr), getattr(legacy.model, attr))
         assert not env.config.arm_acceleration_limit_enabled
         assert env.config.hand_linear_velocity_limit == .9
-        assert env.config.hand_angular_velocity_limit == 2.
+        assert env.config.hand_angular_velocity_limit == 4.
         assert env.model.opt.timestep*env.config.frame_skip == .02
         gains = env.model.actuator_gainprm.copy()
         env.configure_controller_profile(PROFILE)

@@ -19,7 +19,7 @@ def test_scaled_limits_survive_reset_and_preserve_physics():
             b.base_env.configure_controller_profile('enhanced6_bounded_dls_v1')
             np.testing.assert_allclose(b.base_env._arm_velocity_limits,2*a.base_env._arm_velocity_limits)
             assert b.base_env.config.hand_linear_velocity_limit==1.8
-            assert b.base_env.config.hand_angular_velocity_limit==4.
+            assert b.base_env.config.hand_angular_velocity_limit==8.
             assert b._full6_control_profile.angular_velocity_limit==2.8
             assert b.base_env.config.hand_cartesian_velocity_limit_enabled
             assert b.base_env.config.gripper_finger_velocity_limit==.2
