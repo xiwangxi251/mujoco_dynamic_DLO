@@ -2127,6 +2127,9 @@ def main() -> None:
             hold_reward_timer_version='strict_height_band_hold_v1',
             strict_hold_reward_version='strict_in_height_band_high_water_v1',
             session_lift_node_switch='refund old balance; new node uses its own previous-step height')
+    if not args.target_node_task and args.ordinary_reward_profile in {'legacy', 'session_height_v1'}:
+        from .cable_fraction_credit import CableFractionCredit
+        configuration['cable_lift_reward_version'] = CableFractionCredit.version
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
     )

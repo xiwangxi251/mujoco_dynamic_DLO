@@ -511,6 +511,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._episode_initial_cable_z = np.zeros(len(self.base_env.cable_ids))
         self._lift_progress_credit = None
         self._session_lift_credit = None
+        self._cable_fraction_credit = None
         self._approach_progress_credit = None
         self._secured_candidate_hold = 0.0
         self._secured_contact_loss_hold = 0.0
@@ -1755,7 +1756,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             else 0.0
         )
         self._cable_lift_credit_previous = capped_lifted_fraction
-        if revised_progress:
+        if self._cable_fraction_credit is not None:
+            cable_lift_progress = self._cable_fraction_credit.update(
+                capped_lifted_fraction, pinch_confirmed)
+        elif revised_progress:
             heights = self._lift_credit_heights()
             lift_holding = physical_pinch
             if self._ordinary_progress or self.rl_config.target_reward_profile in {"tolerance_progress_v5", "tolerance_progress_v6"}:
@@ -2144,6 +2148,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         ))
         self._lift_credit_previous = 0.0
         self._cable_lift_credit_previous = self._cable_lift_credit_high_water
+        from .cable_fraction_credit import CableFractionCredit
+        self._cable_fraction_credit = (CableFractionCredit(self._cable_lift_credit_previous)
+            if not self.rl_config.target_node_task and self.rl_config.ordinary_reward_profile
+            in {"legacy", "session_height_v1"} else None)
         from .lift_credit import HighWaterLiftCredit
         self._lift_progress_credit = (HighWaterLiftCredit(
             self._lift_credit_heights(), self._cable_lift_credit_high_water,
@@ -2389,6 +2397,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["cable_lift_credit_high_water"] = (
             self._cable_lift_credit_high_water
         )
+        if self._cable_fraction_credit is not None:
+            result["cable_lift_reward_version"] = self._cable_fraction_credit.version
         result["strict_hold_credit_high_water"] = (
             self._strict_hold_credit_high_water
         )
