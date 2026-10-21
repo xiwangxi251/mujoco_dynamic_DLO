@@ -96,7 +96,7 @@ def configure_env(env,phase,scene_family='cable_x075_v1'):
     mix=structure_for('consolidate',scene_family)[2][-1] if phase == 14 else mixes[PHASES[phase][0]]
     env.set_rollout_curriculum(phase,tuple(n for n,p in mix),tuple(p for n,p in mix),difficulties(phase,groups))
 
-def checkpoint_phase(path, gate_profile='strict', scene_family='cable_x075_v1'):
+def checkpoint_phase(path, gate_profile='fast', scene_family='cable_x075_v1'):
     """Read JSON curriculum identity before spawned workers perform their first reset."""
     if path is None:return 0
     path=Path(path)
@@ -116,7 +116,7 @@ def checkpoint_phase(path, gate_profile='strict', scene_family='cable_x075_v1'):
     return phase
 
 class RolloutMotionCurriculum(OrderedMotionCurriculum):
-    def __init__(self, output_dir, initial_phase=0, gate_profile='strict', scene_family='cable_x075_v1', **kwargs):
+    def __init__(self, output_dir, initial_phase=0, gate_profile='fast', scene_family='cable_x075_v1', **kwargs):
         self.gate_profile = gate_profile
         self.scene_family = scene_family
         groups, phases, mixes = structure_for(gate_profile, scene_family)

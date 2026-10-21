@@ -125,6 +125,7 @@ def test_checkpoint_phase_is_available_before_worker_reset(tmp_path):
 def test_callback_excludes_old_phase_episode_and_records_current_episode(tmp_path):
     c = RolloutMotionCurriculum(output_dir=tmp_path, initial_phase=1,
         stages=GROUPS, training_mixes=MIXES)
+    assert c.gate_profile == 'fast' and c.protocol == FAST_PROTOCOL
     model = SimpleNamespace(rollout_gate_state={}, get_env=lambda: SimpleNamespace(env_method=lambda *a: None),
         logger=SimpleNamespace(record=lambda *a: None))
     c.model = model

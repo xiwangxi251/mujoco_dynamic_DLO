@@ -1200,7 +1200,7 @@ def parse_args() -> argparse.Namespace:
         help='Continuous independent motion parameters with per-cell training episode gates')
     parser.add_argument('--rollout-ability-curriculum', action='store_true',
                         help='Use independent training-episode windows for ordered scene promotion; no eval environments')
-    parser.add_argument('--rollout-gate-profile', choices=('strict', 'fast', 'consolidate'), default='strict',
+    parser.add_argument('--rollout-gate-profile', choices=('strict', 'fast', 'consolidate'), default='fast',
                         help='Per-scene promotion thresholds; fast uses 40/50/40%% and one complete window')
     parser.add_argument('--schedule-total-timesteps', type=int, default=0,
                         help='Global schedule horizon; preserved in checkpoint across continuations')

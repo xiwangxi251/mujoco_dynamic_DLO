@@ -30,6 +30,7 @@ def cli(output, extra=()):
 def test_reset_uses_actual_phase_and_mastered_replay_difficulty(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', cli(tmp_path))
     args = train.parse_args()
+    assert args.rollout_gate_profile == 'fast'
     args.rollout_initial_phase = 1
     env = train.make_worker(0, args)()
     try:
@@ -53,7 +54,7 @@ def test_native_spawned_train_and_resume_without_eval(tmp_path, monkeypatch):
     # Plot rendering is separate from the training semantics checked here.
     monkeypatch.setattr(train, 'plot_training_curves', lambda *args, **kwargs: None)
     first = tmp_path / 'first'
-    monkeypatch.setattr(sys, 'argv', cli(first))
+    monkeypatch.setattr(sys, 'argv', cli(first, ['--rollout-gate-profile', 'strict']))
     train.main()
     cfg = json.loads((first / 'training_config.json').read_text())
     assert cfg['actual_eval_workers'] == 0 and not cfg['independent_evaluation_enabled']
@@ -71,7 +72,8 @@ def test_native_spawned_train_and_resume_without_eval(tmp_path, monkeypatch):
     model.save(checkpoint)
     second = tmp_path / 'second'
     # Inherit the saved global horizon; do not require the caller to re-enter it.
-    argv = cli(second, ['--resume', str(checkpoint), '--timesteps', '12', '--schedule-total-timesteps', '0'])
+    argv = cli(second, ['--resume', str(checkpoint), '--timesteps', '12', '--schedule-total-timesteps', '0',
+        '--rollout-gate-profile', 'strict'])
     monkeypatch.setattr(sys, 'argv', argv)
     train.main()
     loaded = PPO.load(second / 'final_model.zip', device='cpu')
