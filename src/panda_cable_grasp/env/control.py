@@ -37,7 +37,8 @@ def configure_profile(config, profile):
             raise ValueError("enhanced6_bounded_dls_v1 requires NERO")
         config.frame_skip = 10
         # The serialized arm switch also governs profile reconfiguration.
-        config.arm_acceleration_limit_enabled = False
+        config.arm_acceleration_limit_enabled = (
+            config.arm_velocity_limits_enabled and config.arm_acceleration_limit_enabled)
         config.hand_cartesian_velocity_limit_enabled = config.arm_velocity_limits_enabled
         config.hand_linear_velocity_limit = 0.90*config.arm_velocity_limit_scale
         config.hand_angular_velocity_limit = 4.0*config.arm_velocity_limit_scale

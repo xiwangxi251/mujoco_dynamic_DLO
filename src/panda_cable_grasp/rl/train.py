@@ -187,6 +187,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             values.update(read_rl_values(reference))
         if getattr(args, 'arm_velocity_limits', None) is not None:
             values['arm_velocity_limits_enabled'] = args.arm_velocity_limits
+        if getattr(args, 'arm_acceleration_limits', None) is not None:
+            values['arm_acceleration_limits_enabled'] = args.arm_acceleration_limits
         if getattr(args, 'arm_velocity_limit_scale', None) is not None:
             values['arm_velocity_limit_scale'] = args.arm_velocity_limit_scale
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
@@ -206,6 +208,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         values.update(explicit_rl_overrides(args))
         return RLConfig(**values)
     return RLConfig(
+        arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
         arm_velocity_limit_scale=(1.0 if getattr(args, 'arm_velocity_limit_scale', None) is None
                                   else args.arm_velocity_limit_scale),
@@ -961,6 +964,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-reward-profile", choices=("legacy", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
     parser.add_argument("--rl-config-file", type=Path,
                         help="explicit reference RLConfig JSON; preserves its non-target reward/action values")
+    parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
+                        help='override joint target acceleration limiting; omitted preserves controller defaults')
     parser.add_argument('--arm-velocity-limits', action=argparse.BooleanOptionalAction, default=None,
                         help='override saved arm speed guards; gripper speed and position bounds remain')
     parser.add_argument('--arm-velocity-limit-scale', type=float, default=None,
@@ -1949,7 +1954,8 @@ def main() -> None:
         "hold_reward_timer_version": (
             "public_success_hold_v1" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "strict_height_band_hold_v1"),
-        "arm_acceleration_limit_enabled": (rl_config_from_args(args).arm_velocity_limits_enabled and args.controller_profile == "legacy"),
+        "arm_acceleration_limit_enabled": expected_execution['env_config']['arm_acceleration_limit_enabled'],
+        "arm_joint_acceleration_limits": expected_execution['env_config']['arm_joint_acceleration_limits'],
         "arm_velocity_limits_enabled": rl_config_from_args(args).arm_velocity_limits_enabled,
         "arm_velocity_limit_scale": rl_config_from_args(args).arm_velocity_limit_scale,
         "penalty_ramp_reference_workers_requested": args.penalty_ramp_reference_workers,

@@ -53,6 +53,8 @@ class RLConfig:
     translation_delta_scale: float = 0.010
     yaw_delta_scale: float = 0.020
     arm_velocity_limits_enabled: bool = True
+    # None preserves historical controller defaults for archived checkpoints.
+    arm_acceleration_limits_enabled: bool | None = None
     arm_velocity_limit_scale: float = 1.0
     ik_damping: float = 0.05
     # Task-space IK singularity avoidance is soft: it only becomes active near
@@ -145,6 +147,8 @@ class RLConfig:
     safety_penalty_ramp_env_steps: int = 5_000
 
     def __post_init__(self) -> None:
+        if self.arm_acceleration_limits_enabled is not None and not isinstance(self.arm_acceleration_limits_enabled, bool):
+            raise ValueError("arm_acceleration_limits_enabled must be boolean or None")
         if self.ordinary_reward_profile is None:
             self.ordinary_reward_profile = "legacy" if self.target_node_task else "session_height_v1"
         if self.reward_slip is None:
@@ -473,7 +477,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # The PPO training/evaluation interface uses the shared target limiter
         # plus the configured joint acceleration limiter.
         self.base_env.config.arm_acceleration_limit_enabled = (
-            self.rl_config.arm_velocity_limits_enabled and self.base_env.config.controller_profile == "legacy")
+            self.rl_config.arm_velocity_limits_enabled
+            and (self.base_env.config.controller_profile == "legacy"
+                 if self.rl_config.arm_acceleration_limits_enabled is None
+                 else self.rl_config.arm_acceleration_limits_enabled))
         # The wrapper converts task-space actions to joint targets, while the
         # shared environment remains the final authority on robot capability.
         # Reapplying a controller must honor the serialized arm-limit switch.

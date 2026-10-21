@@ -43,6 +43,17 @@ def selected_config():
         safety_reward_enabled=True, reward_table_contact_step=-.08))
 
 
+def test_acceleration_switch_restores_and_explicit_disable_wins(tmp_path, monkeypatch):
+    saved = asdict(RLConfig(arm_acceleration_limits_enabled=True))
+    model = checkpoint(tmp_path / 'acceleration', saved)
+    args = parse(monkeypatch, model)
+    assert train.rl_config_from_args(args).arm_acceleration_limits_enabled is True
+    args = parse(monkeypatch, model, '--no-arm-acceleration-limits')
+    assert train.rl_config_from_args(args).arm_acceleration_limits_enabled is False
+    assert args.rl_config_resolution['changes']['arm_acceleration_limits_enabled'] == dict(
+        saved=True, effective=False)
+
+
 def test_full_config_matches_saved_evaluation_and_first_worker(tmp_path, monkeypatch):
     saved = selected_config()
     model = checkpoint(tmp_path / 'original', saved)
