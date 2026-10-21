@@ -179,21 +179,19 @@ def resolve_global_schedule(args, saved, starting_timesteps):
 def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
     """Build one immutable-by-convention reward/action configuration per env."""
     reference = getattr(args, "rl_config_file", None)
-    if reference is not None:
-        from dataclasses import fields
-        saved = json.loads(Path(reference).read_text(encoding="utf-8"))
-        saved = saved.get("rl_config", saved)
-        accepted = {field.name for field in fields(RLConfig)}
-        unknown = set(saved) - accepted
-        if unknown:
-            raise ValueError(f"Unknown RLConfig fields: {sorted(unknown)}")
-        values = {key: value for key, value in saved.items() if key in accepted}
+    inherited = getattr(args, '_resume_rl_config', None)
+    if reference is not None or inherited:
+        from .resume_config import read_rl_values, explicit_rl_overrides
+        values = dict(inherited or {})
+        if reference is not None:
+            values.update(read_rl_values(reference))
         if getattr(args, 'arm_velocity_limits', None) is not None:
             values['arm_velocity_limits_enabled'] = args.arm_velocity_limits
         if getattr(args, 'arm_velocity_limit_scale', None) is not None:
             values['arm_velocity_limit_scale'] = args.arm_velocity_limit_scale
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
-        if values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
+        if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
+                and (inherited is None or getattr(args, 'resume_legacy_full6', False))):
             values.update(target_node_task=True, target_node_tolerance=2,
                           target_position_reward_radius=4,
                           target_wrong_event_penalty=2., target_wrong_event_cap=8.)
@@ -205,6 +203,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         elif getattr(args, 'disable_action_workspace', False):
             values['action_workspace_path'] = None
             values['action_workspace_sha256'] = None
+        values.update(explicit_rl_overrides(args))
         return RLConfig(**values)
     return RLConfig(
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
@@ -268,9 +267,15 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
     if args.resume is not None:
         from .target_defaults import checkpoint_configuration
         saved = checkpoint_configuration(args.resume)
-        workspace = saved.get('action_workspace')
+        inherited = getattr(args, '_resume_rl_config', {})
+        if 'action_workspace_path' in inherited:
+            path = inherited['action_workspace_path']
+            workspace = ({'path': path, 'sha256': inherited.get('action_workspace_sha256')}
+                         if path else None)
+        else:
+            workspace = saved.get('action_workspace')
         if workspace is None:
-            rl_config = saved.get('rl_config', {})
+            rl_config = inherited or saved.get('rl_config', {})
             path = rl_config.get('action_workspace_path')
             digest = rl_config.get('action_workspace_sha256')
             workspace = ({'path': path, 'sha256': digest} if path and digest else None)
@@ -1241,6 +1246,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     from .target_defaults import configure_target_training_defaults
     try:
+        from .resume_config import configure_resume_rl_config
+        configure_resume_rl_config(args, sys.argv[1:])
         configure_target_training_defaults(args, sys.argv[1:])
         configure_ordinary_reward_default(args)
         from .training_defaults import configure_training_defaults
@@ -1592,11 +1599,21 @@ def parse_args() -> argparse.Namespace:
     if args.future_geometry and (args.observation_mode != 'state' or args.target_node_task
                                 or args.action_mode == 'joint_target'):
         parser.error('Future geometry requires ordinary 5-D free-action state observations')
+    from .resume_config import resolution_record
+    try:
+        args.rl_config_resolution = resolution_record(args, rl_config_from_args(args))
+    except (ValueError, OSError, TypeError) as error:
+        parser.error(str(error))
     return args
 
 
 def main() -> None:
     args = parse_args()
+    if args.rl_config_resolution is not None:
+        report = args.rl_config_resolution
+        print('resume_rl_config ' + json.dumps(dict(
+            version=report['version'], changes=report['changes'],
+            missing_fields=report['missing_fields']), ensure_ascii=False), flush=True)
     print(f"execution_source={args.execution_defaults_source} robot={args.robot} "
           f"action_mode={args.action_mode} controller={args.controller_profile} "
           f"table_guard={args.table_execution_guard} "
@@ -1885,6 +1902,7 @@ def main() -> None:
         "action_mode": args.action_mode,
         "ready_gripper_version": READY_GRIPPER_VERSION,
         "ready_action_version": READY_ACTION_VERSION,
+        "rl_config_resolution": args.rl_config_resolution,
         "observation_mode": args.observation_mode,
         "observation_interface_version": "target_node_state_v1" if args.target_node_task else "baseline_state_v1",
         "target_node_task": args.target_node_task,

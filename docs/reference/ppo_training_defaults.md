@@ -52,6 +52,16 @@ PPO 在场景的机械臂 ready 等待期内保持夹爪张开，等待结束后
 
 ## 续训
 
+续训默认继承 checkpoint 旁 `training_config.json` 内完整的 `rl_config`，
+包括速度倍率、动作幅度、奖励系数和开关。优先级为：显式命令行参数 >
+显式 `--rl-config-file` 内提供的字段 > checkpoint 的 RLConfig > 缺失字段的默认值。
+参考文件可只提供需要修改的字段；未点名的字段继续继承 checkpoint。
+启动时输出 `resume_rl_config`，列出与保存值的差异和历史配置缺失的字段，
+同一记录写入新 `training_config.json` 的 `rl_config_resolution`。
+未知字段或无效 RLConfig 会在启动 worker 前报错。旧清单缺失的参数无法还原，
+可通过参考文件补齐；奖励名称缺失时仍沿用历史续训的 legacy 回退规则。
+这里恢复的是 RL 奖励和动作参数，不会让旧代码的奖励算法随 checkpoint 一同恢复。
+
 从 checkpoint 旁的 `training_config.json` 恢复已保存的 rollout 开关、普通场景族课程
 开关、场景族、晋级profile、评估频率与worker数；显式命令行参数优先。
 旧配置没有这些字段时，不主动转换为新的训练回合课程，评估沿用历史100k/4默认值。
