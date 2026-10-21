@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 import math
 
@@ -120,6 +120,10 @@ class PolicyConfig:
     # Align the closing axis perpendicular to the current target tangent in XY.
     # Keep the grasp orientation once physical grasp confirmation is established.
     follow_target_tangent: bool = True
+    # Auto selects yaw-weighted control for NERO with enhanced6; other robot or
+    # controller combinations retain the historical full-pose controller.
+    tangent_yaw_control_mode: str | None = None
+    tangent_yaw_weight: float = 0.1
     # Default baseline observes cable nodes and robot state only. Contact truth
     # remains an explicit compatibility option for the separate expert.
     use_contact_feedback: bool = False
@@ -233,6 +237,16 @@ class PolicyConfig:
             raise ValueError("strict_vertical_gripper must be boolean")
         if not isinstance(self.follow_target_tangent, bool):
             raise ValueError("follow_target_tangent must be boolean")
+        if self.tangent_yaw_control_mode not in {
+            None, "full6", "weighted", "pose5_priority",
+        }:
+            raise ValueError("tangent_yaw_control_mode must be full6, weighted, or pose5_priority")
+        if (
+            isinstance(self.tangent_yaw_weight, bool)
+            or not math.isfinite(self.tangent_yaw_weight)
+            or not 0.0 < self.tangent_yaw_weight <= 1.0
+        ):
+            raise ValueError("tangent_yaw_weight must be in (0, 1]")
         if not isinstance(self.use_contact_feedback, bool):
             raise ValueError("use_contact_feedback must be boolean")
         if not isinstance(self.nero_post_grasp_orientation_priority, bool):
@@ -318,7 +332,17 @@ class DynamicCableGraspPolicy:
 
     def __init__(self, env: CableGraspEnv, config: PolicyConfig | None = None):
         self.env = env
-        self.config = config or PolicyConfig()
+        self.config = replace(config) if config is not None else PolicyConfig()
+        if self.config.tangent_yaw_control_mode is None:
+            env_config = getattr(env, "config", None)
+            supports_weighted_yaw = (
+                getattr(env, "robot", None) == "nero"
+                and getattr(env_config, "controller_profile", None)
+                == "enhanced6_bounded_dls_v1"
+            )
+            self.config.tangent_yaw_control_mode = (
+                "weighted" if supports_weighted_yaw else "full6"
+            )
         self.phase = Phase.SETTLE
         self.phase_start = 0.0
         self.retry_count = 0
@@ -1020,11 +1044,59 @@ class DynamicCableGraspPolicy:
         self._transition(Phase.FAILURE_OBSERVE)
         return self._ik_action(hand, self.HOLD_GRIPPER_CTRL)
 
+    def _relaxed_yaw_action(self, desired_position: np.ndarray, gripper: float) -> np.ndarray:
+        """Prioritize XYZ and gripper tilt while softly tracking tangent yaw."""
+
+        from ..env.pose_yaw_control import pose_tasks, solve_pose_yaw
+
+        actual = self.env.data.xmat[self.env.hand_id].reshape(3, 3)
+        desired = np.empty(9)
+        mujoco.mju_quat2Mat(desired, self.desired_quat)
+        primary, request, yaw_row, yaw_request, errors = pose_tasks(
+            self._task_jacobian(),
+            desired_position - self.env.hand_position,
+            actual,
+            desired.reshape(3, 3),
+            self.env.gripper_approach_axis_local,
+            self.env.gripper_closing_axis_local,
+        )
+        ranges = self.env.model.jnt_range[self.env.arm_joint_ids]
+        _, target, diagnostics = solve_pose_yaw(
+            primary,
+            request,
+            yaw_row,
+            yaw_request,
+            self.env.data.qpos[self.env.arm_qpos_adr],
+            self.env.ready_qpos[:7],
+            self.env._arm_velocity_limits,
+            ranges[:, 0],
+            ranges[:, 1],
+            self.config.tangent_yaw_control_mode,
+            self.config.tangent_yaw_weight,
+        )
+        diagnostics.update(errors)
+        self.yaw_control_diagnostics = diagnostics
+        self._full6_velocity_scale = 1.0
+        action = self.env.ready_ctrl.copy()
+        action[:7] = target
+        action[self.env.gripper_actuator_id] = gripper
+        self.last_desired = desired_position.copy()
+        return action
+
     def _ik_action(self, desired_position: np.ndarray, gripper: float) -> np.ndarray:
         """Use the selected hierarchical damped IK ordering."""
 
         model = self.env.model
         data = self.env.data
+        if self.config.tangent_yaw_control_mode != "full6":
+            if (
+                self.env.robot != "nero"
+                or self.env.config.controller_profile != "enhanced6_bounded_dls_v1"
+            ):
+                raise ValueError(
+                    "Relaxed yaw control requires NERO enhanced6_bounded_dls_v1"
+                )
+            return self._relaxed_yaw_action(desired_position, gripper)
         position_error = desired_position - self.env.hand_position
         orientation_error, _ = self._orientation_error()
         if (

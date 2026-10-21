@@ -1166,6 +1166,15 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    scripted_policy_manifest = _scripted_policy_config(args)
+    if scripted_policy_manifest.tangent_yaw_control_mode is None:
+        scripted_policy_manifest.tangent_yaw_control_mode = (
+            "weighted"
+            if getattr(args, "robot", "panda") == "nero"
+            and getattr(args, "controller_profile", "legacy")
+            == "enhanced6_bounded_dls_v1"
+            else "full6"
+        )
     git_status = _git_text("status", "--porcelain=v1")
     manifest = {
         "schema_version": 4,
@@ -1234,13 +1243,14 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                 "scenario_registry": ROOT / "src" / "panda_cable_grasp" / "scenarios" / "registry.py",
                 "motion_diagnostics": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "motion_diagnostics.py",
                 "scripted_policy": ROOT / "src" / "panda_cable_grasp" / "policies" / "scripted.py",
+                "pose_yaw_control": ROOT / "src" / "panda_cable_grasp" / "env" / "pose_yaw_control.py",
                 "failure_taxonomy": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "failure_taxonomy.py",
                 "rl_environment": ROOT / "src" / "panda_cable_grasp" / "rl" / "environment.py",
                 "diffusion_policy": ROOT / "src" / "panda_cable_grasp" / "diffusion_policy" / "runner.py",
             }.items()
         },
         "configs": {
-            "scripted_policy": asdict(_scripted_policy_config(args)),
+            "scripted_policy": asdict(scripted_policy_manifest),
             "diagnostic_arm_actuator_gain_scale": getattr(
                 args, "arm_actuator_gain_scale", 1.0,
             ),

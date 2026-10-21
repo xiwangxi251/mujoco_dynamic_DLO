@@ -10,7 +10,7 @@ from panda_cable_grasp.env.control import (
 from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig
 from panda_cable_grasp.env.kinematics import quat_error, rotation_to_quat
 from panda_cable_grasp.env.table_execution_guard import TableExecutionGuard
-from panda_cable_grasp.policies.scripted import DynamicCableGraspPolicy
+from panda_cable_grasp.policies.scripted import DynamicCableGraspPolicy, PolicyConfig
 from panda_cable_grasp.rl.environment import VerticalDownRLCableGraspEnv
 from panda_cable_grasp.dynamicvla.adapter import DynamicVLATaskSpaceAdapter
 
@@ -143,7 +143,7 @@ def test_guard_projects_only_commands_and_feedback_brakes(enhanced):
 
 def test_scripted_and_absolute_pose_adapter_use_identical_full6(enhanced):
     env = enhanced; env.reset(seed=15)
-    policy = DynamicCableGraspPolicy(env)
+    policy = DynamicCableGraspPolicy(env, PolicyConfig(tangent_yaw_control_mode="full6"))
     desired = env.hand_position + [.002, -.002, .001]
     action = policy._ik_action(desired, env.gripper_open_ctrl)
     adapter = DynamicVLATaskSpaceAdapter(env)

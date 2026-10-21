@@ -285,11 +285,17 @@ def main():
     source_files = [Path(__file__), Path(__file__).with_name('target_node_annotation.py'), ROOT/'src/panda_cable_grasp/env/environment.py',
         ROOT/'src/panda_cable_grasp/policies/scripted.py', ROOT/'src/panda_cable_grasp/scenarios/registry.py',
         ROOT/'src/panda_cable_grasp/env/control.py',
+        ROOT/'src/panda_cable_grasp/env/pose_yaw_control.py',
         ROOT/'src/panda_cable_grasp/env/workspace_geometry.py', DEFAULT_TARGET_WORKSPACE]
+    rule_config = asdict(PolicyConfig(follow_target_tangent=args.follow_target_tangent))
+    if rule_config['tangent_yaw_control_mode'] is None:
+        rule_config['tangent_yaw_control_mode'] = (
+            'weighted' if args.controller_profile == 'enhanced6_bounded_dls_v1' else 'full6'
+        )
     protocol = dict(family='cable_x075_v1', method='scripted', robot='nero', scenes=args.scenes,
         seeds=list(range(args.seed, args.seed+args.episodes)), episode_seconds=15.,
         controller_profile=args.controller_profile, table_execution_guard_enabled=args.table_guard,
-        rule_config=asdict(PolicyConfig(follow_target_tangent=args.follow_target_tangent)), bank=str(args.bank.resolve()),
+        rule_config=rule_config, bank=str(args.bank.resolve()),
         bank_sha256=digest(args.bank/'replay_src_shape_nominal_v1.npz'),
         bank_manifest=json.loads((args.bank/'replay_src_shape_nominal_v1.manifest.json').read_text()),
         source_sha256={str(p.relative_to(ROOT)): digest(p) for p in source_files},
