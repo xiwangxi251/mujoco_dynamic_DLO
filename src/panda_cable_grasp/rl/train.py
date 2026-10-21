@@ -974,10 +974,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-node-tolerance", type=int, default=2)
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
-    parser.add_argument("--timesteps", type=int, default=2_000_000)
+    parser.add_argument("--timesteps", type=int, default=20_000_000,
+                        help="additional training samples in this invocation; default: 20 million")
     parser.add_argument(
-        "--workers", type=int, default=12,
-        help="parallel MuJoCo environments; tuned for long runs on a 16 GB host",
+        "--workers", type=int, default=48,
+        help="parallel MuJoCo training environments; default: 48",
     )
     parser.add_argument(
         "--torch-threads", type=int, default=1,

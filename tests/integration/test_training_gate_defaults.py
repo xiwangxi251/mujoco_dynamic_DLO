@@ -16,6 +16,10 @@ def args(monkeypatch, extra=()):
 
 def test_bare_ordinary_run_uses_training_gates_and_no_evaluation(monkeypatch):
     a = args(monkeypatch)
+    assert a.timesteps == 20_000_000 and a.workers == 48
+    overridden = args(monkeypatch, ['--timesteps', '32', '--workers', '1'])
+    assert overridden.timesteps == 32 and overridden.workers == 1
+    assert overridden.rollout_ability_curriculum and len(overridden.training_scenario_names) == 7
     assert a.eval_freq == a.eval_workers == 0
     assert a.rollout_ability_curriculum and a.ordinary_family_curriculum and a.ordered_ability_curriculum
     assert a.rollout_gate_profile == 'fast' and a.rollout_initial_phase == 0

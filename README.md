@@ -100,7 +100,7 @@ PPO 训练与评估：
 [松脱罚分规则](docs/experiments/policies/ordinary_release_penalties_20261021.md)。
 
 ```bash
-panda-cable-rl-train --workers 12 --eval-workers 4 --timesteps 2000000 --device cpu
+panda-cable-rl-train --device cpu
 panda-cable-rl-eval --model outputs/rl/train/ppo_dlo_baseline_v4/best_model.zip --headless
 ```
 
@@ -179,6 +179,7 @@ PPO多worker训练默认采用固定配额异步采样；`--sampler sync`可恢�
 
 普通 PPO 按默认 NERO/state 配置从零训练时，默认启用 `cable_x075_v1` 七场景 rollout
 能力课程，使用训练回合数据晋级，独立评估频率和 worker 均为0；训练结束也不补跑评估。
+训练预算默认2000万步，训练worker默认48个；可用 `--timesteps` 和 `--workers` 显式覆盖。
 显式场景/课程、参考配置和续训采用各自设置，覆盖与恢复规则见[训练默认模式](docs/reference/ppo_training_defaults.md)。
 晋级配置默认使用 `fast`。通过前14阶段后进入七场景自适应
 混合训练：每50万步按近期成功率调整采样比例，每类8%～30%，单次最多变化3个百分点。
