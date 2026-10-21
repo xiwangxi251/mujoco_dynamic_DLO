@@ -1,9 +1,11 @@
 # PPO regular-sector action workspace
 
-`workspace3d_regular_sectors_20261014.json` is the default action workspace
-for fresh ordinary PPO runs using NERO, vertical-down task-space actions, and
-the `enhanced6_bounded_dls_v1` controller. This keeps requested TCP translations
-inside the measured regular-sector region before inverse kinematics.
+`workspace3d_regular_sectors_20261014.json` is the historical height-dependent
+action workspace, retained for existing checkpoints and explicit selection.
+The current fresh-run default is the uniform sector-B task boundary described
+in [PPO action workspace](../../reference/ppo_action_workspace.md).
+Selecting this historical map keeps requested TCP translations inside the
+measured regular-sector region before inverse kinematics.
 
 `workspace3d_20261010.json` remains available as the historical 131-cell map.
 Use `--action-workspace <path>` to select a specific map, or

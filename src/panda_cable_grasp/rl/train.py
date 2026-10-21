@@ -260,7 +260,7 @@ def configure_ordinary_reward_default(args: argparse.Namespace) -> None:
 
 
 def configure_action_workspace_default(args: argparse.Namespace) -> None:
-    """Choose a safe fresh-run default while preserving saved runs on resume."""
+    """Choose the fresh-run task boundary while preserving saved maps on resume."""
     if getattr(args, 'disable_action_workspace', False) or args.action_workspace is not None:
         return
     if args.resume is not None:

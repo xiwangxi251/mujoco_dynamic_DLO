@@ -1,7 +1,8 @@
-"""Measured polar workspaces constrain requested TCP motion before IK.
+"""Polar task boundaries constrain requested TCP motion before IK.
 
-Legacy maps use measured cells; optional regular maps use selected layer sectors
-with conservative transfer bands. Neither certifies unsampled poses.
+The default extrudes scene-placement sector B through the selected height range.
+Historical maps retain measured cells or height-dependent layer sectors.
+The task boundary is not a reachability certificate.
 """
 import hashlib
 import json
@@ -9,14 +10,15 @@ from pathlib import Path
 
 import numpy as np
 
-DEFAULT_ACTION_WORKSPACE = Path(__file__).with_name('workspaces') / 'workspace3d_regular_sectors_20261014.json'
-REGULAR_ACTION_WORKSPACE = DEFAULT_ACTION_WORKSPACE
+DEFAULT_ACTION_WORKSPACE = Path(__file__).with_name('workspaces') / 'workspace3d_sector_b_prism_20261021.json'
+REGULAR_ACTION_WORKSPACE = DEFAULT_ACTION_WORKSPACE.with_name('workspace3d_regular_sectors_20261014.json')
 LEGACY_ACTION_WORKSPACE = Path(__file__).with_name('workspaces') / 'workspace3d_20261010.json'
 
 
 def load_action_workspace(path, expected_sha256):
     """Resolve a saved map by content hash, including relocated bundled maps."""
-    candidates = dict.fromkeys((Path(path), DEFAULT_ACTION_WORKSPACE, LEGACY_ACTION_WORKSPACE))
+    candidates = dict.fromkeys((Path(path), DEFAULT_ACTION_WORKSPACE,
+                                REGULAR_ACTION_WORKSPACE, LEGACY_ACTION_WORKSPACE))
     for candidate in candidates:
         if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == expected_sha256:
             return ActionWorkspace(candidate)
@@ -30,7 +32,7 @@ class ActionWorkspace:
         self.sha256 = hashlib.sha256(raw).hexdigest()
         self.metadata = json.loads(raw)
         version = self.metadata['version']
-        if version not in {'measured_polar_cells_v1', 'measured_layer_sectors_v1'}:
+        if version not in {'measured_polar_cells_v1', 'measured_layer_sectors_v1', 'task_annular_sector_v1'}:
             raise ValueError('Unsupported action workspace')
         self.center = np.asarray(self.metadata['center_xy_m'], dtype=float)
         self.cells = np.asarray(self.metadata['cells_r_theta_z'], dtype=float)

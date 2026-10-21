@@ -171,6 +171,10 @@ panda_cable_grasp/
 PPO多worker训练默认采用固定配额异步采样；`--sampler sync`可恢复逐步同步。
 配额、尾批、回调及恢复约定见[PPO采样后端](docs/reference/ppo_sampling.md)。
 
+普通 PPO 新训练默认使用与场景摆放扇区 B 相同的固定截面约束：圆心(0.35,0)m、
+半径0.28～0.56m、角度−30°～70°，TCP离桌面0.005～0.20m内每个高度相同。
+该范围是粗略操作边界；续训默认保留原工作区。见[动作工作区](docs/reference/ppo_action_workspace.md)。
+
 启用 rollout 能力课程后，晋级配置默认使用 `fast`。通过前14阶段后进入七场景自适应
 混合训练：每50万步按近期成功率调整采样比例，每类8%～30%，单次最多变化3个百分点。
 `--rollout-gate-profile strict` 使用严格晋级；`consolidate` 使用快速晋级及固定比例巩固。

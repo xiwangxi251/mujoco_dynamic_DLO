@@ -1,0 +1,11 @@
+{
+  "version": "task_annular_sector_v1",
+  "center_xy_m": [0.35, 0.0],
+  "height_reference": "TCP relative to table top",
+  "cells_r_theta_z": [[0.28, 0.56, -30, 70, 0.005, 0.20]],
+  "geometry_source": "src/panda_cable_grasp/env/sector_placement.py:STATIC_SECTOR",
+  "angle_zero": "world +X, positive toward +Y",
+  "purpose": "Coarse allowed-to-attempt task boundary matching scene-placement sector B at every height",
+  "reachability": "Not a measured reachability map; IK, joint limits and execution guards handle actual motion",
+  "height_selection": "Retains the previous default TCP height range of 0.005 to 0.20 m above the table"
+}

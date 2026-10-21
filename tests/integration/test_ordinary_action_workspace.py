@@ -9,7 +9,7 @@ from panda_cable_grasp.rl.action_workspace import ActionWorkspace, DEFAULT_ACTIO
 from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 
 
-def test_measured_map_rejects_inner_and_top_failed_samples():
+def test_default_task_boundary_rejects_inner_hole_and_outside_heights():
     w = ActionWorkspace(DEFAULT_ACTION_WORKSPACE)
     assert w.contains([.35 + .36, 0., .10])
     assert not w.contains([.35 + .24, 0., .005])
