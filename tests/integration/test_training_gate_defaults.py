@@ -105,6 +105,7 @@ def test_default_spawned_training_and_resume_never_create_evaluation_workers(tmp
             train.main()
         config = json.loads((out/'training_config.json').read_text())
         assert config['ready_gripper_version'] == 'open_during_arm_ready_wait_v1'
+        assert config['ready_action_version'] == 'discard_policy_actions_during_arm_ready_wait_v1'
         assert config['actual_eval_workers'] == config['eval_freq'] == config['eval_workers'] == 0
         assert not config['independent_evaluation_enabled'] and config['rollout_ability_curriculum']
         assert config['rollout_gate_profile'] == 'fast'

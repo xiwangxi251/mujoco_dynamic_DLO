@@ -29,6 +29,7 @@ from ..scenarios.registry import ScenarioConfig, get_scenario
 
 
 READY_GRIPPER_VERSION = "open_during_arm_ready_wait_v1"
+READY_ACTION_VERSION = "discard_policy_actions_during_arm_ready_wait_v1"
 
 
 @dataclass
@@ -1065,6 +1066,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                       'geom_friction', 'geom_solref', 'geom_solimp')
         return dict(rl_config=asdict(self.rl_config), env_config=asdict(base.config),
                     ready_gripper_version=READY_GRIPPER_VERSION,
+                    ready_action_version=READY_ACTION_VERSION,
                     effective_arm_joint_velocity_limits=base._arm_velocity_limits.tolist(),
                     effective_full6_profile=asdict(self._full6_control_profile),
                     observation_shape=list(self.observation_space.shape),
@@ -1074,20 +1076,20 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     compiled_hashes={key: hashlib.sha256(getattr(self.model, key).tobytes()).hexdigest()
                                      for key in attributes})
 
-    def _ready_gripper_wait(self) -> bool:
+    def _ready_action_wait(self) -> bool:
         return bool(self.data.time < self.base_env._arm_motion_start_time())
 
     def _effective_policy_action(self, action: np.ndarray) -> np.ndarray:
-        """Ignored ready-period gripper requests carry no action penalty/history."""
+        """Discard ready-period requests before integration and reward history."""
         effective = action.copy()
-        if self._ready_gripper_wait() and effective.shape == self.action_space.shape:
-            effective[-1] = 0.0
+        if self._ready_action_wait() and effective.shape == self.action_space.shape:
+            effective[:] = 0.0
         return effective
 
     def _gripper_control(self, action_value: float) -> float:
         """Hold open through the scene's arm wait, without queuing requests."""
         previous_closed = self._gripper_closed
-        if self._ready_gripper_wait():
+        if self._ready_action_wait():
             self._gripper_closed = False
         elif action_value <= self.rl_config.gripper_close_threshold:
             self._gripper_closed = True
@@ -1105,6 +1107,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         normalized = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
         if normalized.shape != (5,):
             raise ValueError(f"Expected RL action shape (5,), got {normalized.shape}")
+        normalized = self._effective_policy_action(normalized)
 
         control_dt = float(
             self.model.opt.timestep * max(1, self.base_env.config.frame_skip)
@@ -2221,7 +2224,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     @cached_contact_reads
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
         requested_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
-        ready_gripper_open_active = self._ready_gripper_wait()
+        ready_action_wait_active = self._ready_action_wait()
         normalized_action = self._effective_policy_action(requested_action)
         mujoco_action = self._convert_action(normalized_action)
         _, _, base_success, truncated, info = self.base_env.step(mujoco_action)
@@ -2260,7 +2263,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         info["episode_steps"] = self._episode_steps
         info["mujoco_action"] = mujoco_action.copy()
         # This flag describes the executed step, including one ending at unlock.
-        info["ready_gripper_open_active"] = ready_gripper_open_active
+        info["ready_gripper_open_active"] = ready_action_wait_active
+        info["ready_action_wait_active"] = ready_action_wait_active
         info["requested_policy_action"] = requested_action.copy()
         info["effective_policy_action"] = normalized_action.copy()
         # Reward tolerance is not a failure/termination condition. A mistaken
@@ -2290,6 +2294,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     def _augment_info(self, info: dict, *, base_success: bool | None = None) -> dict:
         result = dict(info)
         result["ready_gripper_version"] = READY_GRIPPER_VERSION
+        result["ready_action_version"] = READY_ACTION_VERSION
         result['height_penalty_ramp_scale'] = self._penalty_ramp_scale('height')
         result['safety_penalty_ramp_scale'] = self._penalty_ramp_scale('safety')
         result['target_termination_version'] = 'public_success_or_original_timeout_v1'
@@ -2819,6 +2824,7 @@ class JointTargetRLCableGraspEnv(RLCableGraspEnv):
             raise ValueError(
                 f"Expected joint-target RL action shape (8,), got {normalized.shape}"
             )
+        normalized = self._effective_policy_action(normalized)
 
         control_dt = float(
             self.model.opt.timestep * max(1, self.base_env.config.frame_skip)
