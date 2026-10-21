@@ -306,15 +306,8 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
 def pointcloud_config_from_args(
     args: argparse.Namespace,
 ) -> PointCloudObservationConfig:
-    return PointCloudObservationConfig(
-        point_count=args.pointcloud_points,
-        width=args.pointcloud_width,
-        height=args.pointcloud_height,
-        camera_update_steps=args.pointcloud_update_steps,
-        sensor_delay_steps=args.pointcloud_delay_steps,
-        voxel_size_m=args.pointcloud_voxel_size,
-        render_mode=args.pointcloud_render_mode,
-    )
+    from .resume_environment import pointcloud_parameters
+    return PointCloudObservationConfig(**pointcloud_parameters(args))
 
 
 def make_configured_env(
@@ -956,7 +949,7 @@ def parse_args() -> argparse.Namespace:
                         help='Default: independently ready workers with fixed per-worker quotas; sync restores step barriers')
     from .workspace import add_workspace_arguments, WORKSPACE_SCENE_FAMILIES, ACTIVE_SCENARIO_FAMILIES, scene_family_argument
     add_workspace_arguments(parser)
-    parser.add_argument("--workspace-curriculum", action="store_true")
+    parser.add_argument("--workspace-curriculum", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--eval-replay-bank-dir", type=Path,
                         help="separate held-out replay bank; uses strict bank seed matching")
     parser.add_argument("--eval-seed-pool-size", type=int, default=0,
@@ -1048,7 +1041,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--geometric-safety",
-        action="store_true",
+        action=argparse.BooleanOptionalAction, default=False,
         help="enable the shared geometric robot-obstacle safety layer",
     )
     from .target_defaults import add_table_finger_filter_arguments
@@ -1223,8 +1216,8 @@ def parse_args() -> argparse.Namespace:
                         table_execution_guard=None)
     parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default=None,
                         help='fresh ordinary default: session_height_v1; saved configurations retain their reward profile')
-    parser.add_argument('--ordered-ability-curriculum', action='store_true')
-    parser.add_argument('--range-motion-curriculum', action='store_true',
+    parser.add_argument('--ordered-ability-curriculum', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--range-motion-curriculum', action=argparse.BooleanOptionalAction, default=False,
         help='Continuous independent motion parameters with per-cell training episode gates')
     parser.add_argument('--rollout-ability-curriculum', action=argparse.BooleanOptionalAction, default=None,
                         help='Fresh ordinary default: seven-scene training-episode promotion without independent evaluation')
@@ -1248,6 +1241,8 @@ def parse_args() -> argparse.Namespace:
     try:
         from .resume_config import configure_resume_rl_config
         configure_resume_rl_config(args, sys.argv[1:])
+        from .resume_environment import configure_resume_environment
+        configure_resume_environment(args, sys.argv[1:])
         configure_target_training_defaults(args, sys.argv[1:])
         configure_ordinary_reward_default(args)
         from .training_defaults import configure_training_defaults
@@ -1280,8 +1275,8 @@ def parse_args() -> argparse.Namespace:
     if args.workspace_scene_family:
         if not args.ordinary_family_curriculum:
             args.curriculum_stage_steps = 0
-        if args.training_scenarios or args.eval_scenarios:
-            parser.error("Workspace scene family cannot be combined with explicit scenario lists")
+        if args.training_scenarios:
+            parser.error("Workspace scene family cannot be combined with an explicit training scenario list")
         args.training_scenarios = ",".join(WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family])
     if args.action_workspace is not None:
         if args.target_node_task or args.action_mode != 'task_space_vertical_down':
@@ -1602,6 +1597,8 @@ def parse_args() -> argparse.Namespace:
     from .resume_config import resolution_record
     try:
         args.rl_config_resolution = resolution_record(args, rl_config_from_args(args))
+        from .resume_environment import finish_resume_environment
+        args.environment_config_resolution = finish_resume_environment(args)
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
     return args
@@ -1612,6 +1609,11 @@ def main() -> None:
     if args.rl_config_resolution is not None:
         report = args.rl_config_resolution
         print('resume_rl_config ' + json.dumps(dict(
+            version=report['version'], changes=report['changes'],
+            missing_fields=report['missing_fields']), ensure_ascii=False), flush=True)
+    if args.environment_config_resolution is not None:
+        report = args.environment_config_resolution
+        print('resume_environment ' + json.dumps(dict(
             version=report['version'], changes=report['changes'],
             missing_fields=report['missing_fields']), ensure_ascii=False), flush=True)
     print(f"execution_source={args.execution_defaults_source} robot={args.robot} "
@@ -1903,6 +1905,8 @@ def main() -> None:
         "ready_gripper_version": READY_GRIPPER_VERSION,
         "ready_action_version": READY_ACTION_VERSION,
         "rl_config_resolution": args.rl_config_resolution,
+        "environment_config_resolution": args.environment_config_resolution,
+        "ordered_ability_curriculum": args.ordered_ability_curriculum,
         "observation_mode": args.observation_mode,
         "observation_interface_version": "target_node_state_v1" if args.target_node_task else "baseline_state_v1",
         "target_node_task": args.target_node_task,

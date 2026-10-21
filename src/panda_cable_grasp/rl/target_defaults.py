@@ -73,11 +73,12 @@ def configure_target_training_defaults(args, argv):
             setattr(args, key, defaults[key])
     if args.target_reward_profile is None:
         args.target_reward_profile = TARGET_PPO_DEFAULTS['target_reward_profile'] if target else 'legacy'
-    if (target and args.workspace_scene_family is None
+    if (target and args.workspace_scene_family is None and not getattr(args, 'training_scenarios', None)
             and not supplied.intersection({'--training-scenarios', '--eval-scenarios',
                                             '--training-distribution', '--eval-distribution'})):
         args.workspace_scene_family = TARGET_PPO_DEFAULTS['workspace_scene_family']
     if (target and args.target_workspace is None
+            and not (resume is not None and 'target_workspace' in getattr(args, '_resume_environment_config', {}))
             and args.workspace_scene_family in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1')):
         from .workspace import DEFAULT_TARGET_WORKSPACE
         args.target_workspace = DEFAULT_TARGET_WORKSPACE
