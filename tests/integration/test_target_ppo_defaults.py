@@ -2,7 +2,8 @@ import json
 import numpy as np
 import pytest
 from unittest.mock import patch
-from panda_cable_grasp.rl.train import parse_args, make_configured_env
+from panda_cable_grasp.rl.train import parse_args, make_configured_env, rl_config_from_args
+from panda_cable_grasp.rl.environment import RLConfig
 from panda_cable_grasp.rl.evaluate import parse_args as evaluation_args
 from panda_cable_grasp.rl.workspace import WORKSPACE_SCENE_FAMILIES
 
@@ -16,6 +17,7 @@ def test_target_training_enables_validated_stack_and_new_seven_scenes_by_default
     assert args.table_execution_guard
     assert args.disable_table_finger_collision_filter
     assert args.target_reward_profile == 'tolerance_progress_v6'
+    assert args.ordinary_reward_profile == 'legacy'
     from panda_cable_grasp.rl.workspace import WorkspaceMask
     mask=WorkspaceMask(args.target_workspace)
     assert mask.manifest()['kind']=='annular_sector'
@@ -40,7 +42,24 @@ def test_non_target_training_shares_execution_defaults_without_changing_task():
     assert args.target_workspace is None
     assert args.workspace_scene_family is None
     assert args.target_reward_profile == 'legacy'
-    assert args.ordinary_reward_profile == 'legacy'
+    assert args.ordinary_reward_profile == 'session_height_v1'
+    assert RLConfig().ordinary_reward_profile == 'session_height_v1'
+    assert RLConfig(target_node_task=True).ordinary_reward_profile == 'legacy'
+
+
+@pytest.mark.parametrize('explicit,expected', [(None, 'physical_progress_v2'),
+                                              ('legacy', 'legacy'),
+                                              ('session_height_v1', 'session_height_v1')])
+def test_reference_reward_profile_is_preserved_unless_explicitly_overridden(tmp_path, explicit, expected):
+    reference = tmp_path/'reference.json'
+    reference.write_text(json.dumps({'rl_config': {'ordinary_reward_profile': 'physical_progress_v2'}}))
+    argv = ['train', '--rl-config-file', str(reference)]
+    if explicit:
+        argv += ['--ordinary-reward-profile', explicit]
+    with patch('sys.argv', argv):
+        args = parse_args()
+    assert args.ordinary_reward_profile == expected
+    assert rl_config_from_args(args).ordinary_reward_profile == expected
 
 
 @pytest.mark.parametrize('target', [False, True])
@@ -79,13 +98,15 @@ def test_resume_restores_saved_execution_with_individual_overrides(tmp_path, pro
         controller_profile=execution['controller_profile'],
         table_execution_guard_enabled=execution['table_execution_guard'],
         table_finger_collision_filter_enabled=not execution['disable_table_finger_collision_filter'],
-        rl_interface_version=version)))
+        rl_interface_version=version, ordinary_reward_profile='physical_progress_v2')))
     argv = ['train', '--resume', str(checkpoint)]
     with patch('sys.argv', argv):
         args = parse_args()
     for key, value in execution.items():
         assert getattr(args, key) == value
     assert args.execution_defaults_source == 'checkpoint'
+    assert args.ordinary_reward_profile == 'physical_progress_v2'
+    assert rl_config_from_args(args).ordinary_reward_profile == 'physical_progress_v2'
     with patch('sys.argv', argv + ['--no-table-execution-guard', '--enable-table-finger-collision-filter']):
         args = parse_args()
     assert not args.table_execution_guard and not args.disable_table_finger_collision_filter
@@ -113,6 +134,7 @@ def test_non_target_defaults_reach_physical_execution(tmp_path):
         args = parse_args()
     env = make_configured_env(args, seed=81, scenario_names=args.training_scenario_names)
     try:
+        assert env.rl_config.ordinary_reward_profile == 'session_height_v1'
         observation, _ = env.reset(seed=81)
         assert observation.shape == (99,) and env.action_space.shape == (5,)
         with patch.object(env, '_probe_table_finger_distance', side_effect=AssertionError('old filter called')):

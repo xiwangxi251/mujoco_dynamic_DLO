@@ -1,5 +1,9 @@
 # 普通 PPO 线缆抬起比例奖励结算修复
 
+普通 PPO 新训练默认使用 `session_height_v1`（配置类与命令行入口一致）。
+`--ordinary-reward-profile legacy` 可显式切回；配置文件及续训保留保存的 profile。
+指定节点任务继续使用自己的奖励配置，普通 profile 默认解析为 `legacy`。
+
 适用于普通自由选点任务的 `legacy` 和 `session_height_v1`。比例上限仍为
 `cable_lift_credit_cap=0.30`，奖励系数仍为 `reward_cable_lift_progress=3`。
 节点高度、保持、成功、滑脱等其他奖励不变。指定节点任务和

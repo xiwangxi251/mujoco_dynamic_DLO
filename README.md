@@ -88,7 +88,9 @@ PPO 训练与评估：
 `training_config.json` 恢复执行配置，缺失信息时要求显式补齐；单项命令行参数优先。
 启动日志和配置文件记录最终执行配置及其来源，详见[默认配置规则](docs/experiments/policies/target_node_ppo_defaults.md)。
 
-普通任务的 `legacy` / `session_height_v1` 会结算松脱后回落的线缆抬起比例奖励，
+普通 PPO 新训练默认使用 `session_height_v1`，可通过 `--ordinary-reward-profile legacy`
+显式选择旧方案；续训及配置文件保留保存的奖励 profile。普通任务的
+`legacy` / `session_height_v1` 会结算松脱后回落的线缆抬起比例奖励，
 并记录 `cable_lift_reward_version`，详见[比例奖励结算规则](docs/experiments/policies/cable_fraction_release_credit_20261021.md)。
 
 ```bash

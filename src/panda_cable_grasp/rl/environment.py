@@ -37,7 +37,7 @@ class RLConfig:
     target_u_min: float = 1.0 / 6.0
     target_u_max: float = 5.0 / 6.0
     target_node_tolerance: int = 2
-    ordinary_reward_profile: str = "legacy"
+    ordinary_reward_profile: str | None = None
     action_workspace_path: str | None = None
     action_workspace_sha256: str | None = None
     target_reward_profile: str = "legacy"
@@ -141,6 +141,8 @@ class RLConfig:
     safety_penalty_ramp_env_steps: int = 5_000
 
     def __post_init__(self) -> None:
+        if self.ordinary_reward_profile is None:
+            self.ordinary_reward_profile = "legacy" if self.target_node_task else "session_height_v1"
         if self.ordinary_reward_profile not in {"legacy", "physical_progress_v1", "physical_progress_v2", "session_height_v1"}:
             raise ValueError("Unknown ordinary reward profile")
         if self.ordinary_reward_profile == "session_height_v1" and not self.height_band_reward_enabled:

@@ -195,7 +195,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             values.update(target_node_task=True, target_node_tolerance=2,
                           target_position_reward_radius=4,
                           target_wrong_event_penalty=2., target_wrong_event_cap=8.)
-        if getattr(args, 'ordinary_reward_profile', 'legacy') != 'legacy':
+        if getattr(args, 'ordinary_reward_profile', None) is not None:
             values['ordinary_reward_profile'] = args.ordinary_reward_profile
         if getattr(args, 'action_workspace', None):
             values['action_workspace_path'] = str(args.action_workspace.resolve())
@@ -208,7 +208,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
         arm_velocity_limit_scale=(1.0 if getattr(args, 'arm_velocity_limit_scale', None) is None
                                   else args.arm_velocity_limit_scale),
-        ordinary_reward_profile=getattr(args, "ordinary_reward_profile", "legacy"),
+        ordinary_reward_profile=getattr(args, "ordinary_reward_profile", None),
         action_workspace_path=str(args.action_workspace.resolve()) if getattr(args, 'action_workspace', None) else None,
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
         target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
@@ -239,6 +239,24 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         singularity_safety_penalty_cap=args.singularity_safety_penalty_cap,
         safety_penalty_ramp_env_steps=args.safety_penalty_ramp_env_steps,
     )
+
+
+def configure_ordinary_reward_default(args: argparse.Namespace) -> None:
+    """Default fresh ordinary runs to session height; preserve saved choices."""
+    if args.ordinary_reward_profile is not None:
+        return
+    saved = {}
+    if args.rl_config_file is not None:
+        saved = json.loads(args.rl_config_file.read_text(encoding='utf-8'))
+    elif args.resume is not None:
+        from .target_defaults import checkpoint_configuration
+        saved = checkpoint_configuration(args.resume)
+    values = saved.get('rl_config', saved)
+    args.ordinary_reward_profile = values.get('ordinary_reward_profile',
+        saved.get('ordinary_reward_profile'))
+    if args.ordinary_reward_profile is None:
+        args.ordinary_reward_profile = ('legacy' if args.target_node_task or args.resume is not None
+                                        else 'session_height_v1')
 
 
 def configure_action_workspace_default(args: argparse.Namespace) -> None:
@@ -1195,7 +1213,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(robot=None, action_mode=None, controller_profile=None,
                         table_execution_guard=None)
-    parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default='legacy')
+    parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default=None,
+                        help='fresh ordinary default: session_height_v1; saved configurations retain their reward profile')
     parser.add_argument('--ordered-ability-curriculum', action='store_true')
     parser.add_argument('--range-motion-curriculum', action='store_true',
         help='Continuous independent motion parameters with per-cell training episode gates')
@@ -1219,6 +1238,7 @@ def parse_args() -> argparse.Namespace:
     from .target_defaults import configure_target_training_defaults
     try:
         configure_target_training_defaults(args, sys.argv[1:])
+        configure_ordinary_reward_default(args)
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
     try:

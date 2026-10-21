@@ -15,7 +15,8 @@ from panda_cable_grasp.rl.train import (
 
 class RLBaselineContractTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.env = RLCableGraspEnv(seed=17, episode_seconds=0.20)
+        self.env = RLCableGraspEnv(seed=17, episode_seconds=0.20,
+                                  rl_config=RLConfig(ordinary_reward_profile='legacy'))
 
     def tearDown(self) -> None:
         self.env.close()
@@ -509,7 +510,7 @@ class RLBaselineContractTests(unittest.TestCase):
         legacy_env = RLCableGraspEnv(
             seed=41,
             episode_seconds=0.20,
-            rl_config=RLConfig(height_band_reward_enabled=False),
+            rl_config=RLConfig(ordinary_reward_profile='legacy', height_band_reward_enabled=False),
         )
         try:
             legacy_env.reset(seed=41)
