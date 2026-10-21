@@ -177,7 +177,10 @@ PPO多worker训练默认采用固定配额异步采样；`--sampler sync`可恢�
 半径0.28～0.56m、角度−30°～70°，TCP离桌面0.005～0.20m内每个高度相同。
 该范围是粗略操作边界；续训默认保留原工作区。见[动作工作区](docs/reference/ppo_action_workspace.md)。
 
-启用 rollout 能力课程后，晋级配置默认使用 `fast`。通过前14阶段后进入七场景自适应
+普通 PPO 按默认 NERO/state 配置从零训练时，默认启用 `cable_x075_v1` 七场景 rollout
+能力课程，使用训练回合数据晋级，独立评估频率和 worker 均为0；训练结束也不补跑评估。
+显式场景/课程、参考配置和续训采用各自设置，覆盖与恢复规则见[训练默认模式](docs/reference/ppo_training_defaults.md)。
+晋级配置默认使用 `fast`。通过前14阶段后进入七场景自适应
 混合训练：每50万步按近期成功率调整采样比例，每类8%～30%，单次最多变化3个百分点。
 `--rollout-gate-profile strict` 使用严格晋级；`consolidate` 使用快速晋级及固定比例巩固。
 自适应采样及恢复约定见[采样后端](docs/reference/ppo_sampling.md)。

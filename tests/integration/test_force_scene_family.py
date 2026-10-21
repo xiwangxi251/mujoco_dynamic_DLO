@@ -57,7 +57,10 @@ def test_ordinary_curriculum_uses_only_explicit_force_family(monkeypatch, ordere
     assert {n for group in args.curriculum_stages for n in group} == names
     assert {n for mix in args.curriculum_training_mixes for n, _ in mix} == names
     if ordered:
-        groups, mixes = structure_for_family(FORCE)
+        if rollout:
+            groups, _, mixes = structure_for(args.rollout_gate_profile, FORCE)
+        else:
+            groups, mixes = structure_for_family(FORCE)
         assert args.curriculum_stages == groups
         assert args.curriculum_training_mixes == mixes
 

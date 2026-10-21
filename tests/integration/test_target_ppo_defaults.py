@@ -40,7 +40,9 @@ def test_non_target_training_shares_execution_defaults_without_changing_task():
     assert args.execution_defaults_source == 'fresh_default:nero'
     assert not args.target_node_task
     assert args.target_workspace is None
-    assert args.workspace_scene_family is None
+    assert args.workspace_scene_family == 'cable_x075_v1'
+    assert args.ordinary_family_curriculum and args.rollout_ability_curriculum
+    assert args.eval_freq == args.eval_workers == 0
     assert args.target_reward_profile == 'legacy'
     assert args.ordinary_reward_profile == 'session_height_v1'
     assert RLConfig().ordinary_reward_profile == 'session_height_v1'

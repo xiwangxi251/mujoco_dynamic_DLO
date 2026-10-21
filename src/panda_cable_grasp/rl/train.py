@@ -1189,13 +1189,13 @@ def parse_args() -> argparse.Namespace:
             "shape-only and rigid-only scenes"
         ),
     )
-    parser.add_argument("--eval-freq", type=int, default=100_000,
-                        help="environment timesteps between strict evaluations; 0 disables")
+    parser.add_argument("--eval-freq", type=int, default=None,
+                        help="ordinary default: 0 (no independent evaluation); positive enables strict evaluation")
     parser.add_argument("--eval-episodes", type=int, default=50)
     parser.add_argument("--eval-confirmation-episodes", type=int, default=50)
     parser.add_argument(
-        "--eval-workers", type=int, default=4,
-        help="parallel MuJoCo environments used only by strict evaluation",
+        "--eval-workers", type=int, default=None,
+        help="default: 0 when evaluation is off, 4 when enabled; resume inherits saved value",
     )
     parser.add_argument("--eval-seed", type=int, default=20270804)
     parser.add_argument("--device", default="cpu", help="cpu, cuda or auto")
@@ -1218,8 +1218,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--ordered-ability-curriculum', action='store_true')
     parser.add_argument('--range-motion-curriculum', action='store_true',
         help='Continuous independent motion parameters with per-cell training episode gates')
-    parser.add_argument('--rollout-ability-curriculum', action='store_true',
-                        help='Use independent training-episode windows for ordered scene promotion; no eval environments')
+    parser.add_argument('--rollout-ability-curriculum', action=argparse.BooleanOptionalAction, default=None,
+                        help='Fresh ordinary default: seven-scene training-episode promotion without independent evaluation')
     parser.add_argument('--rollout-gate-profile', choices=('strict', 'fast', 'consolidate'), default='fast',
                         help='Per-scene promotion thresholds; fast uses 40/50/40%% and one complete window')
     parser.add_argument('--schedule-total-timesteps', type=int, default=0,
@@ -1233,12 +1233,15 @@ def parse_args() -> argparse.Namespace:
         '--disable-action-workspace', action='store_true',
         help='Disable the default measured TCP execution map for a fresh compatible PPO run',
     )
-    parser.add_argument('--ordinary-family-curriculum', action='store_true', help='Map ordinary L1 curriculum to the selected placement family')
+    parser.add_argument('--ordinary-family-curriculum', action=argparse.BooleanOptionalAction, default=None,
+                        help='Map ordinary L1 curriculum to the selected placement family; enabled by default rollout course')
     args = parser.parse_args()
     from .target_defaults import configure_target_training_defaults
     try:
         configure_target_training_defaults(args, sys.argv[1:])
         configure_ordinary_reward_default(args)
+        from .training_defaults import configure_training_defaults
+        configure_training_defaults(args, sys.argv[1:])
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
     try:
@@ -1602,12 +1605,8 @@ def main() -> None:
     set_random_seed(args.seed)
     target_kl = args.target_kl if args.target_kl > 0.0 else None
 
-    # 启动大批量训练前先检查一次Gymnasium API、shape和数据类型。
-    check_candidate = make_configured_env(
-        args,
-        seed=args.seed,
-        scenario_names=args.training_scenario_names,
-    )
+    # Validate the same initial scene/difficulty setup used by training workers.
+    check_candidate = make_worker(0, args)()
     check_env(check_candidate, warn=True)
     expected_execution = check_candidate.unwrapped.execution_configuration()
     check_candidate.close()
