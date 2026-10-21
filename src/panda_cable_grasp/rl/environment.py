@@ -28,6 +28,9 @@ from ..env.kinematics import quat_error, rotation_to_quat
 from ..scenarios.registry import ScenarioConfig, get_scenario
 
 
+READY_GRIPPER_VERSION = "open_during_arm_ready_wait_v1"
+
+
 @dataclass
 class RLConfig:
     """RL接口参数，不改变底层线缆物理。"""
@@ -1061,6 +1064,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                       'actuator_ctrlrange', 'jnt_range', 'body_mass', 'body_inertia',
                       'geom_friction', 'geom_solref', 'geom_solimp')
         return dict(rl_config=asdict(self.rl_config), env_config=asdict(base.config),
+                    ready_gripper_version=READY_GRIPPER_VERSION,
                     effective_arm_joint_velocity_limits=base._arm_velocity_limits.tolist(),
                     effective_full6_profile=asdict(self._full6_control_profile),
                     observation_shape=list(self.observation_space.shape),
@@ -1069,6 +1073,32 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     arm_start_seconds=float(base._arm_motion_start_time()),
                     compiled_hashes={key: hashlib.sha256(getattr(self.model, key).tobytes()).hexdigest()
                                      for key in attributes})
+
+    def _ready_gripper_wait(self) -> bool:
+        return bool(self.data.time < self.base_env._arm_motion_start_time())
+
+    def _effective_policy_action(self, action: np.ndarray) -> np.ndarray:
+        """Ignored ready-period gripper requests carry no action penalty/history."""
+        effective = action.copy()
+        if self._ready_gripper_wait() and effective.shape == self.action_space.shape:
+            effective[-1] = 0.0
+        return effective
+
+    def _gripper_control(self, action_value: float) -> float:
+        """Hold open through the scene's arm wait, without queuing requests."""
+        previous_closed = self._gripper_closed
+        if self._ready_gripper_wait():
+            self._gripper_closed = False
+        elif action_value <= self.rl_config.gripper_close_threshold:
+            self._gripper_closed = True
+        elif action_value >= self.rl_config.gripper_open_threshold:
+            self._gripper_closed = False
+        self._gripper_switch_event = self._gripper_closed != previous_closed
+        self._gripper_switch_count += int(self._gripper_switch_event)
+        limits = self.model.actuator_ctrlrange[self.base_env.gripper_actuator_id]
+        return float(np.clip(
+            self.rl_config.gripper_closed_ctrl if self._gripper_closed
+            else self.base_env.gripper_open_ctrl, limits[0], limits[1]))
 
     def _convert_action(self, action: np.ndarray) -> np.ndarray:
         """Map a 5-D base-frame delta action to a velocity-safe joint target."""
@@ -1143,20 +1173,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._last_ik_singularity_target_clipped = False
             mujoco_action = np.empty(8)
             mujoco_action[:7] = target_qpos
-            previous_gripper_closed = self._gripper_closed
-            if normalized[4] <= self.rl_config.gripper_close_threshold:
-                self._gripper_closed = True
-            elif normalized[4] >= self.rl_config.gripper_open_threshold:
-                self._gripper_closed = False
-            self._gripper_switch_event = bool(
-                self._gripper_closed != previous_gripper_closed
-            )
-            self._gripper_switch_count += int(self._gripper_switch_event)
-            mujoco_action[self.base_env.gripper_actuator_id] = (
-                self.rl_config.gripper_closed_ctrl
-                if self._gripper_closed
-                else self.base_env.gripper_open_ctrl
-            )
+            mujoco_action[self.base_env.gripper_actuator_id] = self._gripper_control(normalized[4])
             return mujoco_action
         twist = np.concatenate((linear_velocity, angular_velocity))
         _, _, singularity_severity, damping, singularity_active = (
@@ -1198,25 +1215,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             target_qpos, joint_range[:, 0], joint_range[:, 1]
         )
 
-        previous_gripper_closed = self._gripper_closed
-        if normalized[4] <= self.rl_config.gripper_close_threshold:
-            self._gripper_closed = True
-        elif normalized[4] >= self.rl_config.gripper_open_threshold:
-            self._gripper_closed = False
-        self._gripper_switch_event = bool(
-            self._gripper_closed != previous_gripper_closed
-        )
-        self._gripper_switch_count += int(self._gripper_switch_event)
-        gripper_range = self.model.actuator_ctrlrange[
-            self.base_env.gripper_actuator_id
-        ]
-        closed_ctrl = float(np.clip(
-            self.rl_config.gripper_closed_ctrl,
-            gripper_range[0], gripper_range[1],
-        ))
-        mujoco_action[self.base_env.gripper_actuator_id] = (
-            closed_ctrl if self._gripper_closed else float(gripper_range[1])
-        )
+        mujoco_action[self.base_env.gripper_actuator_id] = self._gripper_control(normalized[4])
         return mujoco_action
 
     @staticmethod
@@ -2221,7 +2220,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     @cached_contact_reads
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
-        normalized_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+        requested_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+        ready_gripper_open_active = self._ready_gripper_wait()
+        normalized_action = self._effective_policy_action(requested_action)
         mujoco_action = self._convert_action(normalized_action)
         _, _, base_success, truncated, info = self.base_env.step(mujoco_action)
         self._total_env_steps += 1
@@ -2258,6 +2259,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         info["episode_return"] = self._episode_return
         info["episode_steps"] = self._episode_steps
         info["mujoco_action"] = mujoco_action.copy()
+        # This flag describes the executed step, including one ending at unlock.
+        info["ready_gripper_open_active"] = ready_gripper_open_active
+        info["requested_policy_action"] = requested_action.copy()
+        info["effective_policy_action"] = normalized_action.copy()
         # Reward tolerance is not a failure/termination condition. A mistaken
         # first pinch may be released and corrected within the original limit.
         return self._observation(), reward, bool(task_success), bool(truncated), info
@@ -2284,6 +2289,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _augment_info(self, info: dict, *, base_success: bool | None = None) -> dict:
         result = dict(info)
+        result["ready_gripper_version"] = READY_GRIPPER_VERSION
         result['height_penalty_ramp_scale'] = self._penalty_ramp_scale('height')
         result['safety_penalty_ramp_scale'] = self._penalty_ramp_scale('safety')
         result['target_termination_version'] = 'public_success_or_original_timeout_v1'
@@ -2829,26 +2835,7 @@ class JointTargetRLCableGraspEnv(RLCableGraspEnv):
         mujoco_action = np.empty(8, dtype=float)
         mujoco_action[:7] = target_qpos
 
-        previous_gripper_closed = self._gripper_closed
-        if normalized[7] <= self.rl_config.gripper_close_threshold:
-            self._gripper_closed = True
-        elif normalized[7] >= self.rl_config.gripper_open_threshold:
-            self._gripper_closed = False
-        self._gripper_switch_event = bool(
-            self._gripper_closed != previous_gripper_closed
-        )
-        self._gripper_switch_count += int(self._gripper_switch_event)
-        gripper_range = self.model.actuator_ctrlrange[
-            self.base_env.gripper_actuator_id
-        ]
-        closed_ctrl = float(np.clip(
-            self.rl_config.gripper_closed_ctrl,
-            gripper_range[0],
-            gripper_range[1],
-        ))
-        mujoco_action[self.base_env.gripper_actuator_id] = (
-            closed_ctrl if self._gripper_closed else float(gripper_range[1])
-        )
+        mujoco_action[self.base_env.gripper_actuator_id] = self._gripper_control(normalized[7])
         self._last_ik_velocity_scale = 1.0
         self._last_commanded_world_translation[:] = 0.0
         return mujoco_action

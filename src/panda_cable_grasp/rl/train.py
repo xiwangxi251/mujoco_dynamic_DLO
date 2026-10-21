@@ -27,6 +27,7 @@ from ..scenarios.registry import list_scenario_names
 from ..env.environment import ROBOT_SPECS
 from ..paths import output_path
 from .environment import (
+    READY_GRIPPER_VERSION,
     RLCableGraspEnv,
     RLConfig,
     action_interface_version,
@@ -1881,6 +1882,7 @@ def main() -> None:
         "robot": args.robot,
         "rl_interface_version": action_interface_version(args.action_mode),
         "action_mode": args.action_mode,
+        "ready_gripper_version": READY_GRIPPER_VERSION,
         "observation_mode": args.observation_mode,
         "observation_interface_version": "target_node_state_v1" if args.target_node_task else "baseline_state_v1",
         "target_node_task": args.target_node_task,

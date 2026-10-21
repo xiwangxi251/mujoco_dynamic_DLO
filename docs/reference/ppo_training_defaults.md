@@ -22,6 +22,18 @@ fast 前14阶段门槛、窗口及回放规则不变，第15阶段仍按成功�
 启动前 Gymnasium 检查使用与训练 worker 相同的初始课程配置，避免在检查阶段随机
 切到尚未开始的课程。七场景后续需要原有 motion bank；本次不生成、替换或下载库。
 
+## Ready 等待期夹爪
+
+PPO 在场景的机械臂 ready 等待期内保持夹爪张开，等待结束后恢复策略的夹爪控制。
+七类默认场景的等待时长为 0.82 秒；没有等待的场景立即响应策略，不额外增加延迟。
+等待期的夹爪请求被丢弃，不排队、不计切换或提前闭合惩罚，动作正则项也忽略这一维。
+其它动作维、线缆运动、回合计时和奖励项保持原有逻辑。
+训练及评估共用此行为，包含普通、速度和未来观测 PPO；旧权重也会使用新执行规则。
+`training_config.json`、执行配置及回合 info 记录
+`ready_gripper_version=open_during_arm_ready_wait_v1`；每步 info 另记
+`ready_gripper_open_active`、`requested_policy_action` 与 `effective_policy_action`。
+该修改不回写历史训练或评估结果；新评估需标明执行版本。
+
 ## 显式覆盖
 
 - `--no-rollout-ability-curriculum` 可关闭自动训练回合课程，不自动改选七场景。
