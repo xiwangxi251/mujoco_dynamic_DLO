@@ -117,7 +117,7 @@ class RLConfig:
     reward_cable_lift_progress: float = 3.0
     reward_strict_hold_progress: float = 2.0
     reward_success: float = 25.0
-    reward_slip: float = -3.0
+    reward_slip: float | None = None
     reward_active_open_after_secured: float = -8.0
     reward_gripper_switch: float = -0.02
     reward_time_step: float = -0.0005
@@ -143,6 +143,9 @@ class RLConfig:
     def __post_init__(self) -> None:
         if self.ordinary_reward_profile is None:
             self.ordinary_reward_profile = "legacy" if self.target_node_task else "session_height_v1"
+        if self.reward_slip is None:
+            self.reward_slip = (0.0 if not self.target_node_task
+                                and self.ordinary_reward_profile == "session_height_v1" else -3.0)
         if self.ordinary_reward_profile not in {"legacy", "physical_progress_v1", "physical_progress_v2", "session_height_v1"}:
             raise ValueError("Unknown ordinary reward profile")
         if self.ordinary_reward_profile == "session_height_v1" and not self.height_band_reward_enabled:
@@ -1799,15 +1802,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         stall_reward, failed_unloaded_reward = self._update_pinch_session(
             action, grasp_status
         )
-        # 多次重抓/断开仍完整计入诊断。外力滑脱与歧义张爪共用一次较轻惩罚；
-        # 明确主动张爪另有一次较重惩罚，避免先制造低成本滑脱后免费张爪。
+        # 多次重抓/断开仍完整计入诊断。零系数不记为已处罚；
+        # 明确主动张爪独立结算，不能被先前滑脱免除。
         penalize_active_open = bool(
             active_open and not self._active_open_penalty_applied
             and penalty_target_match
         )
         penalize_contact_loss = bool(
             (physical_slip or ambiguous_release) and not self._contact_loss_penalty_applied
-            and penalty_target_match
+            and penalty_target_match and self.rl_config.reward_slip != 0.0
         )
         if penalize_active_open:
             self._active_open_penalty_applied = True

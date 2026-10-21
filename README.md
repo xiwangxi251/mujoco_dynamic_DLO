@@ -94,6 +94,8 @@ PPO 训练与评估：
 并记录 `cable_lift_reward_version`，详见[比例奖励结算规则](docs/experiments/policies/cable_fraction_release_credit_20261021.md)。
 `session_height_v1` 的接近、对齐奖励也在夹持和松脱期间连续结算，详见
 [接近与对齐结算规则](docs/experiments/policies/ordinary_continuous_approach_20261021.md)。
+该默认方案的物理滑脱及歧义断开不再额外扣 3 分，明确主动开爪的 −8 保留，详见
+[松脱罚分规则](docs/experiments/policies/ordinary_release_penalties_20261021.md)。
 
 ```bash
 panda-cable-rl-train --workers 12 --eval-workers 4 --timesteps 2000000 --device cpu
