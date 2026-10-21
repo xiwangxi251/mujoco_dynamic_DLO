@@ -182,14 +182,15 @@ def test_passing_checkpoint_enters_consolidation_before_first_reset(tmp_path):
     state=dict(version=FAST_PROTOCOL['version'],phase=13,windows=dict(consecutive=18))
     with zipfile.ZipFile(p,'w') as z:z.writestr('data',json.dumps(dict(rollout_gate_state=state)))
     assert checkpoint_phase(p,'consolidate') == 14
-    assert checkpoint_phase(p,'fast') == 13
+    assert checkpoint_phase(p,'fast') == 14
     state['windows']['consecutive']=0
     with zipfile.ZipFile(p,'w') as z:z.writestr('data',json.dumps(dict(rollout_gate_state=state)))
     assert checkpoint_phase(p,'consolidate') == 13
 
 
-def test_terminal_stage_tracks_every_scene_without_further_promotion(tmp_path):
-    c=RolloutMotionCurriculum(output_dir=tmp_path,gate_profile='consolidate')
+@pytest.mark.parametrize('profile', ['fast', 'consolidate'])
+def test_terminal_stage_tracks_every_scene_without_further_promotion(tmp_path, profile):
+    c=RolloutMotionCurriculum(output_dir=tmp_path,gate_profile=profile)
     model=SimpleNamespace(rollout_gate_state=dict(version=FAST_PROTOCOL['version'],phase=13,
         windows=dict(consecutive=18),episode_counter=2000),
         get_env=lambda:SimpleNamespace(env_method=lambda *a:None),logger=SimpleNamespace(record=lambda *a:None))
@@ -202,5 +203,5 @@ def test_terminal_stage_tracks_every_scene_without_further_promotion(tmp_path):
         c._on_rollout_end()
         record=json.loads((tmp_path/'rollout_gate_rounds.jsonl').read_text())
         assert record['passed'] and not record['promote'] and record['next_phase']==14
-        assert model.rollout_gate_state['version']==CONSOLIDATION_PROTOCOL['version']
+        assert model.rollout_gate_state['version']==c.protocol['version']
     finally:c._on_training_end()

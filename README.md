@@ -162,8 +162,10 @@ panda_cable_grasp/
 PPO多worker训练默认采用固定配额异步采样；`--sampler sync`可恢复逐步同步。
 配额、尾批、回调及恢复约定见[PPO采样后端](docs/reference/ppo_sampling.md)。
 
-启用 rollout 能力课程后，晋级配置默认使用 `fast`；可用 `--rollout-gate-profile strict`
-选择严格晋级，或用 `consolidate` 在快速晋级后加入七场景巩固阶段。
+启用 rollout 能力课程后，晋级配置默认使用 `fast`。通过前14阶段后进入七场景自适应
+混合训练：每50万步按近期成功率调整采样比例，每类8%～30%，单次最多变化3个百分点。
+`--rollout-gate-profile strict` 使用严格晋级；`consolidate` 使用快速晋级及固定比例巩固。
+自适应采样及恢复约定见[采样后端](docs/reference/ppo_sampling.md)。
 仿真特权未来轨迹可用`--future-geometry`显式开启，默认关闭；
 协议与checkpoint约定见[可选未来观测](docs/reference/ppo_future_geometry.md)。
 

@@ -363,7 +363,8 @@ def make_worker(rank: int, args: argparse.Namespace):
                     configure_env(env,args.rollout_initial_phase,args.range_initial_state.get('evidence'))
                 else:
                     from .rollout_curriculum import configure_env
-                    configure_env(env, args.rollout_initial_phase, args.workspace_scene_family)
+                    configure_env(env, args.rollout_initial_phase, args.workspace_scene_family,
+                                  getattr(args, 'rollout_initial_sampling', None))
                 return env
             initial_mix = args.curriculum_training_mixes[0]
             env.set_training_scenario_distribution(
@@ -1532,8 +1533,10 @@ def parse_args() -> argparse.Namespace:
             args.range_initial_state=checkpoint_state(args.resume)
             args.rollout_initial_phase=args.range_initial_state.get('phase',0)
         else:
-            from .rollout_curriculum import checkpoint_phase
+            from .rollout_curriculum import checkpoint_phase, checkpoint_terminal_sampling
             args.rollout_initial_phase = checkpoint_phase(args.resume, args.rollout_gate_profile, args.workspace_scene_family)
+            args.rollout_initial_sampling = checkpoint_terminal_sampling(
+                args.resume, args.rollout_gate_profile, args.workspace_scene_family)
     if not rl_config_from_args(args).arm_velocity_limits_enabled:
         if (args.robot, args.controller_profile, args.action_mode) != (
                 'nero', 'enhanced6_bounded_dls_v1', 'task_space_vertical_down'):
