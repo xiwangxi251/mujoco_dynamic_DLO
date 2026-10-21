@@ -92,6 +92,8 @@ PPO 训练与评估：
 显式选择旧方案；续训及配置文件保留保存的奖励 profile。普通任务的
 `legacy` / `session_height_v1` 会结算松脱后回落的线缆抬起比例奖励，
 并记录 `cable_lift_reward_version`，详见[比例奖励结算规则](docs/experiments/policies/cable_fraction_release_credit_20261021.md)。
+`session_height_v1` 的接近、对齐奖励也在夹持和松脱期间连续结算，详见
+[接近与对齐结算规则](docs/experiments/policies/ordinary_continuous_approach_20261021.md)。
 
 ```bash
 panda-cable-rl-train --workers 12 --eval-workers 4 --timesteps 2000000 --device cpu

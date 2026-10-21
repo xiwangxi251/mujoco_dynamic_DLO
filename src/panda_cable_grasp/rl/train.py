@@ -1896,7 +1896,9 @@ def main() -> None:
             else "episode_high_water_unbounded_debit_v2" if args.target_reward_profile == "tolerance_progress_v2"
             else "legacy"
         ),
-        "approach_progress_accounting_version": ("episode_credit_bounded_debit_v1" if args.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} else "legacy_phase_gated"),
+        "approach_progress_accounting_version": (
+            "continuous_geometric_potential_v1" if not args.target_node_task and args.ordinary_reward_profile == "session_height_v1"
+            else "episode_credit_bounded_debit_v1" if args.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} else "legacy_phase_gated"),
         "lift_reward_holding_version": (
             "confirmed_distance_contact_grace_v3_no_aperture" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "current_bilateral_distance_v2_no_aperture" if args.target_reward_profile == "tolerance_progress_v5"

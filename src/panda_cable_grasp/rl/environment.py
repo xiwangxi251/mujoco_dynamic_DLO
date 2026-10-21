@@ -1539,7 +1539,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.rl_config.ordinary_reward_profile == "session_height_v1":
             height_pinched = self._current_lift_reward_holding(grasp_status)
         pregrasp = not physical_pinch
-        progress = self._previous_distance - distance if pregrasp else 0.0
+        # Session-height shaping follows geometry through holding and release.
+        # Continuous deltas settle retreats without introducing a credit cap.
+        approach_eligible = pregrasp or self._continuous_approach_rewards
+        progress = self._previous_distance - distance if approach_eligible else 0.0
         previous_distance = self._previous_distance
         self._previous_distance = distance
 
@@ -1547,14 +1550,14 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             distance, tangent
         )
         previous_alignment_potential = self._previous_alignment_potential
-        if pregrasp and self._previous_alignment_potential is not None:
+        if approach_eligible and self._previous_alignment_potential is not None:
             alignment_progress = (
                 alignment_potential - self._previous_alignment_potential
             )
         else:
             alignment_progress = 0.0
         self._previous_alignment_potential = (
-            alignment_potential if pregrasp else None
+            alignment_potential if approach_eligible else None
         )
         if self.rl_config.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
             from .approach_credit import ApproachProgressCredit
@@ -1905,6 +1908,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.goal is not None:
             self.goal.finish_reward(components, grasp_status)
         return float(sum(components.values())), components
+
+    @property
+    def _continuous_approach_rewards(self):
+        return (not self.rl_config.target_node_task
+                and self.rl_config.ordinary_reward_profile == "session_height_v1")
 
     @property
     def _ordinary_progress(self):
@@ -2399,6 +2407,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["cable_lift_credit_high_water"] = (
             self._cable_lift_credit_high_water
         )
+        if self._continuous_approach_rewards:
+            result["approach_progress_accounting_version"] = "continuous_geometric_potential_v1"
         if self._cable_fraction_credit is not None:
             result["cable_lift_reward_version"] = self._cable_fraction_credit.version
         result["strict_hold_credit_high_water"] = (
