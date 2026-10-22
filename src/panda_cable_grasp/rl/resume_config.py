@@ -10,6 +10,7 @@ from .target_defaults import checkpoint_configuration
 # Most RL fields use the same name in argparse. These switches use a different
 # name or polarity; argparse defaults must never override a saved value.
 ARGUMENTS = {
+    'ik_acceleration_constraints_enabled': ('ik_acceleration_constraints', False),
     'arm_acceleration_limits_enabled': ('arm_acceleration_limits', False),
     'arm_velocity_limits_enabled': ('arm_velocity_limits', False),
     'singularity_avoidance_enabled': ('disable_singularity_avoidance', True),

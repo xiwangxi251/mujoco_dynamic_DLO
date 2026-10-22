@@ -6,6 +6,12 @@ PPO 强化学习、特权专家数据采集、DynamicVLA 和视觉 Diffusion Pol
 PPO 新训练默认 NERO、垂直向下动作、增强控制器及碰桌执行保护。NERO
 使用仓库内 `assets/mujoco/nero/` 的 AgileX 官方模型和网格资源。
 
+PPO 的“加速度约束纳入 IK 求解”是独立选项，**默认关闭**。训练或回放可用
+`--ik-acceleration-constraints` 开启，用 `--no-ik-acceleration-constraints` 显式关闭；
+需要增强控制器和已开启的关节目标加速度限制。该开关写入 `rl_config`，续训、回放恢复
+保存值，旧配置缺少该字段时保持关闭。它不改变原有 `--arm-acceleration-limits`
+的默认设置或数值；关闭时沿用原来的 IK 后限幅路径。旧权重切换此选项可能需要重新适应。
+
 ## 快速开始
 
 推荐使用 Python 3.10+。在仓库根目录安装：

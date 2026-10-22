@@ -203,12 +203,16 @@ def evaluation_rl_config(args) -> RLConfig:
         if config_path.is_file():
             saved = json.loads(config_path.read_text(encoding="utf-8")).get("rl_config", {})
             break
+    allowed = {field.name for field in fields(RLConfig)}
+    values = {key: value for key, value in saved.items() if key in allowed}
+    override = getattr(args, 'ik_acceleration_constraints', None)
+    if override is not None:
+        values['ik_acceleration_constraints_enabled'] = override
     if saved:
-        allowed = {field.name for field in fields(RLConfig)}
-        return RLConfig(**{key: value for key, value in saved.items() if key in allowed})
+        return RLConfig(**values)
     if getattr(args, "target_node_index", None) is not None:
         raise ValueError("--target-node-index requires a target-node checkpoint")
-    return RLConfig(singularity_avoidance_enabled=not args.disable_singularity_avoidance)
+    return RLConfig(singularity_avoidance_enabled=not args.disable_singularity_avoidance, **values)
 
 
 def configure_target_evaluation(env, args, model=None):
@@ -1569,6 +1573,9 @@ def parse_args() -> argparse.Namespace:
             "without changing episode termination"
         ),
     )
+    parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
+                        help='override saved acceleration-aware enhanced6 PPO IK; missing settings default off; '
+                             'requires a checkpoint with joint acceleration limits enabled')
     parser.add_argument(
         "--frame-skip",
         type=int,

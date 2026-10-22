@@ -209,6 +209,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         return RLConfig(**values)
     return RLConfig(
         arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
+        ik_acceleration_constraints_enabled=bool(getattr(args, 'ik_acceleration_constraints', False)),
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
         arm_velocity_limit_scale=(1.0 if getattr(args, 'arm_velocity_limit_scale', None) is None
                                   else args.arm_velocity_limit_scale),
@@ -967,6 +968,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
                         help='fresh training default: enabled; saved/reference settings are preserved; '
                              '--no-arm-acceleration-limits disables joint target acceleration limiting')
+    parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
+                        help='opt in to acceleration-aware enhanced6 PPO IK; default off for new/missing settings; '
+                             'requires joint acceleration limits; saved values are restored on resume')
     parser.add_argument('--arm-velocity-limits', action=argparse.BooleanOptionalAction, default=None,
                         help='override saved arm speed guards; gripper speed and position bounds remain')
     parser.add_argument('--arm-velocity-limit-scale', type=float, default=None,
@@ -1956,6 +1960,7 @@ def main() -> None:
             "public_success_hold_v1" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "strict_height_band_hold_v1"),
         "arm_acceleration_limit_enabled": expected_execution['env_config']['arm_acceleration_limit_enabled'],
+        "ik_acceleration_constraints_enabled": rl_config_from_args(args).ik_acceleration_constraints_enabled,
         "arm_joint_acceleration_limits": expected_execution['env_config']['arm_joint_acceleration_limits'],
         "arm_velocity_limits_enabled": rl_config_from_args(args).arm_velocity_limits_enabled,
         "arm_velocity_limit_scale": rl_config_from_args(args).arm_velocity_limit_scale,

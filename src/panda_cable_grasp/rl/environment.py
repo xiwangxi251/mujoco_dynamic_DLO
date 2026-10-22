@@ -55,6 +55,8 @@ class RLConfig:
     arm_velocity_limits_enabled: bool = True
     # None preserves historical controller defaults for archived checkpoints.
     arm_acceleration_limits_enabled: bool | None = None
+    # Opt-in execution-aware IK; omitted archived settings keep the old decoder.
+    ik_acceleration_constraints_enabled: bool = False
     arm_velocity_limit_scale: float = 1.0
     ik_damping: float = 0.05
     # Task-space IK singularity avoidance is soft: it only becomes active near
@@ -147,6 +149,8 @@ class RLConfig:
     safety_penalty_ramp_env_steps: int = 5_000
 
     def __post_init__(self) -> None:
+        if not isinstance(self.ik_acceleration_constraints_enabled, bool):
+            raise ValueError("ik_acceleration_constraints_enabled must be boolean")
         if self.arm_acceleration_limits_enabled is not None and not isinstance(self.arm_acceleration_limits_enabled, bool):
             raise ValueError("arm_acceleration_limits_enabled must be boolean or None")
         if self.ordinary_reward_profile is None:
@@ -481,6 +485,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             and (self.base_env.config.controller_profile == "legacy"
                  if self.rl_config.arm_acceleration_limits_enabled is None
                  else self.rl_config.arm_acceleration_limits_enabled))
+        if self.rl_config.ik_acceleration_constraints_enabled and (
+                self.base_env.config.controller_profile != "enhanced6_bounded_dls_v1"
+                or not self.base_env.config.arm_acceleration_limit_enabled):
+            raise ValueError("IK acceleration constraints require enhanced6 and enabled joint acceleration limits")
         # The wrapper converts task-space actions to joint targets, while the
         # shared environment remains the final authority on robot capability.
         # Reapplying a controller must honor the serialized arm-limit switch.
@@ -1165,7 +1173,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             )
             q_current = self.data.qpos[self.base_env.arm_qpos_adr]
             command_bounds = {}
-            if (self.base_env.config.arm_velocity_limits_enabled
+            if (self.rl_config.ik_acceleration_constraints_enabled
+                    and self.base_env.config.arm_velocity_limits_enabled
                     and self.base_env.config.arm_acceleration_limit_enabled):
                 command_bounds = dict(
                     previous_target=self.base_env._last_applied_action[:7],
@@ -2330,6 +2339,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         )
         result["rl_grasped_body_id"] = self._locked_body_id
         result["ik_velocity_scale"] = self._last_ik_velocity_scale
+        result["ik_acceleration_constraints_enabled"] = self.rl_config.ik_acceleration_constraints_enabled
         result['ik_task_residual_mixed_units'] = getattr(self, '_last_ik_task_residual', 0.0)
         result["ik_singularity_sigma_min"] = (
             self._last_ik_singularity_sigma_min
