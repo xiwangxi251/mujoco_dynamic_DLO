@@ -10,6 +10,7 @@ from .target_defaults import checkpoint_configuration
 # Most RL fields use the same name in argparse. These switches use a different
 # name or polarity; argparse defaults must never override a saved value.
 ARGUMENTS = {
+    'lift_only_mode_enabled': ('lift_only_mode', False),
     'ik_acceleration_constraints_enabled': ('ik_acceleration_constraints', False),
     'arm_acceleration_limits_enabled': ('arm_acceleration_limits', False),
     'arm_velocity_limits_enabled': ('arm_velocity_limits', False),

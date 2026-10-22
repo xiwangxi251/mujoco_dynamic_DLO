@@ -46,7 +46,28 @@ def test_non_target_training_shares_execution_defaults_without_changing_task():
     assert args.target_reward_profile == 'legacy'
     assert args.ordinary_reward_profile == 'session_height_v1'
     assert RLConfig().ordinary_reward_profile == 'session_height_v1'
+    assert not RLConfig().lift_only_mode_enabled
     assert RLConfig(target_node_task=True).ordinary_reward_profile == 'legacy'
+
+
+def test_lift_only_mode_is_explicit_and_limited_to_ordinary_session_tasks():
+    with patch('sys.argv', ['train']):
+        args = parse_args()
+    assert not rl_config_from_args(args).lift_only_mode_enabled
+
+    with patch('sys.argv', ['train', '--lift-only-mode']):
+        args = parse_args()
+    assert rl_config_from_args(args).lift_only_mode_enabled
+
+    with patch('sys.argv', ['train', '--lift-only-mode',
+                           '--ordinary-reward-profile', 'legacy']), \
+            pytest.raises(SystemExit):
+        parse_args()
+
+    with pytest.raises(ValueError, match='requires an ordinary session_height_v1 task'):
+        RLConfig(ordinary_reward_profile='legacy', lift_only_mode_enabled=True)
+    with pytest.raises(ValueError, match='requires an ordinary session_height_v1 task'):
+        RLConfig(target_node_task=True, lift_only_mode_enabled=True)
 
 
 @pytest.mark.parametrize('explicit,expected', [(None, 'physical_progress_v2'),

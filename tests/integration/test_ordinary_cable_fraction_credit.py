@@ -64,3 +64,28 @@ def test_fraction_cap_and_reset_clear_credit(reward_step):
     env.reset(seed=81)
     assert step(0., False) == 0.  # No debit from the preceding episode.
     assert step(.30, True) == pytest.approx(.90)
+
+
+def test_opt_in_lift_only_reward_credits_target_geometry_without_grasp():
+    env = make_rl_env(
+        robot='nero', action_mode='task_space_vertical_down',
+        scenario_names=['id_static'],
+        rl_config=RLConfig(lift_only_mode_enabled=True),
+    )
+    try:
+        env.reset(seed=81)
+        status = env._empty_grasp_status()
+        _, parts = env._reward(
+            np.zeros(5), False,
+            {
+                'lifted_fraction': 0.0,
+                'success_lifted_fraction': 0.30,
+                'success_highest_node_z': 0.25,
+                'success_hold': 0.0,
+            },
+            status,
+        )
+        assert parts['reward_cable_lift_progress'] == pytest.approx(.90)
+        assert env._last_lift_reward_grasp_gate_bypassed
+    finally:
+        env.close()

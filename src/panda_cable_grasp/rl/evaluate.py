@@ -622,7 +622,12 @@ def _manifest(
                                     else 'custom' if getattr(args, 'evaluation_protocol', None) == 'saved-stage' else 'six-scenes'),
             "evaluation_stage": getattr(args, 'resolved_evaluation_stage', None),
             "penalty_ramp": getattr(env, '_penalty_ramp_progress', None),
-            "public_success_version": "confirmed_distance_grace_v4_no_aperture",
+            "public_success_version": env.base_env.config.public_success_version,
+            "public_success_criteria": (
+                "target cable highest node z > 0.14 m and at least 18% of its nodes z > 0.055 m continuously for success_hold_seconds; no grasp, contact, aperture, or TCP-distance gate"
+                if env.base_env.config.public_success_version == "cable_lift_height_fraction_v1"
+                else "confirmed physical grasp and existing lift/distance qualification held continuously"
+            ),
             "grasp_aperture_qualification_enabled": False,
             "target_termination_version": "public_success_or_original_timeout_v1",
             "rl_interface_version": action_interface_version(args.action_mode),

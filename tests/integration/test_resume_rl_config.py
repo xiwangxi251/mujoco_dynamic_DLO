@@ -54,6 +54,29 @@ def test_acceleration_switch_restores_and_explicit_disable_wins(tmp_path, monkey
         saved=True, effective=False)
 
 
+def test_lift_only_mode_is_saved_restored_and_can_be_disabled(tmp_path, monkeypatch):
+    from panda_cable_grasp.env.environment import PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+
+    saved = asdict(RLConfig(lift_only_mode_enabled=True))
+    model = checkpoint(tmp_path / 'lift-only', saved)
+    args = parse(monkeypatch, model)
+    assert train.rl_config_from_args(args).lift_only_mode_enabled
+    assert evaluation_rl_config(type('Args', (), {'model': model})()).lift_only_mode_enabled
+
+    env = train.make_configured_env(args, seed=17, scenario_names=('id_static',))
+    try:
+        env.reset(seed=17)
+        assert env.base_env.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+        assert env.execution_configuration()['rl_config'] == saved
+    finally:
+        env.close()
+
+    args = parse(monkeypatch, model, '--no-lift-only-mode')
+    assert not train.rl_config_from_args(args).lift_only_mode_enabled
+    assert args.rl_config_resolution['changes']['lift_only_mode_enabled'] == dict(
+        saved=True, effective=False)
+
+
 def test_full_config_matches_saved_evaluation_and_first_worker(tmp_path, monkeypatch):
     saved = selected_config()
     model = checkpoint(tmp_path / 'original', saved)

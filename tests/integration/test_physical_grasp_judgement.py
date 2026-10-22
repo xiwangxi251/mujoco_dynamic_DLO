@@ -3,7 +3,11 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 
-from panda_cable_grasp.env.environment import GraspState
+from panda_cable_grasp.env.environment import (
+    GraspState,
+    PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
+    PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION,
+)
 from panda_cable_grasp.rl.environment import RLCableGraspEnv
 
 
@@ -99,6 +103,34 @@ class PhysicalGraspJudgementTests(unittest.TestCase):
             self.pairs = []
             self.base.data.time += self.base.config.grasp_loss_seconds + .002
             self.assertFalse(self.base._success_qualification(gripper_closed=True))
+
+    def test_lift_only_success_is_opt_in_and_uses_target_cable_geometry(self):
+        self.base.data.xpos[np.asarray(self.base.cable_ids), 2] = .22
+        self.base.grasp_state = None
+        self.pairs = []
+        self.assertEqual(
+            self.base.config.public_success_version,
+            PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
+        )
+        self.assertFalse(self.base._success_qualification(gripper_closed=False))
+
+        self.base.config.public_success_version = PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+        try:
+            cable_ids = np.asarray(self.base.cable_ids)
+            self.base.data.xpos[cable_ids, 2] = .050
+            self.base.data.xpos[cable_ids[0], 2] = .150
+            cable_z = self.base.data.xpos[cable_ids, 2]
+            self.assertFalse(self.base._success_qualification(gripper_closed=False))
+            lifted_count = int(np.ceil(.18 * len(cable_z)))
+            self.base.data.xpos[cable_ids[:lifted_count], 2] = .056
+            self.base.data.xpos[cable_ids[0], 2] = .150
+            self.assertTrue(self.base._success_qualification(gripper_closed=False))
+            info = self.base.info()
+            self.assertEqual(info['public_success_version'], PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION)
+            self.assertGreater(info['success_highest_node_z'], .14)
+            self.assertGreaterEqual(info['success_lifted_fraction'], .18)
+        finally:
+            self.base.config.public_success_version = PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION
 
     def test_secured_contact_grace_and_strict_hold_do_not_depend_on_command(self):
         self.rl._secured_candidate_hold = self.rl.rl_config.secured_confirm_seconds

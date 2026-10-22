@@ -24,7 +24,11 @@ from stable_baselines3.common.vec_env import (
 )
 
 from ..scenarios.registry import list_scenario_names
-from ..env.environment import ROBOT_SPECS
+from ..env.environment import (
+    PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
+    PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION,
+    ROBOT_SPECS,
+)
 from ..paths import output_path
 from .environment import (
     READY_ACTION_VERSION,
@@ -214,6 +218,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         arm_velocity_limit_scale=(1.0 if getattr(args, 'arm_velocity_limit_scale', None) is None
                                   else args.arm_velocity_limit_scale),
         ordinary_reward_profile=getattr(args, "ordinary_reward_profile", None),
+        lift_only_mode_enabled=bool(getattr(args, "lift_only_mode", False)),
         action_workspace_path=str(args.action_workspace.resolve()) if getattr(args, 'action_workspace', None) else None,
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
         target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
@@ -1226,6 +1231,8 @@ def parse_args() -> argparse.Namespace:
                         table_execution_guard=None)
     parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default=None,
                         help='fresh ordinary default: session_height_v1; saved configurations retain their reward profile')
+    parser.add_argument('--lift-only-mode', action=argparse.BooleanOptionalAction, default=None,
+                        help='opt in to geometry-only cable-lift success and lift-only ordinary session_height_v1 rewards')
     parser.add_argument('--ordered-ability-curriculum', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--range-motion-curriculum', action=argparse.BooleanOptionalAction, default=False,
         help='Continuous independent motion parameters with per-cell training episode gates')
@@ -1278,6 +1285,11 @@ def parse_args() -> argparse.Namespace:
     if args.eval_freq > 0 and args.eval_seed_pool_size and args.eval_seed_pool_size <= args.eval_episodes:
         parser.error("eval seed pool must leave seeds beyond routine episodes for confirmation")
     if args.rl_config_file is not None:
+        try:
+            rl_config_from_args(args)
+        except (ValueError, OSError, TypeError) as error:
+            parser.error(str(error))
+    elif args.lift_only_mode:
         try:
             rl_config_from_args(args)
         except (ValueError, OSError, TypeError) as error:
@@ -1936,7 +1948,8 @@ def main() -> None:
             "continuous_geometric_potential_v1" if not args.target_node_task and args.ordinary_reward_profile == "session_height_v1"
             else "episode_credit_bounded_debit_v1" if args.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} else "legacy_phase_gated"),
         "lift_reward_holding_version": (
-            "confirmed_distance_contact_grace_v3_no_aperture" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
+            "target_cable_lift_geometry_v1" if rl_config_from_args(args).lift_only_mode_enabled
+            else "confirmed_distance_contact_grace_v3_no_aperture" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "current_bilateral_distance_v2_no_aperture" if args.target_reward_profile == "tolerance_progress_v5"
             else "confirmed_grasp_grace_v1"),
         "lift_reward_contact_grace_seconds": (
@@ -1954,10 +1967,21 @@ def main() -> None:
         "controller_profile": args.controller_profile,
         "table_execution_guard_enabled": args.table_execution_guard,
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
-        "public_success_version": "confirmed_distance_grace_v4_no_aperture",
+        "public_success_version": (
+            PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+            if rl_config_from_args(args).lift_only_mode_enabled
+            else PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION
+        ),
+        "public_success_criteria": (
+            "target cable highest node z > 0.14 m and at least 18% of its nodes z > 0.055 m continuously for success_hold_seconds; no grasp, contact, aperture, or TCP-distance gate"
+            if rl_config_from_args(args).lift_only_mode_enabled
+            else "confirmed physical grasp with target-body lift, lifted-node fraction, and existing TCP-distance qualification continuously for success_hold_seconds"
+        ),
+        "lift_only_mode_enabled": rl_config_from_args(args).lift_only_mode_enabled,
         "grasp_aperture_qualification_enabled": False,
         "hold_reward_timer_version": (
-            "public_success_hold_v1" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
+            "public_success_lift_geometry_hold_v1" if rl_config_from_args(args).lift_only_mode_enabled
+            else "public_success_hold_v1" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "strict_height_band_hold_v1"),
         "arm_acceleration_limit_enabled": expected_execution['env_config']['arm_acceleration_limit_enabled'],
         "ik_acceleration_constraints_enabled": rl_config_from_args(args).ik_acceleration_constraints_enabled,
@@ -2177,7 +2201,8 @@ def main() -> None:
         configuration['range_motion_curriculum']=True
         configuration['curriculum_schedule']='six ability groups, continuous per-episode motion sampling, then joint consolidation'
         configuration['rollout_gate_profile']='range_ability_rollout_v1'
-    if args.ordinary_reward_profile == 'session_height_v1':
+    if (args.ordinary_reward_profile == 'session_height_v1'
+            and not rl_config_from_args(args).lift_only_mode_enabled):
         configuration.update(lift_progress_accounting_version='session_reversible_bounded_balance_v1',
             lift_height_baseline_version='previous_control_step_per_session_v1',
             lift_reward_holding_version='confirmed_distance_contact_grace_v3_no_aperture',
@@ -2187,6 +2212,15 @@ def main() -> None:
             hold_reward_timer_version='strict_height_band_hold_v1',
             strict_hold_reward_version='strict_in_height_band_high_water_v1',
             session_lift_node_switch='refund old balance; new node uses its own previous-step height')
+    elif args.ordinary_reward_profile == 'session_height_v1':
+        configuration.update(lift_progress_accounting_version='target_object_peak_reversible_balance_v1',
+            lift_height_baseline_version='target_object_peak_height_at_reset_v1',
+            lift_reward_holding_version='target_cable_lift_geometry_v1',
+            lift_reward_contact_grace_seconds=0.0,
+            hold_reward_timer_version='public_success_lift_geometry_hold_v1',
+            strict_hold_reward_version='public_success_hold_high_water_v1',
+            session_lift_credit_basis='target_object_peak_height_v1',
+            cable_lift_reward_qualification_version='target_cable_lift_geometry_v1')
     if not args.target_node_task and args.ordinary_reward_profile in {'legacy', 'session_height_v1'}:
         from .cable_fraction_credit import CableFractionCredit
         configuration['cable_lift_reward_version'] = CableFractionCredit.version

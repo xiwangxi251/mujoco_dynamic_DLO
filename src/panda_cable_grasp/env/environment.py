@@ -36,6 +36,8 @@ XML_PATH = ROOT / "assets" / "mujoco" / "panda_cable_grasp.xml"
 PANDA_XML_PATH = ROOT / "assets" / "mujoco" / "panda.xml"
 NERO_XML_PATH = ROOT / "assets" / "mujoco" / "nero" / "nero.xml"
 MENAGERIE_ENV_VAR = "MUJOCO_MENAGERIE_PATH"
+PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION = "confirmed_distance_grace_v4_no_aperture"
+PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION = "cable_lift_height_fraction_v1"
 
 DEFAULT_ARM_JOINT_VELOCITY_LIMITS = (
     2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61,
@@ -429,6 +431,7 @@ class EnvConfig:
 
     # 抓取判断参数
     success_hold_seconds: float = 0.80  
+    public_success_version: str = PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION
     grasp_confirm_seconds: float = 0.06 
     grasp_candidate_gap_seconds: float = 0.02  
     grasp_contact_index_radius: int = 5
@@ -503,6 +506,11 @@ class EnvConfig:
     def __post_init__(self) -> None:
         self.robot = str(self.robot).lower()
         robot_spec(self.robot)
+        if self.public_success_version not in {
+            PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
+            PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION,
+        }:
+            raise ValueError("Unsupported public success version")
         if self.robot == "nero":
             if self.robot_motion_limit_profile == "dynamicvla_panda_v4":
                 self.robot_motion_limit_profile = "nero_v1"
@@ -1714,6 +1722,7 @@ class CableGraspEnv:
 
         self.grasp_state: GraspState | None = None
         self.success_hold = 0.0
+        self._success_hold_object_index: int | None = None
         self.success_now = False
         self.ever_success = False
         self.success_snapshot: dict | None = None
@@ -2282,6 +2291,7 @@ class CableGraspEnv:
 
         self.grasp_state = None
         self.success_hold = 0.0
+        self._success_hold_object_index = None
         self.success_now = False
         self.ever_success = False
         self.success_snapshot = None
@@ -2445,6 +2455,14 @@ class CableGraspEnv:
             task_filter = getattr(self, "task_success_filter", None)
             if task_filter is not None:
                 last_qualification = bool(task_filter(last_qualification))
+            if self.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION:
+                if last_qualification:
+                    target_object_index = int(self._target_object)
+                    if self._success_hold_object_index != target_object_index:
+                        self.success_hold = 0.0
+                        self._success_hold_object_index = target_object_index
+                else:
+                    self._success_hold_object_index = None
             if last_qualification:
                 self.success_hold += self.model.opt.timestep
             else:
@@ -2468,6 +2486,8 @@ class CableGraspEnv:
                     "grasp_error": current_info["grasp_error"],
                     "lifted_fraction": current_info["lifted_fraction"],
                     "max_z": current_info["max_z"],
+                    "success_highest_node_z": current_info["success_highest_node_z"],
+                    "success_lifted_fraction": current_info["success_lifted_fraction"],
                     "success_hold": self.success_hold,
                 }
             rigid_motion_boundary_crossed = (
@@ -3335,7 +3355,11 @@ class CableGraspEnv:
             "success": self.ever_success,
             "grasp_break_count": len(self.grasp_break_history),
             "grasp_judgement_version": "physical_holding_v3_no_aperture",
-            "public_success_version": "confirmed_distance_grace_v4_no_aperture",
+            "public_success_version": self.config.public_success_version,
+            "success_highest_node_z": self._success_lift_geometry()[0],
+            "success_lifted_fraction": self._success_lift_geometry()[1],
+            "success_height_qualified": self._success_height_qualified(),
+            "success_hold_object_index": self._success_hold_object_index,
             "grasp_aperture_qualification_enabled": False,
             "active_open_break_count": sum(
                 event.get("causal_class") == "active_open"
@@ -3701,6 +3725,9 @@ class CableGraspEnv:
         grasp remains confirmed; the raw-contact timer is an RL diagnostic.
         """
 
+        if self.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION:
+            return self._success_height_qualified()
+
         if (
             self.grasp_state is None
             or not self.grasp_confirmed
@@ -3723,6 +3750,17 @@ class CableGraspEnv:
             and lifted_fraction >= 0.18
             and distance <= 1.5 * self.config.max_pad_distance
         )
+
+    def _success_lift_geometry(self) -> tuple[float, float]:
+        """Return the target cable's highest world z and lifted-node fraction."""
+        object_slice = self._object_slices[int(self._target_object)]
+        cable_z = self.data.xpos[self.cable_ids[object_slice], 2]
+        return float(np.max(cable_z)), float(np.mean(cable_z > 0.055))
+
+    def _success_height_qualified(self) -> bool:
+        highest_node_z, lifted_fraction = self._success_lift_geometry()
+        return highest_node_z > 0.14 and lifted_fraction >= 0.18
+
     def _clear_grasp_with_reason(
         self,
         reason: str,
