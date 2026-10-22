@@ -137,6 +137,8 @@ def test_non_target_defaults_reach_physical_execution(tmp_path):
     env = make_configured_env(args, seed=81, scenario_names=args.training_scenario_names)
     try:
         assert env.rl_config.ordinary_reward_profile == 'session_height_v1'
+        assert env.rl_config.arm_acceleration_limits_enabled is True
+        assert env.base_env.config.arm_acceleration_limit_enabled is True
         observation, _ = env.reset(seed=81)
         assert observation.shape == (99,) and env.action_space.shape == (5,)
         with patch.object(env, '_probe_table_finger_distance', side_effect=AssertionError('old filter called')):

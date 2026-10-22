@@ -71,6 +71,14 @@ def configure_target_training_defaults(args, argv):
     for key in PPO_EXECUTION_PROFILES['nero']:
         if getattr(args, key) is None:
             setattr(args, key, defaults[key])
+    if resume is None and getattr(args, 'arm_acceleration_limits', None) is None:
+        # Only fresh runs adopt the new default. Explicit reference settings,
+        # including None (historical controller defaults), retain their meaning.
+        from .resume_config import read_rl_values
+        reference = getattr(args, 'rl_config_file', None)
+        values = read_rl_values(reference) if reference is not None else {}
+        if 'arm_acceleration_limits_enabled' not in values:
+            args.arm_acceleration_limits = True
     if args.target_reward_profile is None:
         args.target_reward_profile = TARGET_PPO_DEFAULTS['target_reward_profile'] if target else 'legacy'
     if (target and args.workspace_scene_family is None and not getattr(args, 'training_scenarios', None)
