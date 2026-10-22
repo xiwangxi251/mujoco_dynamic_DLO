@@ -1,7 +1,7 @@
 """Opt-in enhanced full-six-dimensional DLS; legacy decoders stay independent."""
 from dataclasses import dataclass, replace
 import numpy as np
-from scipy.optimize import lsq_linear
+from scipy.optimize import lsq_linear, minimize
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,9 @@ def delta_pose_twist(translation_delta, policy_dt, orientation_error, profile=EN
 
 def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
                        ready_q, joint_velocity_limits, joint_lower, joint_upper,
-                       profile=ENHANCED6_BOUNDED_DLS_V1, *, velocity_limits_enabled=True):
+                       profile=ENHANCED6_BOUNDED_DLS_V1, *, velocity_limits_enabled=True,
+                       previous_target=None, previous_velocity=None,
+                       acceleration_limits=None, control_dt=None):
     """Minimize ||Jv-twist||² + damping²||v-ready_bias||² under joint bounds.
 
     Both translation and rotation participate in the same six-dimensional task.
@@ -91,6 +93,13 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
         raise ValueError("Full6 inputs must be finite")
     if np.any(limits <= 0) or np.any(lo >= hi):
         raise ValueError("Invalid joint bounds")
+    command_inputs = (previous_target, previous_velocity, acceleration_limits, control_dt)
+    if any(value is not None for value in command_inputs):
+        if not all(value is not None for value in command_inputs) or not velocity_limits_enabled:
+            raise ValueError("Acceleration-aware Full6 requires all command inputs and velocity limits")
+        return _solve_acceleration_bounded_full6(
+            j, twist, q, ready_q, limits, lo, hi, profile,
+            previous_target, previous_velocity, acceleration_limits, control_dt)
     lower, upper = (lo-q) / profile.target_horizon, (hi-q) / profile.target_horizon
     if velocity_limits_enabled:
         lower, upper = np.maximum(-limits, lower), np.minimum(limits, upper)
@@ -113,6 +122,88 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
             raise RuntimeError(f"Bounded Full6 DLS failed: {solution.message}")
         velocity[free] = solution.x
     target = np.clip(q + profile.target_horizon*velocity, lo, hi)
+    return velocity, target, 1.0
+
+
+def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, profile,
+                                     previous_target, previous_velocity,
+                                     acceleration_limits, control_dt):
+    """Optimize the target velocity that the common execution limiter uses.
+
+    The servo target horizon and the policy period are different quantities.
+    v_cmd = (q_target - previous_target)/dt is acceleration constrained, whereas
+    J @ (q_target - q_actual)/horizon predicts the task-space servo response.
+    Solving for the former while evaluating the latter avoids distorting an
+    already solved pose by interpolating joint commands afterwards.
+    """
+    previous = np.asarray(previous_target, dtype=float)
+    old_velocity = np.asarray(previous_velocity, dtype=float)
+    acceleration = np.asarray(acceleration_limits, dtype=float)
+    dt = float(control_dt)
+    if (any(value.shape != (7,) for value in (previous, old_velocity, acceleration))
+            or not all(np.all(np.isfinite(value)) for value in
+                       (previous, old_velocity, acceleration))
+            or not np.isfinite(dt) or dt <= 0 or np.any(acceleration <= 0)):
+        raise ValueError("Invalid Full6 command history, acceleration limits or period")
+    horizon = profile.target_horizon
+    offset = previous-q
+    lower = np.maximum.reduce((-limits, (lo-previous)/dt, old_velocity-acceleration*dt))
+    upper = np.minimum.reduce((limits, (hi-previous)/dt, old_velocity+acceleration*dt))
+    # Reserve stopping distance before a hard position bound. A target exactly
+    # on the bound with outward velocity would make the next acceleration box
+    # infeasible even if this step's target was inside the range.
+    def stopping_speed(distance):
+        # Exact discrete stopping distance dt*sum(max(v-k*a*dt, 0)).
+        # A continuous v^2/(2*a) approximation underestimates the last step.
+        distance = np.maximum(distance, 0.)
+        steps = np.maximum(1., np.ceil((np.sqrt(
+            1+8*distance/(acceleration*dt*dt))-1)/2))
+        return (distance/dt+acceleration*dt*steps*(steps-1)/2)/steps
+    lower = np.maximum(lower, -stopping_speed(previous-lo))
+    upper = np.minimum(upper, stopping_speed(hi-previous))
+    if np.any(lower > upper+1e-9):
+        raise RuntimeError("Acceleration-aware Full6 command/position bounds infeasible")
+    lower = np.minimum(lower, upper)
+    bias = (np.eye(7)-np.linalg.pinv(j, rcond=1e-5) @ j) @ (
+        profile.ready_posture_gain*(np.asarray(ready_q)-q))
+    # Divide the physical objective by (dt/horizon)^2 for numerical conditioning.
+    a = np.vstack((j, profile.damping*np.eye(7)))
+    b = np.r_[(horizon*twist-j@offset)/dt,
+              profile.damping*(horizon*bias-offset)/dt]
+    fixed = upper-lower <= 1e-12
+    free = ~fixed
+    command = lower.copy()
+    if np.any(free):
+        af = a[:, free]
+        bf = b-a[:, fixed]@command[fixed]
+        solution = lsq_linear(af, bf, bounds=(lower[free], upper[free]),
+                              method="bvls", tol=1e-10, max_iter=100)
+        if not solution.success or not np.all(np.isfinite(solution.x)):
+            raise RuntimeError(f"Acceleration-aware Full6 DLS failed: {solution.message}")
+        command[free] = solution.x
+        # These are the same norm bounds used downstream, applied to command
+        # velocity, not to the task-space velocity evaluated over the horizon.
+        cartesian = ((j[:3], profile.linear_velocity_limit),
+                     (j[3:], profile.angular_velocity_limit))
+        if any(np.linalg.norm(matrix@command) > bound+1e-10 for matrix, bound in cartesian):
+            constraints = []
+            for matrix, bound in cartesian:
+                mf, shift = matrix[:, free], matrix[:, fixed]@command[fixed]
+                constraints.append(dict(type="ineq",
+                    fun=lambda v, m=mf, s=shift, c=bound: c*c-np.sum((m@v+s)**2),
+                    jac=lambda v, m=mf, s=shift: -2*(m@v+s)@m))
+            result = minimize(lambda v: .5*np.sum((af@v-bf)**2), solution.x,
+                              jac=lambda v: af.T@(af@v-bf),
+                              bounds=list(zip(lower[free], upper[free])),
+                              constraints=constraints, method="SLSQP",
+                              options=dict(ftol=1e-10, maxiter=100))
+            command[free] = result.x
+            if (not np.all(np.isfinite(command)) or any(
+                    np.linalg.norm(matrix@command) > bound+1e-8
+                    for matrix, bound in cartesian)):
+                raise RuntimeError(f"Full6 Cartesian/acceleration bounds infeasible: {result.message}")
+    target = previous+dt*command
+    velocity = (target-q)/horizon
     return velocity, target, 1.0
 
 

@@ -1164,6 +1164,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 velocity_limits_enabled=self.rl_config.arm_velocity_limits_enabled,
             )
             q_current = self.data.qpos[self.base_env.arm_qpos_adr]
+            command_bounds = {}
+            if (self.base_env.config.arm_velocity_limits_enabled
+                    and self.base_env.config.arm_acceleration_limit_enabled):
+                command_bounds = dict(
+                    previous_target=self.base_env._last_applied_action[:7],
+                    previous_velocity=self.base_env._previous_arm_command_velocity,
+                    acceleration_limits=self.base_env._arm_acceleration_limits,
+                    control_dt=control_dt,
+                )
             solved_velocity, target_qpos, self._last_ik_velocity_scale = solve_bounded_full6(
                 jacobian,
                 linear_velocity,
@@ -1175,6 +1184,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 self.model.jnt_range[self.base_env.arm_joint_ids, 1],
                 self._full6_control_profile,
                 velocity_limits_enabled=self.rl_config.arm_velocity_limits_enabled,
+                **command_bounds,
             )
             self._singularity_metrics(jacobian)
             self._last_ik_task_residual = float(np.linalg.norm(
