@@ -102,10 +102,11 @@ def test_explicit_legacy_execution_and_individual_overrides(target):
     assert args.table_execution_guard and args.disable_table_finger_collision_filter
 
 
-def test_incompatible_partial_override_fails_before_environment_creation(capsys):
-    with patch('sys.argv', ['train', '--robot', 'panda']), pytest.raises(SystemExit):
-        parse_args()
-    assert '--execution-profile legacy' in capsys.readouterr().err
+def test_panda_override_selects_shared_enhanced_execution():
+    with patch('sys.argv', ['train', '--robot', 'panda']):
+        args = parse_args()
+    assert args.robot == 'panda' and args.controller_profile == 'enhanced6_bounded_dls_v1'
+    assert args.table_execution_guard and args.rollout_ability_curriculum
 
 
 @pytest.mark.parametrize('profile,version', [

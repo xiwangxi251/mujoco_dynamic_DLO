@@ -32,21 +32,38 @@ class TableGeometry:
         self.xy = base.data.geom_xpos[self.table, :2].copy()
         self.half = m.geom_size[self.table, :2].copy()
         bodies = {base.hand_id, base.left_finger_id, base.right_finger_id}
+        if base.robot == 'panda':
+            bodies.add(int(m.body_parentid[base.hand_id]))  # link7 / hand flange
+        self.coverage = ', '.join(m.body(i).name for i in sorted(bodies)) + '; lower-arm links not protected'
         self.meshes = []
         seen = set()
         for g in range(m.ngeom):
-            if m.geom_bodyid[g] not in bodies or m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH:
+            if m.geom_bodyid[g] not in bodies:
                 continue
-            mesh = int(m.geom_dataid[g])
-            key = (int(m.geom_bodyid[g]), mesh, tuple(m.geom_pos[g]), tuple(m.geom_quat[g]))
+            # Keep NERO's original visual/collision mesh union unchanged. Panda
+            # uses its collision hulls AND all ten primitive fingertip pads.
+            if base.robot == 'panda' and not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                continue
+            kind = int(m.geom_type[g])
+            if kind == mujoco.mjtGeom.mjGEOM_MESH:
+                mesh = int(m.geom_dataid[g])
+                start, count = m.mesh_vertadr[mesh], m.mesh_vertnum[mesh]
+                vertices = np.asarray(m.mesh_vert[start:start+count], dtype=float)
+                vertices = vertices[ConvexHull(vertices).vertices]
+                shape = (mesh,)
+            elif kind == mujoco.mjtGeom.mjGEOM_BOX:
+                vertices = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1)
+                                     for z in (-1, 1)]) * m.geom_size[g]
+                shape = tuple(m.geom_size[g])
+            else:
+                raise ValueError(f'Unsupported monitored table-guard geom type {kind}')
+            key = (int(m.geom_bodyid[g]), kind, shape, tuple(m.geom_pos[g]), tuple(m.geom_quat[g]))
             if key in seen:
                 continue
             seen.add(key)
-            start, count = m.mesh_vertadr[mesh], m.mesh_vertnum[mesh]
-            vertices = np.asarray(m.mesh_vert[start:start+count], dtype=float)
-            vertices = vertices[ConvexHull(vertices).vertices]
             self.meshes.append((g, vertices))
-        assert len(self.meshes) == 5, len(self.meshes)
+        if not self.meshes or bodies != {int(m.geom_bodyid[g]) for g, _ in self.meshes}:
+            raise ValueError('Table guard must cover the flange/hand and both fingers')
         self.jp = np.zeros((3, m.nv))
         self.jr = np.zeros_like(self.jp)
 
@@ -139,5 +156,8 @@ class TableExecutionGuard:
                     intervention_ratio=self.interventions/max(1, self.steps),
                     velocity_feedback_steps=self.feedback_steps,
                     projection_residual_steps=self.residual_steps,
-                    monitored_mesh_count=len(self.geometry.meshes),
-                    coverage='link7, flange, palm and both fingers; lower-arm links not protected')
+                    last_substep_active=self.last_active,
+                    monitored_mesh_count=int(sum(self.base.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH
+                                                 for g, _ in self.geometry.meshes)),
+                    monitored_geom_count=len(self.geometry.meshes),
+                    coverage=self.geometry.coverage)

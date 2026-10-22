@@ -6,6 +6,12 @@ PPO 强化学习、特权专家数据采集、DynamicVLA 和视觉 Diffusion Pol
 PPO 新训练默认 NERO、垂直向下动作、增强控制器及碰桌执行保护。NERO
 使用仓库内 `assets/mujoco/nero/` 的 AgileX 官方模型和网格资源。
 
+PPO 新训练可用 `--robot panda` 或 `--execution-profile panda` 选择 Panda 适配栈：
+基座与 NERO 同为 `(0.35, 0, 0)`，使用已标定 ready 姿态、增强 full6 IK、重力补偿及
+桌面保护，同时保留 Panda 原生关节速度、PD 和力矩参数。它沿用普通 PPO 的七场景、
+fast 训练回合课程、2000 万步和 48 worker 默认设置。全局默认机器人仍为 NERO；
+历史 Panda 配置用 `--execution-profile legacy`，续训和评估恢复保存的执行配置。
+
 PPO 的“加速度约束纳入 IK 求解”是独立选项，**默认关闭**。训练或回放可用
 `--ik-acceleration-constraints` 开启，用 `--no-ik-acceleration-constraints` 显式关闭；
 需要增强控制器和已开启的关节目标加速度限制。该开关写入 `rl_config`，续训、回放恢复

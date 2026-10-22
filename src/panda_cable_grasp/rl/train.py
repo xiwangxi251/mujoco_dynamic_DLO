@@ -306,7 +306,7 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
         return
     if args.rl_config_file is not None or args.target_node_task:
         return
-    if (args.robot == 'nero' and args.action_mode == 'task_space_vertical_down'
+    if (args.robot in {'nero', 'panda'} and args.action_mode == 'task_space_vertical_down'
             and args.controller_profile == 'enhanced6_bounded_dls_v1'):
         from .action_workspace import DEFAULT_ACTION_WORKSPACE
         args.action_workspace = DEFAULT_ACTION_WORKSPACE
@@ -1216,9 +1216,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-seed", type=int, default=20270804)
     parser.add_argument("--device", default="cpu", help="cpu, cuda or auto")
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument('--execution-profile', choices=('nero', 'legacy'), default=None,
+    parser.add_argument('--execution-profile', choices=('nero', 'panda', 'legacy'), default=None,
                         help='fresh default: NERO vertical-down enhanced6 with table guard; '
-                             'legacy selects Panda/task_space/legacy; resume inherits saved execution '
+                             'panda selects Panda with the same task/controller and NERO base position; '
+                             'legacy selects historical Panda/task_space/legacy; resume inherits saved execution '
                              'unless a profile is explicitly requested; individual flags take priority')
     parser.add_argument(
         "--restart-schedules-on-resume", action="store_true",
@@ -1274,8 +1275,6 @@ def parse_args() -> argparse.Namespace:
         parser.error('Saved robot/action mode is unsupported; specify the intended execution settings')
     if args.controller_profile not in ('legacy', 'enhanced6_bounded_dls_v1'):
         parser.error('Unsupported saved controller profile')
-    if args.robot != 'nero' and args.controller_profile != 'legacy':
-        parser.error('Enhanced6 requires NERO; for historical Panda use --execution-profile legacy')
     if args.table_execution_guard and args.controller_profile != 'enhanced6_bounded_dls_v1':
         parser.error('Table execution guard requires enhanced6; explicitly disable it for a legacy controller')
     if args.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} and not args.target_node_task:
@@ -1683,6 +1682,8 @@ def main() -> None:
             raise RuntimeError(f'Worker {rank} RLConfig disagrees with resolved configuration')
         if actual['compiled_hashes'] != expected_execution['compiled_hashes']:
             raise RuntimeError(f'Worker {rank} compiled physics disagrees with checked environment')
+        if actual['robot_execution_layout'] != expected_execution['robot_execution_layout']:
+            raise RuntimeError(f'Worker {rank} robot layout disagrees with checked environment')
         for key in ('robot', 'frame_skip', 'gripper_finger_velocity_limit',
                     'table_execution_guard_enabled', 'geometric_safety_enabled'):
             if actual['env_config'][key] != expected_execution['env_config'][key]:
@@ -1965,6 +1966,7 @@ def main() -> None:
         "resume_legacy_full6_requested": args.resume_legacy_full6,
         "resume_interface_migration": ("frozen full6_workspace_target_node_v1 -> formal bounded DLS and physical_holding_v2" if args.resume_legacy_full6 else None),
         "controller_profile": args.controller_profile,
+        "robot_execution_layout": expected_execution.get('robot_execution_layout'),
         "table_execution_guard_enabled": args.table_execution_guard,
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
         "public_success_version": (

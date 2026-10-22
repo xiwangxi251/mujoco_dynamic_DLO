@@ -474,6 +474,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             raise ValueError('A speed limit scale requires enabled arm velocity guards')
         env_config.arm_velocity_limits_enabled = self.rl_config.arm_velocity_limits_enabled
         env_config.arm_velocity_limit_scale = self.rl_config.arm_velocity_limit_scale
+        # Panda's enhanced task-frame base and calibrated ready pose are selected
+        # at model compilation, before the first reset.
+        if env_config.robot == "panda" and controller_profile != "legacy":
+            configure_profile(env_config, controller_profile)
         self.base_env = CableGraspEnv(env_config)
         self.base_env.config.arm_motion_start_immediate = bool(
             target_workspace is not None and workspace_start_protocol == "policy_from_initial_v3")
@@ -1097,6 +1101,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                       'actuator_ctrlrange', 'jnt_range', 'body_mass', 'body_inertia',
                       'geom_friction', 'geom_solref', 'geom_solimp')
         return dict(rl_config=asdict(self.rl_config), env_config=asdict(base.config),
+                    robot_execution_layout=base.robot_execution_layout(),
                     ready_gripper_version=READY_GRIPPER_VERSION,
                     ready_action_version=READY_ACTION_VERSION,
                     effective_arm_joint_velocity_limits=base._arm_velocity_limits.tolist(),
@@ -1163,6 +1168,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._workspace_projection_distance += correction
         self._last_workspace_execution = world_translation.copy()
         self._last_commanded_world_translation = world_translation.copy()
+        self._last_ik_target_position = self.base_env.hand_position + world_translation
         linear_velocity = world_translation / control_dt
 
         yaw_delta = self.rl_config.yaw_delta_scale * float(normalized[3])
@@ -1215,6 +1221,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._singularity_metrics(jacobian)
             self._last_ik_task_residual = float(np.linalg.norm(
                 jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]))
+            residual = jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]
+            self._last_ik_linear_residual = float(np.linalg.norm(residual[:3]))
+            self._last_ik_angular_residual = float(np.linalg.norm(residual[3:]))
             self._last_ik_singularity_damping = ENHANCED6_BOUNDED_DLS_V1.damping
             self._last_ik_singularity_target_clipped = False
             mujoco_action = np.empty(8)
@@ -2211,6 +2220,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._desired_hand_rotation = self.data.xmat[
             self.base_env.hand_id
         ].reshape(3, 3).copy()
+        self._last_ik_target_position = self.base_env.hand_position.copy()
+        self._last_ik_task_residual = self._last_ik_linear_residual = self._last_ik_angular_residual = 0.0
         self._last_ik_velocity_scale = 1.0
         self._last_ik_singularity_sigma_min = float("inf")
         self._last_ik_singularity_condition = 1.0
@@ -2409,6 +2420,18 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["ik_velocity_scale"] = self._last_ik_velocity_scale
         result["ik_acceleration_constraints_enabled"] = self.rl_config.ik_acceleration_constraints_enabled
         result['ik_task_residual_mixed_units'] = getattr(self, '_last_ik_task_residual', 0.0)
+        if self.action_mode != JOINT_TARGET_ACTION_MODE:
+            rotation = self.data.xmat[self.base_env.hand_id].reshape(3, 3)
+            result['tcp_orientation_error_rad'] = float(np.linalg.norm(quat_error(
+                rotation_to_quat(rotation), rotation_to_quat(self._desired_hand_rotation))))
+            result['tcp_position_error_m'] = float(np.linalg.norm(self.base_env.hand_position
+                - getattr(self, '_last_ik_target_position', self.base_env.hand_position)))
+            if self.base_env.config.controller_profile == 'enhanced6_bounded_dls_v1':
+                result['ik_linear_residual_m_s'] = getattr(self, '_last_ik_linear_residual', 0.0)
+                result['ik_angular_residual_rad_s'] = getattr(self, '_last_ik_angular_residual', 0.0)
+        q = self.data.qpos[self.base_env.arm_qpos_adr]
+        ranges = self.model.jnt_range[self.base_env.arm_joint_ids]
+        result['joint_position_margin_rad'] = float(np.min(np.minimum(q-ranges[:, 0], ranges[:, 1]-q)))
         result["ik_singularity_sigma_min"] = (
             self._last_ik_singularity_sigma_min
         )
@@ -2860,10 +2883,13 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
             closing_world = np.array([1.0, 0.0, 0.0], dtype=float)
         else:
             closing_world /= closing_norm
-        # Local axes are x=approach, y=lateral, z=closing, so y=z cross x.
+        # Map each robot's local approach/closing basis to the same world task.
         lateral_world = np.cross(closing_world, approach_world)
         lateral_world /= max(float(np.linalg.norm(lateral_world)), 1e-8)
-        return np.column_stack((approach_world, lateral_world, closing_world))
+        approach_local = self.base_env.gripper_approach_axis_local
+        closing_local = self.base_env.gripper_closing_axis_local
+        local_basis = np.column_stack((approach_local, np.cross(closing_local, approach_local), closing_local))
+        return np.column_stack((approach_world, lateral_world, closing_world)) @ local_basis.T
 
     def reset(
         self,

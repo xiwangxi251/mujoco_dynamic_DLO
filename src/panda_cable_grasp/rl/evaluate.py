@@ -641,6 +641,7 @@ def _manifest(
             ),
             "action_mode": args.action_mode,
             "robot": env.base_env.robot,
+            "robot_execution_layout": env.base_env.robot_execution_layout(),
             "source_xml": _file_record(XML_PATH),
             "panda_xml": _file_record(PANDA_XML_PATH),
             "robot_xml": _file_record(env.base_env.robot_spec.xml_path),

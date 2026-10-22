@@ -144,16 +144,22 @@ class ReplayBank:
             return None
         return self._seed_to_entry.get(int(seed))
 
-    def check_compatible(self, cable_ids: np.ndarray, control_dt: float) -> None:
+    def check_compatible(self, cable_ids: np.ndarray, control_dt: float, *,
+                         node_names=None, bank_node_names=None) -> None:
         """Reject banks recorded under a different node ordering or cadence."""
-        if self.node_count != len(cable_ids) or not np.array_equal(
-            self.cable_ids, np.asarray(cable_ids, dtype=np.int64)
-        ):
+        same_ids = np.array_equal(self.cable_ids, np.asarray(cable_ids, dtype=np.int64))
+        named_match = (node_names is not None and bank_node_names is not None
+                       and len(node_names) == self.node_count
+                       and len(set(node_names)) == self.node_count
+                       and all(node_names) and tuple(node_names) == tuple(bank_node_names))
+        if self.node_count != len(cable_ids) or not (same_ids or named_match):
             raise ValueError(
                 "replay bank node ordering does not match this model: "
                 f"bank ids={self.cable_ids.tolist()} "
                 f"env ids={list(map(int, cable_ids))}"
             )
+        if (node_names is not None or bank_node_names is not None) and not named_match:
+            raise ValueError('replay bank material-node names/order do not match this model')
         if not math.isclose(self.control_dt, control_dt, rel_tol=1e-9, abs_tol=1e-12):
             raise ValueError(
                 f"replay bank control_dt={self.control_dt} does not match "

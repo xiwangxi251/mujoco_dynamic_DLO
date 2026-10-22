@@ -38,7 +38,7 @@ def configure_training_defaults(args, argv):
         '--range-motion-curriculum', '--workspace-curriculum'})
     fresh_ordinary = (
         args.resume is None and not args.target_node_task and args.rl_config_file is None
-        and args.robot == 'nero' and args.action_mode == 'task_space_vertical_down'
+        and args.robot in {'nero', 'panda'} and args.action_mode == 'task_space_vertical_down'
         and args.observation_mode == 'state' and args.controller_profile == 'enhanced6_bounded_dls_v1'
         and args.curriculum_stage_steps > 0 and args.eval_freq == 0 and not custom_course)
     if args.rollout_ability_curriculum is None:
