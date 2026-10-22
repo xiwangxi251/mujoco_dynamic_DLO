@@ -9,6 +9,12 @@ PPO_EXECUTION_PROFILES = {'nero': {
     'controller_profile': 'enhanced6_bounded_dls_v1',
     'table_execution_guard': True,
     'disable_table_finger_collision_filter': True,
+}, 'panda': {
+    'robot': 'panda',
+    'action_mode': 'task_space_vertical_down',
+    'controller_profile': 'enhanced6_bounded_dls_v1',
+    'table_execution_guard': True,
+    'disable_table_finger_collision_filter': True,
 }, 'legacy': {
     'robot': 'panda',
     'action_mode': 'task_space',
@@ -66,8 +72,9 @@ def configure_target_training_defaults(args, argv):
                              '--execution-profile nero or --execution-profile legacy.')
         args.execution_defaults_source = 'checkpoint'
     else:
-        defaults = PPO_EXECUTION_PROFILES[profile or 'nero']
-        args.execution_defaults_source = ('explicit_profile:' if profile else 'fresh_default:')+(profile or 'nero')
+        resolved_profile = profile or ('panda' if args.robot == 'panda' else 'nero')
+        defaults = PPO_EXECUTION_PROFILES[resolved_profile]
+        args.execution_defaults_source = ('explicit_profile:' if profile else 'fresh_default:')+resolved_profile
     for key in PPO_EXECUTION_PROFILES['nero']:
         if getattr(args, key) is None:
             setattr(args, key, defaults[key])

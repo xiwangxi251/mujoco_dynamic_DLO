@@ -33,8 +33,8 @@ def configure_profile(config, profile):
     if profile not in CONTROLLER_PROFILES:
         raise ValueError(f"unknown controller profile: {profile}")
     if profile != "legacy":
-        if config.robot != "nero":
-            raise ValueError("enhanced6_bounded_dls_v1 requires NERO")
+        if config.robot not in {"nero", "panda"}:
+            raise ValueError("enhanced6_bounded_dls_v1 requires a supported seven-joint robot")
         config.frame_skip = 10
         # The serialized arm switch also governs profile reconfiguration.
         config.arm_acceleration_limit_enabled = (
@@ -128,4 +128,4 @@ def add_controller_arguments(parser):
     import argparse
     parser.add_argument("--controller-profile", choices=CONTROLLER_PROFILES, default="legacy")
     parser.add_argument("--table-execution-guard", action=argparse.BooleanOptionalAction, default=False,
-                        help="enable 500 Hz near-table command projection (NERO enhanced6)")
+                        help="enable 500 Hz near-table command projection (enhanced6)")

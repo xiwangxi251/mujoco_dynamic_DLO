@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import math
@@ -165,6 +165,33 @@ def robot_spec(name: str) -> RobotSpec:
         supported = ", ".join(sorted(ROBOT_SPECS))
         raise ValueError(f"unsupported robot {name!r}; choose one of {supported}") from error
 
+
+def execution_robot_spec(config) -> RobotSpec:
+    """Panda enhanced6 uses the NERO task frame; legacy layouts stay frozen."""
+    spec = robot_spec(config.robot)
+    if spec.name == "panda" and config.controller_profile == "enhanced6_bounded_dls_v1":
+        return replace(spec, base_offset=ROBOT_SPECS["nero"].base_offset,
+                       # Offline FK calibration to NERO's ready TCP (0.70, 0, 0.25),
+                       # approach down, closing axis +Y. No reset-time IK or teleport.
+                       ready_arm_qpos=(0.2054665043, -0.5203041084, -0.2175731198,
+                                       -2.7928415042, -0.1416166055, 2.2777934374,
+                                       -2.2478998178))
+    return spec
+
+
+@lru_cache(maxsize=8)
+def _legacy_replay_node_names(source_robot: str, body_ids: tuple[int, ...]) -> tuple[str, ...]:
+    """Resolve archived numeric IDs against their declared source robot scene.
+
+    Names must still match every target material node in order; a mere constant
+    ID shift or equal node count is insufficient evidence.
+    """
+    model, _ = CableGraspEnv._load_model(EnvConfig(robot=source_robot))
+    if any(i < 0 or i >= model.nbody for i in body_ids):
+        raise ValueError('Archived replay node IDs exceed the declared source model')
+    return tuple(model.body(i).name for i in body_ids)
+
+
 @lru_cache(maxsize=4)
 def _cached_gravity_robot_model(xml_path: str) -> mujoco.MjModel:
     """Compile one robot-only model for gravity terms, without scene bodies.
@@ -175,6 +202,10 @@ def _cached_gravity_robot_model(xml_path: str) -> mujoco.MjModel:
     500 Hz physics substep.
     """
 
+    if Path(xml_path).resolve() == PANDA_XML_PATH.resolve():
+        return mujoco.MjModel.from_xml_string(
+            Path(xml_path).read_text(encoding="utf-8"),
+            assets=_panda_assets(str(resolve_menagerie_panda_dir())))
     return mujoco.MjModel.from_xml_path(xml_path)
 
 
@@ -748,8 +779,6 @@ class EnvConfig:
             raise ValueError("Unknown controller_profile")
         if not isinstance(self.table_execution_guard_enabled, bool):
             raise ValueError("table_execution_guard_enabled must be boolean")
-        if (self.controller_profile != "legacy" or self.table_execution_guard_enabled) and self.robot != "nero":
-            raise ValueError("Enhanced6 and table guard require NERO")
         if self.table_execution_guard_enabled and self.controller_profile == "legacy":
             raise ValueError("table_execution_guard requires enhanced6_bounded_dls_v1")
         if not isinstance(self.arm_acceleration_limit_enabled, bool):
@@ -1303,7 +1332,7 @@ class CableGraspEnv:
 
     def __init__(self, config: EnvConfig | None = None):
         self.config = config or EnvConfig()
-        self.robot_spec = robot_spec(self.config.robot)
+        self.robot_spec = execution_robot_spec(self.config)
         self.robot = self.robot_spec.name
         self.GRASP_CENTER_LOCAL = np.asarray(
             self.robot_spec.grasp_center_local, dtype=float
@@ -1350,17 +1379,16 @@ class CableGraspEnv:
         ], dtype=int)
         self.arm_qpos_adr = self.model.jnt_qposadr[self.arm_joint_ids].copy()
         self.arm_dof_adr = self.model.jnt_dofadr[self.arm_joint_ids].copy()
-        # Torque compensation is currently part of the NERO profile contract.
-        # Other robot models may expose different actuator names (or no arm
-        # position actuators), so leave their legacy path untouched.
-        self._arm_actuator_ids = (
-            np.asarray([
-                id_of(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-                for name in self.robot_spec.arm_joint_names
-            ], dtype=int)
-            if self.robot == "nero"
-            else np.empty(0, dtype=int)
-        )
+        # Resolve joint transmissions rather than assuming actuator == joint name.
+        arm_actuators = []
+        for joint in self.arm_joint_ids:
+            matches = np.flatnonzero(
+                (self.model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT)
+                & (self.model.actuator_trnid[:, 0] == joint))
+            if len(matches) != 1:
+                raise ValueError("Each arm joint must have one position actuator")
+            arm_actuators.append(int(matches[0]))
+        self._arm_actuator_ids = np.asarray(arm_actuators, dtype=int)
         self._gravity_ff_enabled = False
         self._gravity_model: mujoco.MjModel | None = None
         self._gravity_data: mujoco.MjData | None = None
@@ -1803,8 +1831,18 @@ class CableGraspEnv:
         control_dt = float(
             self.model.opt.timestep * max(1, self.config.frame_skip)
         )
-        bank.check_compatible(np.asarray(self.cable_ids), control_dt)
+        self._check_replay_bank_compatible(bank, control_dt)
         return bank
+
+    def _check_replay_bank_compatible(self, bank, control_dt):
+        identities = {}
+        source_robot = bank.meta.get('robot')
+        if source_robot in ROBOT_SPECS and source_robot != self.robot:
+            identities = dict(
+                node_names=tuple(self.model.body(int(i)).name for i in self.cable_ids),
+                bank_node_names=_legacy_replay_node_names(
+                    source_robot, tuple(map(int, bank.cable_ids))))
+        bank.check_compatible(np.asarray(self.cable_ids), control_dt, **identities)
 
     def _prepare_replay_entry(self) -> None:
         """选择本回合的回放条目与追踪节点并预计算参考轨迹。
@@ -1876,7 +1914,7 @@ class CableGraspEnv:
         control_dt = float(
             self.model.opt.timestep * max(1, self.config.frame_skip)
         )
-        bank.check_compatible(np.asarray(self.cable_ids), control_dt)
+        self._check_replay_bank_compatible(bank, control_dt)
         return bank
 
     def _prepare_initial_shape(
@@ -2757,8 +2795,16 @@ class CableGraspEnv:
             mujoco.mj_step(self.model, self.data)
         return self.data.qvel.copy()
 
+    def robot_execution_layout(self) -> dict:
+        return dict(version=("panda_shared_base_enhanced6_v1" if self.robot == "panda"
+                             and self.config.controller_profile != "legacy" else "original_v1"),
+                    base_offset_m=list(self.robot_spec.base_offset),
+                    ready_arm_qpos_rad=self.READY_ARM_QPOS.tolist(),
+                    approach_axis_local=list(self.robot_spec.approach_axis_local),
+                    closing_axis_local=list(self.robot_spec.closing_axis_local))
+
     def _gravity_bias_for_qpos(self, qpos: np.ndarray) -> np.ndarray:
-        """Evaluate NERO gravity on the cached robot-only model.
+        """Evaluate robot gravity on the cached robot-only model.
 
         The environment and standalone robot XML share the same named arm and
         finger joints, inertias, gravity and base orientation.  The task-frame
@@ -2784,16 +2830,19 @@ class CableGraspEnv:
             raise ValueError("Table execution guard requires enhanced6_bounded_dls_v1")
         if self._profile_actuation_initialized and profile == "legacy":
             raise ValueError("cannot revert an initialized model's actuator gains in-place")
+        if (profile == "enhanced6_bounded_dls_v1" and self.robot == "panda"
+                and self.robot_spec.base_offset != ROBOT_SPECS["nero"].base_offset):
+            raise ValueError("Construct Panda with enhanced6 before compiling its task-frame layout")
         configure_profile(self.config, profile)
-        if profile == "enhanced6_bounded_dls_v1" and self.robot == "nero":
+        if profile == "enhanced6_bounded_dls_v1":
             if not self._profile_actuation_initialized:
-                for joint_name in self.robot_spec.arm_joint_names:
-                    actuator_id = id_of(
-                        self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, joint_name
-                    )
-                    self.model.actuator_gainprm[actuator_id, 0] *= 4.0
-                    self.model.actuator_biasprm[actuator_id, 1] *= 4.0
-                    self.model.actuator_biasprm[actuator_id, 2] *= 2.0
+                # NERO's calibration is not a universal gain multiplier. Panda
+                # keeps its native PD gains, damping and actuator force limits.
+                if self.robot == "nero":
+                    for actuator_id in self._arm_actuator_ids:
+                        self.model.actuator_gainprm[actuator_id, 0] *= 4.0
+                        self.model.actuator_biasprm[actuator_id, 1] *= 4.0
+                        self.model.actuator_biasprm[actuator_id, 2] *= 2.0
                 self._profile_actuation_initialized = True
             self._gravity_ff_enabled = True
             if self._gravity_model is None:
@@ -5506,7 +5555,7 @@ class CableGraspEnv:
             )
         mujoco.mj_loadAllPluginLibraries(str(plugin_dir))
 
-        selected_robot = robot_spec(config.robot)
+        selected_robot = execution_robot_spec(config)
         if not selected_robot.xml_path.is_file():
             raise FileNotFoundError(
                 f"Repository-owned {selected_robot.name} model definition is missing: "

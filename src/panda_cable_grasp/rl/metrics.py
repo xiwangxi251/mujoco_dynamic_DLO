@@ -47,6 +47,11 @@ class TrainingMetricsCallback(BaseCallback):
         self._rollout_capture_ready: list[float] = []
         self._rollout_capture_close_events: list[float] = []
         self._rollout_premature_close_events: list[float] = []
+        self._execution_diagnostics = {key: [] for key in (
+            'tcp_orientation_error_rad', 'tcp_position_error_m',
+            'ik_linear_residual_m_s', 'ik_angular_residual_rad_s',
+            'joint_position_margin_rad', 'table_guard_last_substep_active',
+            'acceleration_limit_ratio', 'low_level_velocity_guard_ratio')}
 
     def _on_training_start(self) -> None:
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +116,12 @@ class TrainingMetricsCallback(BaseCallback):
                 action_batch = action_batch[None, :]
             self._rollout_actions.append(action_batch.copy())
         for info in infos:
+            for key, values in self._execution_diagnostics.items():
+                value = (float(bool(info.get('table_execution_guard', {}).get('last_substep_active', False)))
+                         if key == 'table_guard_last_substep_active' and isinstance(info.get('table_execution_guard'), dict)
+                         else info.get(key))
+                if value is not None and np.isfinite(value):
+                    values.append(float(value))
             self._rollout_ik_scales.append(
                 float(info.get("ik_velocity_scale", 1.0))
             )
@@ -245,6 +256,21 @@ class TrainingMetricsCallback(BaseCallback):
         return True
 
     def _on_rollout_end(self) -> None:
+        for key, values in self._execution_diagnostics.items():
+            if values:
+                # Keep suffixes visible in SB3's fixed-width text logger too.
+                label = {'tcp_orientation_error_rad': 'tcp_rot_error_rad',
+                         'tcp_position_error_m': 'tcp_pos_error_m',
+                         'ik_linear_residual_m_s': 'ik_xyz_residual_m_s',
+                         'ik_angular_residual_rad_s': 'ik_rot_residual_rad_s',
+                         'joint_position_margin_rad': 'joint_margin_rad',
+                         'table_guard_last_substep_active': 'table_guard_active',
+                         'acceleration_limit_ratio': 'accel_limit_ratio',
+                         'low_level_velocity_guard_ratio': 'velocity_guard_ratio'}[key]
+                self.logger.record(f'control/{label}_mean', float(np.mean(values)))
+                self.logger.record(f'control/{label}_max', float(np.max(values)))
+                self.logger.record(f'control/{label}_min', float(np.min(values)))
+            values.clear()
         if self._rollout_actions:
             actions = np.concatenate(self._rollout_actions, axis=0)
             for index in range(actions.shape[1]):

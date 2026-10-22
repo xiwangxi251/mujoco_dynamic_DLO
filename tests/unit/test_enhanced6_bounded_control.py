@@ -181,7 +181,13 @@ def test_ppo_delta_semantics_full6_and_execution_guard():
 
 
 def test_invalid_profile_and_guard_combinations_fail_early():
-    with pytest.raises(ValueError):
-        EnvConfig(robot="panda", controller_profile=PROFILE)
+    assert EnvConfig(robot="panda", controller_profile=PROFILE).robot == "panda"
     with pytest.raises(ValueError):
         EnvConfig(robot="nero", table_execution_guard_enabled=True)
+    legacy = CableGraspEnv(EnvConfig(robot="panda"))
+    try:
+        with pytest.raises(ValueError, match="before compiling"):
+            legacy.configure_controller_profile(PROFILE)
+        assert legacy.config.controller_profile == "legacy" and not legacy._gravity_ff_enabled
+    finally:
+        legacy.close()
