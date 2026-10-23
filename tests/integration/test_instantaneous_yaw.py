@@ -57,12 +57,12 @@ def test_full_action_range_and_tilt_correction(env):
     rotation = env._vertical_down_rotation()
     tilted = Rotation.from_rotvec([.1, 0., 0.]).as_matrix() @ rotation
     omega = env._instantaneous_yaw_velocity(tilted, .08, .02)
-    np.testing.assert_allclose(omega, [-1., 0., 4.], atol=1e-10)
+    np.testing.assert_allclose(omega, [-5., 0., 4.], atol=1e-10)
     # Exactly upside-down must also produce a finite transverse correction.
     inverted = Rotation.from_rotvec([np.pi, 0., 0.]).as_matrix() @ rotation
     correction = env._instantaneous_yaw_velocity(inverted, 0., .02)
     assert np.all(np.isfinite(correction))
-    assert np.linalg.norm(correction) == pytest.approx(10*np.pi)
+    assert np.linalg.norm(correction) == pytest.approx(50*np.pi)
     assert correction[2] == pytest.approx(0., abs=1e-10)
 
 

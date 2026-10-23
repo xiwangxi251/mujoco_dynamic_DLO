@@ -11,7 +11,7 @@ from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig
 from panda_cable_grasp.env.kinematics import quat_error, rotation_to_quat
 from panda_cable_grasp.env.table_execution_guard import TableExecutionGuard
 from panda_cable_grasp.policies.scripted import DynamicCableGraspPolicy, PolicyConfig
-from panda_cable_grasp.rl.environment import VerticalDownRLCableGraspEnv
+from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspEnv
 from panda_cable_grasp.dynamicvla.adapter import DynamicVLATaskSpaceAdapter
 
 
@@ -154,8 +154,10 @@ def test_scripted_and_absolute_pose_adapter_use_identical_full6(enhanced):
     np.testing.assert_allclose(adapter.action(), action, atol=1e-10, rtol=0)
 
 
-def test_ppo_delta_semantics_full6_and_execution_guard():
+@pytest.mark.parametrize('yaw_mode,gain', [('instantaneous', 50.), ('accumulated_target', 10.)])
+def test_ppo_delta_semantics_full6_and_execution_guard(yaw_mode, gain):
     env = VerticalDownRLCableGraspEnv(robot="nero", controller_profile=PROFILE,
+                                      rl_config=RLConfig(yaw_control_mode=yaw_mode),
                                       table_execution_guard_enabled=True,
                                       table_finger_collision_filter_enabled=False)
     try:
@@ -169,7 +171,7 @@ def test_ppo_delta_semantics_full6_and_execution_guard():
         error = quat_error(rotation_to_quat(base.data.xmat[base.hand_id].reshape(3, 3)),
                            rotation_to_quat(env._desired_hand_rotation))
         _, expected, _ = solve_bounded_full6(j,
-            env.rl_config.translation_delta_scale*action[:3]/.02, 10.*error,
+            env.rl_config.translation_delta_scale*action[:3]/.02, gain*error,
             base.data.qpos[base.arm_qpos_adr], base.ready_qpos[:7],
             base._arm_velocity_limits, ranges[:,0], ranges[:,1])
         np.testing.assert_allclose(result[:7], expected, atol=1e-10, rtol=0)

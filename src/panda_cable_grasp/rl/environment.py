@@ -2914,7 +2914,9 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
                 self.base_env.gripper_closing_axis_local))
         else:
             tilt_error = np.zeros(3)
-        velocity = self._full6_control_profile.angular_gain * tilt_error
+        # This vertical-down decoder uses 50/s for tilt correction as requested;
+        # the shared profile gain still governs the historical pose decoder.
+        velocity = 50.0 * tilt_error
         velocity[2] += yaw_delta / control_dt
         return velocity
 
