@@ -12,6 +12,12 @@ PPO 新训练可用 `--robot panda` 或 `--execution-profile panda` 选择 Panda
 fast 训练回合课程、2000 万步和 48 worker 默认设置。全局默认机器人仍为 NERO；
 历史 Panda 配置用 `--execution-profile legacy`，续训和评估恢复保存的执行配置。
 
+新建 PPO 动作尺度为 `translation_delta_scale=0.018` m/步、
+`yaw_delta_scale=0.080` rad/步。垂直向下模式默认采用 `yaw_control_mode=instantaneous`：
+yaw 按本拍转角除以控制周期解码，不累加历史朝向目标，同时保留基于实际姿态的向下倾斜纠正。
+已有 checkpoint 续训和评估保留保存的尺度与解码；旧配置缺失时恢复原 `0.010` / `0.020`
+及 `accumulated_target`。新旧接口分开标记，详见[动作解码约定](docs/reference/ppo_action_decoder.md)。
+
 PPO 的“加速度约束纳入 IK 求解”是独立选项，**默认关闭**。训练或回放可用
 `--ik-acceleration-constraints` 开启，用 `--no-ik-acceleration-constraints` 显式关闭；
 需要增强控制器和已开启的关节目标加速度限制。该开关写入 `rl_config`，续训、回放恢复

@@ -13,13 +13,16 @@ from panda_cable_grasp.rl.evaluate import evaluation_rl_config
 
 
 def checkpoint(root, rl=None, **extra):
+    from panda_cable_grasp.rl.resume_config import restored_action_values
+    interface = action_interface_version('task_space_vertical_down',
+        RLConfig(**restored_action_values(rl)) if rl is not None else None)
     root.mkdir(parents=True, exist_ok=True)
     model = root / 'model.zip'
     with zipfile.ZipFile(model, 'w') as archive:
         archive.writestr('data', json.dumps(dict(
-            rl_interface_version=action_interface_version('task_space_vertical_down'))))
+            rl_interface_version=interface)))
     config = dict(robot='nero', action_mode='task_space_vertical_down',
-        rl_interface_version=action_interface_version('task_space_vertical_down'),
+        rl_interface_version=interface,
         controller_profile='enhanced6_bounded_dls_v1', table_execution_guard_enabled=True,
         table_finger_collision_filter_enabled=False, eval_freq=0, eval_workers=0,
         ordinary_family_curriculum=False, rollout_ability_curriculum=False,

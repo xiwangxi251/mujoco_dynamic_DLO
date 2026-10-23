@@ -55,8 +55,11 @@ class RLConfig:
     target_wrong_event_cap: float = 8.0
     cable_position_scale: float = 0.50
     cable_velocity_scale: float = 1.0
-    translation_delta_scale: float = 0.010
-    yaw_delta_scale: float = 0.020
+    translation_delta_scale: float = 0.018
+    yaw_delta_scale: float = 0.080
+    # Vertical-down actions use this step's yaw increment / control period.
+    # Archived configurations restore accumulated_target explicitly.
+    yaw_control_mode: str = "instantaneous"
     arm_velocity_limits_enabled: bool = True
     # None preserves historical controller defaults for archived checkpoints.
     arm_acceleration_limits_enabled: bool | None = None
@@ -154,6 +157,8 @@ class RLConfig:
     safety_penalty_ramp_env_steps: int = 5_000
 
     def __post_init__(self) -> None:
+        if self.yaw_control_mode not in {"instantaneous", "accumulated_target"}:
+            raise ValueError("Unknown yaw_control_mode")
         if not isinstance(self.ik_acceleration_constraints_enabled, bool):
             raise ValueError("ik_acceleration_constraints_enabled must be boolean")
         if self.arm_acceleration_limits_enabled is not None and not isinstance(self.arm_acceleration_limits_enabled, bool):
@@ -302,11 +307,13 @@ ACTION_MODES = (
 )
 
 
-def action_interface_version(action_mode: str) -> str:
+def action_interface_version(action_mode: str, rl_config: RLConfig | None = None) -> str:
     """Return the checkpoint interface marker for an action parameterization."""
     if action_mode == TASK_SPACE_ACTION_MODE:
         return "baseline_v4"
     if action_mode == VERTICAL_DOWN_TASK_SPACE_ACTION_MODE:
+        if rl_config is not None and rl_config.yaw_control_mode == "instantaneous":
+            return "baseline_v7_vertical_down_instantaneous_yaw"
         return "baseline_v6_task_space_vertical_down"
     if action_mode == JOINT_TARGET_ACTION_MODE:
         return "baseline_v5_joint_target"
@@ -1172,13 +1179,29 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         linear_velocity = world_translation / control_dt
 
         yaw_delta = self.rl_config.yaw_delta_scale * float(normalized[3])
-        self._desired_hand_rotation = (
-            self._rotation_about_z(yaw_delta) @ self._desired_hand_rotation
+        instantaneous_yaw = (
+            self.action_mode == VERTICAL_DOWN_TASK_SPACE_ACTION_MODE
+            and self.rl_config.yaw_control_mode == "instantaneous"
         )
+        if instantaneous_yaw:
+            # A diagnostic target for this step only; never integrate old yaw.
+            # Ready-period requests must not change even diagnostic references.
+            if not self._ready_action_wait():
+                self._desired_hand_rotation = (
+                    self._rotation_about_z(yaw_delta) @ self._vertical_down_rotation()
+                )
+        else:
+            self._desired_hand_rotation = (
+                self._rotation_about_z(yaw_delta) @ self._desired_hand_rotation
+            )
         current_quat = rotation_to_quat(hand_rotation)
         desired_quat = rotation_to_quat(self._desired_hand_rotation)
         orientation_error = quat_error(current_quat, desired_quat)
         angular_velocity = orientation_error / control_dt
+        if instantaneous_yaw:
+            angular_velocity = self._instantaneous_yaw_velocity(
+                hand_rotation, yaw_delta, control_dt
+            )
         angular_speed = float(np.linalg.norm(angular_velocity))
         angular_limit = float(self.base_env.config.hand_angular_velocity_limit)
         if self.rl_config.arm_velocity_limits_enabled and angular_speed > angular_limit:
@@ -1187,13 +1210,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         jacp, jacr = self.base_env._hand_jacobian()
         jacobian = np.vstack((jacp, jacr))[:, self.base_env.arm_dof_adr]
         if self.base_env.config.controller_profile == "enhanced6_bounded_dls_v1":
-            linear_velocity, angular_velocity = delta_pose_twist(
+            linear_velocity, pose_angular_velocity = delta_pose_twist(
                 world_translation,
                 control_dt,
                 orientation_error,
                 self._full6_control_profile,
                 velocity_limits_enabled=self.rl_config.arm_velocity_limits_enabled,
             )
+            if not instantaneous_yaw:
+                angular_velocity = pose_angular_velocity
             q_current = self.data.qpos[self.base_env.arm_qpos_adr]
             command_bounds = {}
             if (self.rl_config.ik_acceleration_constraints_enabled
@@ -2419,6 +2444,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["rl_grasped_body_id"] = self._locked_body_id
         result["ik_velocity_scale"] = self._last_ik_velocity_scale
         result["ik_acceleration_constraints_enabled"] = self.rl_config.ik_acceleration_constraints_enabled
+        result["yaw_control_mode"] = self.rl_config.yaw_control_mode
         result['ik_task_residual_mixed_units'] = getattr(self, '_last_ik_task_residual', 0.0)
         if self.action_mode != JOINT_TARGET_ACTION_MODE:
             rotation = self.data.xmat[self.base_env.hand_id].reshape(3, 3)
@@ -2697,7 +2723,7 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
 
     The common action limiter and guarded execution path remain active.  Only
     the original task-space decoder's per-joint velocity rescaling is removed.
-    The gripper's yaw is retained around world Z.
+    Instantaneous yaw requests use actual pose feedback with no yaw target memory.
     """
 
     # A small positive margin prevents the predicted finger meshes from
@@ -2870,6 +2896,27 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
             self.TABLE_FINGER_COLLISION_SAFETY_MARGIN
         )
         return result
+
+    def _instantaneous_yaw_velocity(
+        self, hand_rotation: np.ndarray, yaw_delta: float, control_dt: float,
+    ) -> np.ndarray:
+        """Correct tool tilt while decoding world-Z yaw directly in rad/s."""
+        approach = hand_rotation @ np.asarray(self.base_env.gripper_approach_axis_local)
+        down = np.array([0., 0., -1.])
+        axis = np.cross(approach, down)
+        sine = float(np.linalg.norm(axis))
+        cosine = float(np.clip(approach @ down, -1., 1.))
+        if sine > 1e-10:
+            tilt_error = axis * (np.arctan2(sine, cosine) / sine)
+        elif cosine < 0.:
+            # At exactly upside-down choose the actual transverse closing axis.
+            tilt_error = np.pi * (hand_rotation @ np.asarray(
+                self.base_env.gripper_closing_axis_local))
+        else:
+            tilt_error = np.zeros(3)
+        velocity = self._full6_control_profile.angular_gain * tilt_error
+        velocity[2] += yaw_delta / control_dt
+        return velocity
 
     def _vertical_down_rotation(self) -> np.ndarray:
         current = self.data.xmat[self.base_env.hand_id].reshape(3, 3)

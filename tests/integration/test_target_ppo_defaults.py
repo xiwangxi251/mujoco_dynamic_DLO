@@ -160,6 +160,9 @@ def test_non_target_defaults_reach_physical_execution(tmp_path):
     try:
         assert env.rl_config.ordinary_reward_profile == 'session_height_v1'
         assert env.rl_config.arm_acceleration_limits_enabled is True
+        assert env.rl_config.translation_delta_scale == .018
+        assert env.rl_config.yaw_delta_scale == .080
+        assert env.rl_config.yaw_control_mode == 'instantaneous'
         assert env.base_env.config.arm_acceleration_limit_enabled is True
         observation, _ = env.reset(seed=81)
         assert observation.shape == (99,) and env.action_space.shape == (5,)

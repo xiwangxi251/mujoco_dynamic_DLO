@@ -12,11 +12,13 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
 
 from .environment import RLConfig
+from .resume_config import restored_action_values
 from .exact_budget import install_exact_budget
 from .metrics import TrainingMetricsCallback, plot_training_curves
 from .penalty_ramp import apply_progress
 from .speed_curriculum import (SpeedEnvironment, SpeedState, SpeedPPO, SpeedCallback,
-    PRETRAINING_STEPS, ADDITIONAL_BUDGET, VERSION, schedule_value, atomic, verify_workers)
+    PRETRAINING_STEPS, ADDITIONAL_BUDGET, VERSION, schedule_value, atomic, verify_workers,
+    speed_action_scales)
 
 
 def worker(rank, config, state):
@@ -86,11 +88,12 @@ def main():
     added = start-PRETRAINING_STEPS
     assert 0 <= added < ADDITIONAL_BUDGET and 0 < args.additional <= ADDITIONAL_BUDGET-added
     configuration = dict(plan['configuration'])
-    configuration['rl_config'] = dict(configuration['rl_config'])
+    configuration['rl_config'] = restored_action_values(configuration['rl_config'])
     configuration['workers'] = args.workers
     s = SpeedState(state)
     configuration['rl_config'].update(arm_velocity_limits_enabled=True,
-        arm_velocity_limit_scale=s.scale, translation_delta_scale=.01*s.scale, yaw_delta_scale=.02*s.scale)
+        arm_velocity_limit_scale=s.scale,
+        **speed_action_scales(configuration['rl_config']['yaw_control_mode'], s.scale))
     accepted = {f.name for f in fields(RLConfig)}
     assert not (set(configuration['rl_config'])-accepted)
     env = VecMonitor(SubprocVecEnv([worker(i, configuration, state) for i in range(args.workers)], start_method='spawn'),

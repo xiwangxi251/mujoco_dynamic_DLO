@@ -41,7 +41,7 @@ class RLBaselineContractTests(unittest.TestCase):
         self.assertEqual(info["gripper_switch_count"], 1)
         self.assertLess(info["reward_gripper_switch"], 0.0)
         np.testing.assert_allclose(
-            info["commanded_world_translation"], [0.0, 0.0, 0.01]
+            info["commanded_world_translation"], [0.0, 0.0, self.env.rl_config.translation_delta_scale]
         )
 
     def test_gripper_command_uses_hysteretic_deadband(self) -> None:

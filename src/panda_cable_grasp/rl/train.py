@@ -184,8 +184,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
     """Build one immutable-by-convention reward/action configuration per env."""
     reference = getattr(args, "rl_config_file", None)
     inherited = getattr(args, '_resume_rl_config', None)
-    if reference is not None or inherited:
-        from .resume_config import read_rl_values, explicit_rl_overrides
+    if reference is not None or inherited or getattr(args, 'resume', None) is not None:
+        from .resume_config import read_rl_values, explicit_rl_overrides, restored_action_values
         values = dict(inherited or {})
         if reference is not None:
             values.update(read_rl_values(reference))
@@ -210,7 +210,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             values['action_workspace_path'] = None
             values['action_workspace_sha256'] = None
         values.update(explicit_rl_overrides(args))
-        return RLConfig(**values)
+        return RLConfig(**restored_action_values(values))
     return RLConfig(
         arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
         ik_acceleration_constraints_enabled=bool(getattr(args, 'ik_acceleration_constraints', False)),
@@ -1571,7 +1571,7 @@ def parse_args() -> argparse.Namespace:
             and args.target_node_task and args.observation_mode == "state"
             and args.controller_profile == "enhanced6_bounded_dls_v1"
         )
-        if version != action_interface_version(args.action_mode) and not compatible_legacy:
+        if version != action_interface_version(args.action_mode, rl_config_from_args(args)) and not compatible_legacy:
             parser.error(
                 "--resume checkpoint uses a different RL action interface and "
                 "cannot be continued safely"
@@ -1923,7 +1923,7 @@ def main() -> None:
         "execution_profile_requested": args.execution_profile,
         "execution_defaults_source": args.execution_defaults_source,
         "robot": args.robot,
-        "rl_interface_version": action_interface_version(args.action_mode),
+        "rl_interface_version": action_interface_version(args.action_mode, rl_config_from_args(args)),
         "action_mode": args.action_mode,
         "ready_gripper_version": READY_GRIPPER_VERSION,
         "ready_action_version": READY_ACTION_VERSION,
@@ -2152,7 +2152,9 @@ def main() -> None:
         ),
         "action": (
             f"world-frame delta xyz ({rl_config_from_args(args).translation_delta_scale:g} m vector-norm cap), world-z yaw "
-            f"({rl_config_from_args(args).yaw_delta_scale:g} rad), and one hysteretic open/close gripper command; damped resolved-rate IK"
+            f"({rl_config_from_args(args).yaw_delta_scale:g} rad/step, "
+            f"{rl_config_from_args(args).yaw_control_mode} in vertical-down mode), "
+            "and one hysteretic open/close gripper command; damped resolved-rate IK"
         ),
     }
     if args.workspace_curriculum:

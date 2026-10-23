@@ -13,7 +13,7 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from panda_cable_grasp.env.environment import GraspState
-from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
+from panda_cable_grasp.rl.environment import RLConfig, make_rl_env, action_interface_version
 from panda_cable_grasp.rl.evaluate import evaluation_rl_config
 from panda_cable_grasp.rl.target_node import warm_start_policy
 
@@ -160,7 +160,7 @@ class WarmStartTests(unittest.TestCase):
                 source.save(path / 'source')
                 (path / 'training_config.json').write_text(json.dumps({
                     'action_mode': 'task_space_vertical_down',
-                    'rl_interface_version': 'baseline_v6_task_space_vertical_down',
+                    'rl_interface_version': action_interface_version('task_space_vertical_down', RLConfig()),
                 }))
                 warm_start_policy(target, path / 'source.zip')
                 x = np.random.default_rng(9).uniform(-1, 1, (16, 99)).astype(np.float32)

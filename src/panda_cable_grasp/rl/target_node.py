@@ -211,8 +211,9 @@ def warm_start_policy(destination, checkpoint: Path):
 
     checkpoint = Path(checkpoint)
     mode = destination.get_env().get_attr('action_mode')[0]
+    config = destination.get_env().get_attr('rl_config')[0]
     if (checkpoint_action_mode(checkpoint) != mode
-            or checkpoint_interface_version(checkpoint) != action_interface_version(mode)):
+            or checkpoint_interface_version(checkpoint) != action_interface_version(mode, config)):
         raise ValueError('warm-start checkpoint action interface differs')
     source = PPO.load(checkpoint, device=destination.device, custom_objects={
         'learning_rate': 0.0, 'lr_schedule': lambda _: 0.0, 'clip_range': 0.2,

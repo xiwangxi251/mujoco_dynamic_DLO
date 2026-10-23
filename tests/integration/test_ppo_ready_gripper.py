@@ -12,11 +12,13 @@ from panda_cable_grasp.rl.future_geometry import FutureGeometryObservation
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "speed", "future"))
-def test_close_policy_stays_physically_open_until_unlock(mode):
+@pytest.mark.parametrize("yaw_mode", ("instantaneous", "accumulated_target"))
+def test_close_policy_stays_physically_open_until_unlock(mode, yaw_mode):
     core = VerticalDownRLCableGraspEnv(
         robot="nero", scenario_names=("dev_static_x075_v1",),
         controller_profile="enhanced6_bounded_dls_v1",
-        rl_config=RLConfig(arm_velocity_limit_scale=2. if mode == "speed" else 1.),
+        rl_config=RLConfig(arm_velocity_limit_scale=2. if mode == "speed" else 1.,
+                           yaw_control_mode=yaw_mode),
     )
     env = FutureGeometryObservation(core) if mode == "future" else core
     try:
@@ -57,15 +59,19 @@ def test_close_policy_stays_physically_open_until_unlock(mode):
         assert core.execution_configuration()["ready_action_version"] == READY_ACTION_VERSION
 
         # A deadband command must not replay the ignored close request.
+        expected_rotation = (core._vertical_down_rotation() if yaw_mode == "instantaneous"
+                             else initial_rotation)
         _, _, _, _, info = env.step(np.zeros(5))
         assert not info["ready_gripper_open_active"]
         assert not info["ready_action_wait_active"]
         assert not info["gripper_closed"] and info["gripper_switch_count"] == 0
-        np.testing.assert_array_equal(core._desired_hand_rotation, initial_rotation)
+        np.testing.assert_allclose(core._desired_hand_rotation, expected_rotation, atol=1e-14, rtol=0.)
         assert info["reward_action_rate"] == info["reward_action_magnitude"] == 0.
+        expected_rotation = core._rotation_about_z(core.rl_config.yaw_delta_scale) @ (
+            core._vertical_down_rotation() if yaw_mode == "instantaneous" else initial_rotation)
         _, _, _, _, info = env.step(action)
         np.testing.assert_allclose(core._desired_hand_rotation,
-            core._rotation_about_z(core.rl_config.yaw_delta_scale) @ initial_rotation,
+            expected_rotation,
             atol=1e-14, rtol=0.)
         np.testing.assert_array_equal(info["effective_policy_action"], action)
         assert info["reward_action_magnitude"] == pytest.approx(

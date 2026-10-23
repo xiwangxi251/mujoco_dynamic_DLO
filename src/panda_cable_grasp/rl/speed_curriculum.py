@@ -91,13 +91,19 @@ class SpeedState:
         self.stall_notified = False
 
 
+def speed_action_scales(mode, scale):
+    """New decoders scale the new action range; archived runs retain theirs."""
+    translation, yaw = (.018, .080) if mode == 'instantaneous' else (.010, .020)
+    return dict(translation_delta_scale=translation*scale, yaw_delta_scale=yaw*scale)
+
+
 class SpeedEnvironment(VerticalDownRLCableGraspEnv):
     """Keep execution and action scales consistent through every reset."""
     def configure_speed_stage(self, state):
         s = SpeedState(state)
         self.rl_config = replace(self.rl_config, arm_velocity_limits_enabled=True,
             arm_velocity_limit_scale=s.scale,
-            translation_delta_scale=.01*s.scale, yaw_delta_scale=.02*s.scale)
+            **speed_action_scales(self.rl_config.yaw_control_mode, s.scale))
         self.base_env.config.arm_velocity_limits_enabled = True
         self.base_env.config.arm_velocity_limit_scale = s.scale
         configure_profile(self.base_env.config, 'enhanced6_bounded_dls_v1')
@@ -133,12 +139,13 @@ def verify_workers(audits, state, original_compiled=None):
         raise ValueError('No worker audit')
     for a in audits:
         r, e, f = a['rl_config'], a['env_config'], a['effective_full6_profile']
-        assert r['translation_delta_scale'] == .01*s.scale
-        assert r['yaw_delta_scale'] == .02*s.scale
+        scales = speed_action_scales(r.get('yaw_control_mode', 'accumulated_target'), s.scale)
+        assert r['translation_delta_scale'] == scales['translation_delta_scale']
+        assert r['yaw_delta_scale'] == scales['yaw_delta_scale']
         assert r['arm_velocity_limits_enabled'] and r['arm_velocity_limit_scale'] == s.scale
         assert e['arm_velocity_limits_enabled'] and e['arm_velocity_limit_scale'] == s.scale
         assert e['hand_cartesian_velocity_limit_enabled'] and not e['arm_acceleration_limit_enabled']
-        assert e['hand_linear_velocity_limit'] == .9*s.scale and e['hand_angular_velocity_limit'] == 2*s.scale
+        assert e['hand_linear_velocity_limit'] == .9*s.scale and e['hand_angular_velocity_limit'] == 4*s.scale
         assert f == asdict(scaled_full6_profile(s.scale))
         np.testing.assert_allclose(a['effective_arm_joint_velocity_limits'], np.asarray(e['arm_joint_velocity_limits'])*s.scale)
         assert e['gripper_finger_velocity_limit'] == .2 and e['table_execution_guard_enabled']
@@ -211,8 +218,8 @@ class SpeedCallback(BaseCallback):
         self.model.ordinary_evaluation_difficulty = 0. if phase == 14 else PHASES[phase][1]
         self.model.ordinary_evaluation_scenarios = ALL_SCENES if phase == 14 else GROUPS[PHASES[phase][0]]
         self.configuration['rl_config'].update(arm_velocity_limits_enabled=True,
-            arm_velocity_limit_scale=self.state.scale, translation_delta_scale=.01*self.state.scale,
-            yaw_delta_scale=.02*self.state.scale)
+            arm_velocity_limit_scale=self.state.scale,
+            **speed_action_scales(self.configuration['rl_config'].get('yaw_control_mode', 'accumulated_target'), self.state.scale))
         self.configuration.update(c_speed_state=self.state.record(), model_global_steps=self.model.num_timesteps,
                                   c_added_steps=self.added)
 

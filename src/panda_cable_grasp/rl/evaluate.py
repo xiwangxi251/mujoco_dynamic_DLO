@@ -196,6 +196,7 @@ def checkpoint_action_mode(checkpoint: Path) -> str:
 def evaluation_rl_config(args) -> RLConfig:
     """Restore goal-task parameters from the checkpoint's own manifest."""
     from dataclasses import fields
+    from .resume_config import restored_action_values
     saved = {}
     checkpoint = Path(args.model).resolve()
     for directory in (checkpoint.parent, *checkpoint.parents):
@@ -205,6 +206,7 @@ def evaluation_rl_config(args) -> RLConfig:
             break
     allowed = {field.name for field in fields(RLConfig)}
     values = {key: value for key, value in saved.items() if key in allowed}
+    values = restored_action_values(values)
     override = getattr(args, 'ik_acceleration_constraints', None)
     if override is not None:
         values['ik_acceleration_constraints_enabled'] = override
@@ -630,7 +632,7 @@ def _manifest(
             ),
             "grasp_aperture_qualification_enabled": False,
             "target_termination_version": "public_success_or_original_timeout_v1",
-            "rl_interface_version": action_interface_version(args.action_mode),
+            "rl_interface_version": action_interface_version(args.action_mode, env.rl_config),
             "observation_interface_version": ('state99_future3s_1419_v1' if getattr(args, 'future_geometry', False)
                                                else "target_node_state_v1" if env.goal else "baseline_state_v1"),
             "future_geometry": (getattr(model, 'future_geometry_protocol', None)
@@ -1666,7 +1668,7 @@ def main() -> None:
         arguments.action_mode = checkpoint_action_mode(arguments.model)
     interface_version = checkpoint_interface_version(arguments.model)
     if (
-        interface_version != action_interface_version(arguments.action_mode)
+        interface_version != action_interface_version(arguments.action_mode, evaluation_rl_config(arguments))
         and not arguments.allow_incompatible_interface
     ):
         raise SystemExit(

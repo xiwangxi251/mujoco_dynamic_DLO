@@ -20,6 +20,15 @@ ARGUMENTS = {
 }
 
 
+def restored_action_values(values):
+    """Missing action fields in historical manifests retain their old contract."""
+    result = dict(values)
+    result.setdefault('translation_delta_scale', .010)
+    result.setdefault('yaw_delta_scale', .020)
+    result.setdefault('yaw_control_mode', 'accumulated_target')
+    return result
+
+
 def read_rl_values(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     values = data.get('rl_config', data)
