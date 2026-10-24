@@ -38,5 +38,27 @@ def point_jacobian(
     return jac_pos, jac_rot
 
 
-__all__ = ["point_jacobian", "quat_error", "rotation_to_quat"]
+__all__ = ["current_kinematics", "point_jacobian", "quat_error", "rotation_to_quat"]
+
+
+def current_kinematics(base) -> mujoco.MjData:
+    """Refresh a reusable, per-environment MjData from current state inputs.
+
+    After mj_step, live position-dependent caches can precede the integrated
+    qpos. Geometry and Jacobian consumers must use the same current kinematics.
+    Only kinematics and subtree COMs are needed; running mj_forward on live data
+    would also overwrite contacts, forces and solver caches. Refresh every call
+    so reset/manual state edits and mocap changes at unchanged time are covered.
+    """
+    data = getattr(base, '_current_kinematics_data', None)
+    if data is None:
+        data = base._current_kinematics_data = mujoco.MjData(base.model)
+    data.qpos[:] = base.data.qpos
+    data.qvel[:] = base.data.qvel
+    data.mocap_pos[:] = base.data.mocap_pos
+    data.mocap_quat[:] = base.data.mocap_quat
+    data.time = base.data.time
+    mujoco.mj_kinematics(base.model, data)
+    mujoco.mj_comPos(base.model, data)
+    return data
 

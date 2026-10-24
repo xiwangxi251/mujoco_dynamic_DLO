@@ -2862,10 +2862,14 @@ class CableGraspEnv:
         return applied_action
 
     def _hand_jacobian(self) -> tuple[np.ndarray, np.ndarray]:
+        from .kinematics import current_kinematics
+        data = current_kinematics(self)
+        position = (data.xpos[self.hand_id]
+                    + data.xmat[self.hand_id].reshape(3, 3) @ self.GRASP_CENTER_LOCAL)
         mujoco.mj_jac(
-            self.model, self.data,
+            self.model, data,
             self._hand_jacp, self._hand_jacr,
-            self.hand_position, self.hand_id,
+            position, self.hand_id,
         )
         return self._hand_jacp, self._hand_jacr
 
