@@ -1241,7 +1241,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default=None,
                         help='fresh ordinary default: session_height_v1; saved configurations retain their reward profile')
     parser.add_argument('--lift-only-mode', action=argparse.BooleanOptionalAction, default=None,
-                        help='opt in to geometry-only cable-lift success and lift-only ordinary session_height_v1 rewards')
+                        help='fresh ordinary session_height_v1 default: geometry-only cable-lift success and rewards; '
+                             '--no-lift-only-mode restores grasp-gated behavior; saved/reference settings are preserved')
     parser.add_argument('--ordered-ability-curriculum', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--range-motion-curriculum', action=argparse.BooleanOptionalAction, default=False,
         help='Continuous independent motion parameters with per-cell training episode gates')

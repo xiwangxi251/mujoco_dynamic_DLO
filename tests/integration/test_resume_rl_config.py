@@ -80,6 +80,18 @@ def test_lift_only_mode_is_saved_restored_and_can_be_disabled(tmp_path, monkeypa
         saved=True, effective=False)
 
 
+def test_missing_historical_lift_only_field_stays_off_on_resume_and_evaluation(tmp_path, monkeypatch):
+    saved = asdict(RLConfig())
+    saved.pop('lift_only_mode_enabled')
+    model = checkpoint(tmp_path / 'historical-lift-mode', saved)
+    args = parse(monkeypatch, model)
+    assert not train.rl_config_from_args(args).lift_only_mode_enabled
+    assert not evaluation_rl_config(type('Args', (), {'model': model})()).lift_only_mode_enabled
+    assert 'lift_only_mode_enabled' in args.rl_config_resolution['missing_fields']
+    args = parse(monkeypatch, model, '--lift-only-mode')
+    assert train.rl_config_from_args(args).lift_only_mode_enabled
+
+
 def test_full_config_matches_saved_evaluation_and_first_worker(tmp_path, monkeypatch):
     saved = selected_config()
     model = checkpoint(tmp_path / 'original', saved)
