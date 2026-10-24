@@ -65,7 +65,14 @@ class DynamicVLATaskSpaceAdapter:
         config: DynamicVLAAdapterConfig | None = None,
     ) -> None:
         self.env = env
+        saved = getattr(getattr(env, 'config', None), 'control_pipeline_config', None)
+        if (config is None and saved is not None
+                and saved['layers']['strategy_input'] == 'dynamicvla_pose'):
+            from ..env.control_pipeline import restore_adapter_config
+            config = restore_adapter_config(DynamicVLAAdapterConfig, saved['layers']['adapter'])
         self.config = config or DynamicVLAAdapterConfig()
+        env._control_input_adapter = "dynamicvla_pose"
+        env._control_adapter_config = self.config
         self._gripper_open_ctrl = (
             env.gripper_open_ctrl
             if self.config.gripper_open_ctrl is None

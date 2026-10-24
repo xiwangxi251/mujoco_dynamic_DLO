@@ -1,6 +1,7 @@
 """在冻结场景和相同 seed 上统一评估 scripted、expert 与 PPO。"""
 
 from __future__ import annotations
+from ..env.control_pipeline import pipeline_job_kwargs
 from ..env.control import FULL6_CONTROLLER_PROFILES
 
 import argparse
@@ -297,6 +298,7 @@ def _base_row(
         "cable_friction_scale": float(
             initial_info.get("cable_friction_scale", 1.0)
         ),
+        "control_pipeline_config": initial_info.get("control_pipeline_config"),
         "robot_motion_limit_profile": initial_info.get(
             "robot_motion_limit_profile", "unspecified"
         ),
@@ -612,6 +614,9 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
     from ..env.control import configure_profile
     config = configure_profile(config, job.get("controller_profile", "legacy"))
     config.table_execution_guard_enabled = bool(job.get("table_execution_guard", False))
+    from ..env.control_pipeline import configure_env_from_args
+    from argparse import Namespace
+    configure_env_from_args(config, Namespace(**job))
     config = _config_for_method(config, method)
     config = _recordable_config(config, recording)
 
@@ -971,6 +976,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--output", type=Path, default=output_path("benchmarks"))
     args = parser.parse_args()
+    from ..env.control_pipeline import resolve_cli_pipeline
+    import sys
+    try:
+        resolve_cli_pipeline(args, sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     args.methods = list(dict.fromkeys(args.methods))
     try:
         args.scripted_options = _parse_scripted_options(args.scripted_option)
@@ -1046,6 +1057,8 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         from ..env.control import configure_profile
         config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
         config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
+        from ..env.control_pipeline import configure_env_from_args
+        configure_env_from_args(config, args)
         model_env = CableGraspEnv(config)
         scenario_name = config.scenario_name
         model_path = models_dir / f"{scenario_name}.mjb"
@@ -1055,6 +1068,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         compiled_models[scenario_name] = {
             "path": str(model_path.resolve()),
             "sha256": _sha256(model_path),
+            "control_pipeline_config": model_env.control_pipeline_configuration(),
         }
 
     rows: list[dict[str, Any]] = []
@@ -1105,6 +1119,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                     "compiled_model": model_path,
                     "robot": getattr(args, "robot", "panda"),
                     "controller_profile": getattr(args, "controller_profile", "legacy"),
+                    **pipeline_job_kwargs(args),
                     "table_execution_guard": getattr(args, "table_execution_guard", False),
                 }
                 for episode, seed in enumerate(seeds, start=1)
@@ -1218,6 +1233,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         ),
         "diffusion_policy_model_sha256": _sha256(diffusion_policy_model),
         "controller_profile": getattr(args, "controller_profile", "legacy"),
+        **pipeline_job_kwargs(args),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "robot": getattr(args, "robot", "panda"),
         "source_xml": str(XML_PATH.resolve()),

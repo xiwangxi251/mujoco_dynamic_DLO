@@ -315,7 +315,13 @@ def compose_bounded_pd_gravity(requested_pd, gravity_feedforward, preexisting_ap
 
 def add_controller_arguments(parser):
     import argparse
+    from .control_pipeline import CONTROL_PIPELINES
+    parser.add_argument('--control-pipeline', choices=CONTROL_PIPELINES, default=None,
+                        help='complete strategy-to-actuator pipeline (new default: enhanced7_continuous_v1)')
+    from pathlib import Path
+    parser.add_argument('--control-pipeline-config', type=Path, default=None,
+                        help='restore a saved complete pipeline JSON or training manifest')
     parser.add_argument("--controller-profile", choices=CONTROLLER_PROFILES,
                         default=DEFAULT_CONTROLLER_PROFILE)
-    parser.add_argument("--table-execution-guard", action=argparse.BooleanOptionalAction, default=False,
+    parser.add_argument("--table-execution-guard", action=argparse.BooleanOptionalAction, default=None,
                         help="enable 500 Hz near-table command projection (enhanced6)")

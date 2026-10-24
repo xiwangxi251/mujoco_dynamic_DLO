@@ -65,6 +65,8 @@ def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     from ..env.control import configure_profile
     config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
     config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
+    from ..env.control_pipeline import configure_env_from_args
+    configure_env_from_args(config, args)
     # EnvConfig.__post_init__ intentionally maps its default camera values to
     # NERO's new rig.  For the old-camera control arm, restore the old rig
     # after construction so it is not remapped by that compatibility rule.
@@ -584,6 +586,7 @@ def run_server(args: argparse.Namespace) -> None:
         git_status = git_text("status", "--porcelain=v1")
         manifest = {
             "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "control_pipeline_config": env.control_pipeline_configuration(),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
         "schema_version": 4,
@@ -779,6 +782,12 @@ def parse_args() -> argparse.Namespace:
         help="validate cameras/schema/IK without connecting to or running a model",
     )
     args = parser.parse_args()
+    from ..env.control_pipeline import resolve_cli_pipeline
+    import sys
+    try:
+        resolve_cli_pipeline(args, sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     if args.latency_preset == "node130-gpu1":
         if args.fixed_decision_delay != 0.0 or args.pipeline_discard_steps != 0:
             parser.error("--latency-preset cannot combine with explicit latency values")

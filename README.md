@@ -16,6 +16,10 @@ fast 训练回合课程、2000 万步和 48 worker 默认设置。全局默认�
 `--controller-profile enhanced6_bounded_dls_v1` 选择，原 `legacy` 也保留。
 旧模型续训/评估恢复保存的控制器。版本差异见[控制器版本](docs/reference/controller_profiles.md)。
 
+推荐使用 `--control-pipeline enhanced7_continuous_v1` 统一选择策略输出到执行器的六层配置。
+最终配置和SHA256保存为 `control_pipeline_config`；显式改动显示为custom，旧记录仍按历史字段恢复。
+训练、评估、规则和主要模型策略入口共用解析器，详见[完整控制线路](docs/reference/control_pipeline.md)。
+
 默认增强7的新建 PPO 动作尺度为 `translation_delta_scale=0.018` m/步、
 `yaw_delta_scale=0.080` rad/步。垂直向下模式默认采用 `yaw_control_mode=instantaneous`：
 yaw 按本拍转角除以控制周期解码，不累加历史朝向目标，同时保留基于实际姿态的向下倾斜纠正。

@@ -8,6 +8,7 @@ import time
 
 from ..env.environment import CableGraspEnv, EnvConfig, ROBOT_SPECS
 from ..env.control import add_controller_arguments
+from ..env.control_pipeline import env_pipeline_kwargs, pipeline_job_kwargs
 from ..evaluation.benchmark import run_benchmark
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
 from ..paths import output_path
@@ -25,6 +26,7 @@ def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
         return EnvConfig(
             robot=robot,
             controller_profile=getattr(args, "controller_profile", "legacy"),
+            **env_pipeline_kwargs(args),
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
             seed=args.seed,
             episode_seconds=args.episode_seconds,
@@ -35,6 +37,7 @@ def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     return EnvConfig(
         robot=robot,
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         seed=args.seed,
         episode_seconds=args.episode_seconds,
@@ -81,6 +84,7 @@ def run_headless(args: argparse.Namespace) -> None:
         run_name=args.run_name,
         robot=getattr(args, "robot", "panda"),
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **pipeline_job_kwargs(args),
         table_execution_guard=getattr(args, "table_execution_guard", False),
         scripted_options={"follow_target_tangent": getattr(args, "follow_target_tangent", PolicyConfig().follow_target_tangent)},
     ))
@@ -228,6 +232,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--envs-per-scenario", type=int, default=1)
     parser.add_argument("--workers", type=int)
     args = parser.parse_args()
+    from ..env.control_pipeline import resolve_cli_pipeline
+    import sys
+    try:
+        resolve_cli_pipeline(args, sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     args.speed = min(8.0, max(0.25, args.speed))
     if args.headless and args.trials <= 0:
         parser.error("--headless requires --trials greater than zero")

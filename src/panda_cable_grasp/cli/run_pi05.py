@@ -1,6 +1,7 @@
 """Evaluate a served OpenPI pi0.5 policy on the Panda cable benchmark."""
 
 from __future__ import annotations
+from ..env.control_pipeline import env_pipeline_kwargs
 
 import argparse
 from dataclasses import asdict
@@ -54,6 +55,9 @@ def _env_config(
     robot: str,
     controller_profile: str = "legacy",
     table_execution_guard_enabled: bool = False,
+    control_pipeline: str | None = None,
+    control_pipeline_overrides: dict | None = None,
+    control_pipeline_config: dict | None = None,
 ) -> EnvConfig:
     config = EnvConfig(
         robot=robot,
@@ -69,6 +73,14 @@ def _env_config(
     )
     config = configure_profile(config, controller_profile)
     config.table_execution_guard_enabled = table_execution_guard_enabled
+    if control_pipeline is not None:
+        from ..env.control_pipeline import apply_env_pipeline
+        apply_env_pipeline(config, control_pipeline, dict(controller_profile=controller_profile,
+            table_execution_guard_enabled=table_execution_guard_enabled,
+            **{k:v for k,v in (control_pipeline_overrides or {}).items()
+               if k not in ('controller_profile', 'table_execution_guard_enabled')}),
+            saved=control_pipeline_config)
+        config.__post_init__()
     return config
 
 
@@ -153,6 +165,7 @@ def _run_episode(
         episode_seconds=args.episode_seconds,
         robot=args.robot,
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
     ))
     adapter = DynamicVLATaskSpaceAdapter(env, DynamicVLAAdapterConfig())
@@ -289,6 +302,7 @@ def run(args: argparse.Namespace) -> Path:
     run_dir = Path(args.output) / (args.run_name or datetime.now().strftime("pi05_core_pilot_%Y%m%d_%H%M%S"))
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "models").mkdir()
+    pipeline_contracts = {}
     for scenario in scenarios:
         env = CableGraspEnv(_env_config(
             scenario,
@@ -296,9 +310,11 @@ def run(args: argparse.Namespace) -> Path:
             episode_seconds=args.episode_seconds,
             robot=args.robot,
             controller_profile=getattr(args, "controller_profile", "legacy"),
+            **env_pipeline_kwargs(args),
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         ))
         try:
+            pipeline_contracts[scenario.name] = env.control_pipeline_configuration()
             mujoco.mj_saveModel(env.model, str(run_dir / "models" / f"{scenario.name}.mjb"), None)
         finally:
             env.close()
@@ -327,6 +343,7 @@ def run(args: argparse.Namespace) -> Path:
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
         "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "control_pipeline_configs": pipeline_contracts,
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
         "schema_version": 4,
@@ -419,6 +436,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=output_path("pi05", "evaluation"))
     parser.add_argument("--run-name")
     args = parser.parse_args()
+    from ..env.control_pipeline import resolve_cli_pipeline
+    import sys
+    try:
+        resolve_cli_pipeline(args, sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     args.robot_xml = ROBOT_SPECS[args.robot].xml_path
     if (
         args.trials < 1

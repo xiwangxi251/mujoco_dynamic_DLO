@@ -45,6 +45,11 @@ def configure_target_training_defaults(args, argv):
     target = args.target_node_task
     profile = getattr(args, 'execution_profile', None)
     resume = getattr(args, 'resume', None)
+    pipeline_requested = getattr(args, 'control_pipeline', None)
+    if pipeline_requested is not None and resume is None:
+        # Feed the selected complete contract into existing task defaults.
+        from ..env.control_pipeline import resolve_cli_pipeline
+        resolve_cli_pipeline(args, argv)
     if resume is not None and profile is None:
         saved = checkpoint_configuration(resume)
         saved_keys = dict(robot='robot', action_mode='action_mode',
@@ -78,6 +83,8 @@ def configure_target_training_defaults(args, argv):
     for key in PPO_EXECUTION_PROFILES['nero']:
         if getattr(args, key) is None:
             setattr(args, key, defaults[key])
+    from ..env.control_pipeline import resolve_cli_pipeline
+    resolve_cli_pipeline(args, argv, saved=checkpoint_configuration(resume) if resume else None)
     if resume is None and getattr(args, 'arm_acceleration_limits', None) is None:
         # Only fresh runs adopt the new default. Explicit reference settings,
         # including None (historical controller defaults), retain their meaning.
@@ -120,6 +127,8 @@ def configure_saved_evaluation_defaults(args, argv):
             saved.get('table_finger_collision_filter_enabled', True))
     if args.robot is None:
         args.robot = saved.get('robot', 'nero' if args.controller_profile != 'legacy' else 'panda')
+    from ..env.control_pipeline import resolve_cli_pipeline
+    resolve_cli_pipeline(args, argv, saved=saved)
     supplied = {item.split('=', 1)[0] for item in argv if item.startswith('--')}
     ordinary = bool(saved.get("ordinary_family_curriculum", False))
     if ((target or ordinary or saved.get('workspace_scene_family')) and args.workspace_scene_family is None

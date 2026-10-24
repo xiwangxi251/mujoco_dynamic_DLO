@@ -1,6 +1,7 @@
 """评估已训练PPO策略：支持批量headless统计和MuJoCo实时GUI。"""
 
 from __future__ import annotations
+from ..env.control_pipeline import env_pipeline_kwargs
 
 import argparse
 from collections import Counter
@@ -206,6 +207,12 @@ def evaluation_rl_config(args) -> RLConfig:
             break
     allowed = {field.name for field in fields(RLConfig)}
     values = {key: value for key, value in saved.items() if key in allowed}
+    snapshot = getattr(args, '_control_pipeline_snapshot', None)
+    if snapshot:
+        values = {**snapshot['rl'], **values}
+    if getattr(args, '_control_pipeline_explicit', False):
+        from ..env.control_pipeline import pipeline_defaults
+        values.update(pipeline_defaults(args.control_pipeline)['rl'])
     values = restored_ik_acceleration_values(restored_action_values(values))
     override = getattr(args, 'ik_acceleration_constraints', None)
     if override is not None:
@@ -717,6 +724,7 @@ def _manifest(
             "torch": _distribution_version("torch"),
             "opencv_python": _distribution_version("opencv-python"),
         },
+        "control_pipeline_config": env.unwrapped.execution_configuration()["control_pipeline_config"],
         "git": _git_metadata(project_root),
     }
 
@@ -1002,6 +1010,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         frame_skip=getattr(args, "frame_skip", None),
         rl_config=evaluation_rl_config(args),
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
         target_workspace=getattr(args, "target_workspace", None),
@@ -1458,6 +1467,7 @@ def run_viewer(args: argparse.Namespace, model: PPO) -> None:
         frame_skip=getattr(args, "frame_skip", None),
         rl_config=evaluation_rl_config(args),
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
         target_workspace=getattr(args, "target_workspace", None),

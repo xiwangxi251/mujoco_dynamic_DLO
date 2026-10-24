@@ -185,17 +185,29 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
     """Build one immutable-by-convention reward/action configuration per env."""
     reference = getattr(args, "rl_config_file", None)
     inherited = getattr(args, '_resume_rl_config', None)
-    if reference is not None or inherited or getattr(args, 'resume', None) is not None:
+    from ..env.control_pipeline import pipeline_defaults
+    pipeline_rl = pipeline_defaults(getattr(args, 'control_pipeline', None)
+        or getattr(args, 'controller_profile', 'enhanced7_continuous_v1'))['rl']
+    if (reference is not None or inherited or getattr(args, 'resume', None) is not None
+            or getattr(args, '_control_pipeline_snapshot', None) is not None):
         from .resume_config import (read_rl_values, explicit_rl_overrides,
                                     restored_action_values, restored_ik_acceleration_values)
-        values = dict(inherited or {})
+        snapshot = getattr(args, '_control_pipeline_snapshot', None)
+        values = dict(snapshot['rl'] if snapshot else {})
+        values.update(inherited or {})
+        if getattr(args, '_control_pipeline_explicit', False):
+            values.update(pipeline_rl)
         if reference is not None:
             values.update(read_rl_values(reference))
-        if getattr(args, 'arm_velocity_limits', None) is not None:
+        supplied = getattr(args, '_explicit_options', set())
+        if (getattr(args, 'arm_velocity_limits', None) is not None and
+                (snapshot is None or supplied.intersection({'--arm-velocity-limits', '--no-arm-velocity-limits'}))):
             values['arm_velocity_limits_enabled'] = args.arm_velocity_limits
-        if getattr(args, 'arm_acceleration_limits', None) is not None:
+        if (getattr(args, 'arm_acceleration_limits', None) is not None and
+                (snapshot is None or supplied.intersection({'--arm-acceleration-limits', '--no-arm-acceleration-limits'}))):
             values['arm_acceleration_limits_enabled'] = args.arm_acceleration_limits
-        if getattr(args, 'arm_velocity_limit_scale', None) is not None:
+        if (getattr(args, 'arm_velocity_limit_scale', None) is not None
+                and (snapshot is None or '--arm-velocity-limit-scale' in supplied)):
             values['arm_velocity_limit_scale'] = args.arm_velocity_limit_scale
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
@@ -214,14 +226,14 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         values.update(explicit_rl_overrides(args))
         return RLConfig(**restored_ik_acceleration_values(restored_action_values(values)))
     return RLConfig(
-        translation_delta_scale=(.018 if args.controller_profile == 'enhanced7_continuous_v1' else .010),
-        yaw_delta_scale=(.080 if args.controller_profile == 'enhanced7_continuous_v1' else .020),
-        yaw_control_mode=('instantaneous' if args.controller_profile == 'enhanced7_continuous_v1'
-                          else 'accumulated_target'),
+        translation_delta_scale=pipeline_rl['translation_delta_scale'],
+        yaw_delta_scale=pipeline_rl['yaw_delta_scale'],
+        yaw_control_mode=pipeline_rl['yaw_control_mode'],
+        vertical_down_tilt_gain=pipeline_rl['vertical_down_tilt_gain'],
         arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
         ik_acceleration_constraints_enabled=bool(getattr(args, 'ik_acceleration_constraints', False)),
         ik_acceleration_constraint_mode=(getattr(args, 'ik_acceleration_constraint_mode', None)
-            or ('soft' if args.controller_profile == 'enhanced7_continuous_v1' else 'hard')),
+            or pipeline_rl['ik_acceleration_constraint_mode']),
         ik_acceleration_soft_weight=(1.0 if getattr(args, 'ik_acceleration_soft_weight', None) is None
                                     else args.ik_acceleration_soft_weight),
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
@@ -283,6 +295,14 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
     """Choose the fresh-run task boundary while preserving saved maps on resume."""
     if getattr(args, 'disable_action_workspace', False) or args.action_workspace is not None:
         return
+    snapshot = getattr(args, '_control_pipeline_snapshot', None)
+    if snapshot is not None:
+        path = snapshot['rl'].get('action_workspace_path')
+        if path:
+            from .action_workspace import load_action_workspace
+            args.action_workspace = load_action_workspace(
+                path, snapshot['rl'].get('action_workspace_sha256')).path
+        return
     if args.resume is not None:
         from .target_defaults import checkpoint_configuration
         saved = checkpoint_configuration(args.resume)
@@ -335,6 +355,7 @@ def make_configured_env(
     seed: int,
     scenario_names: tuple[str, ...],
 ):
+    from ..env.control_pipeline import env_pipeline_kwargs
     pointcloud = args.observation_mode == "pointcloud"
     env = make_rl_env(
         action_mode=args.action_mode,
@@ -350,6 +371,7 @@ def make_configured_env(
             not args.disable_table_finger_collision_filter
         ),
         controller_profile=getattr(args, "controller_profile", "legacy"),
+        **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         target_workspace=getattr(args, "target_workspace", None),
         workspace_mask_key=getattr(args, "workspace_mask_key", "interior"),
@@ -1981,6 +2003,7 @@ def main() -> None:
         "resume_legacy_full6_requested": args.resume_legacy_full6,
         "resume_interface_migration": ("frozen full6_workspace_target_node_v1 -> formal bounded DLS and physical_holding_v2" if args.resume_legacy_full6 else None),
         "controller_profile": args.controller_profile,
+        "control_pipeline_config": expected_execution['control_pipeline_config'],
         "robot_execution_layout": expected_execution.get('robot_execution_layout'),
         "table_execution_guard_enabled": args.table_execution_guard,
         "grasp_judgement_version": "physical_holding_v3_no_aperture",

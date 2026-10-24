@@ -1,5 +1,8 @@
 # 控制器版本与默认选择
 
+现在推荐使用[完整控制线路](control_pipeline.md)的 `--control-pipeline` 选择全流程。
+本文的 `controller_profile` 保留为底层版本字段与旧命令兼容入口。
+
 新建环境、共享命令行入口及 NERO/Panda PPO 新训练默认使用
 `enhanced7_continuous_v1`。`--controller-profile enhanced6_bounded_dls_v1`
 保留合入前 dev 的增强6底层行为，`--controller-profile legacy` 保留更早的控制器。

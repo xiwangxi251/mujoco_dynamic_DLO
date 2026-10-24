@@ -509,17 +509,23 @@ class EnvConfig:
     arm_joint_velocity_limits: tuple[float, ...] = DEFAULT_ARM_JOINT_VELOCITY_LIMITS
     arm_velocity_limits_enabled: bool = True
     arm_velocity_limit_scale: float = 1.0
-    arm_acceleration_limit_enabled: bool = False
+    arm_acceleration_limit_enabled: bool | None = None
     arm_joint_acceleration_limits: tuple[float, ...] = (
         15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0,
     )
     controller_profile: str = DEFAULT_CONTROLLER_PROFILE
+    # None keeps explicitly supplied historical low-level settings intact.
+    # New callers should select the complete named pipeline instead.
+    control_pipeline: str | None = None
+    control_pipeline_overrides: dict = field(default_factory=dict)
+    control_pipeline_config: dict | None = None
     # None selects the named controller's calibration: enhanced6 keeps the
     # original amplified gains; enhanced7 uses the evaluated reference gains.
     nero_pd_gain_profile: str | None = None
-    table_execution_guard_enabled: bool = False
+    table_execution_guard_enabled: bool | None = None
+    table_execution_guard_parameters: dict = field(default_factory=dict)
     # Enhanced7 only. Enhanced6 always retains the historical execution path.
-    continuous_execution_reference_enabled: bool = True
+    continuous_execution_reference_enabled: bool | None = None
     hand_cartesian_velocity_limit_enabled: bool = False
     hand_linear_velocity_limit: float = 1.0
     hand_angular_velocity_limit: float = 2.0
@@ -547,6 +553,38 @@ class EnvConfig:
 
     # 合法性检查
     def __post_init__(self) -> None:
+        if self.control_pipeline is not None or self.control_pipeline_config is not None:
+            from .control_pipeline import apply_env_pipeline
+            overrides = dict(self.control_pipeline_overrides)
+            for key in ('arm_acceleration_limit_enabled', 'table_execution_guard_enabled',
+                        'continuous_execution_reference_enabled', 'nero_pd_gain_profile'):
+                value = getattr(self, key)
+                if value is not None:
+                    overrides[key] = value
+            apply_env_pipeline(self, self.control_pipeline, overrides,
+                               saved=self.control_pipeline_config)
+        else:
+            # Preserve raw historical EnvConfig calls; explicit named pipelines
+            # use their centralized defaults and can distinguish false from unset.
+            if self.arm_acceleration_limit_enabled is None:
+                self.arm_acceleration_limit_enabled = False
+            if self.table_execution_guard_enabled is None:
+                self.table_execution_guard_enabled = False
+            if self.continuous_execution_reference_enabled is None:
+                self.continuous_execution_reference_enabled = True
+        from .table_execution_guard import GuardConfig
+        from dataclasses import asdict
+        try:
+            guard_parameters = asdict(GuardConfig(**self.table_execution_guard_parameters))
+        except TypeError as error:
+            raise ValueError('Invalid table execution guard parameters') from error
+        for key, value in guard_parameters.items():
+            if isinstance(value, bool) or not np.isfinite(value) or value < 0:
+                raise ValueError(f'Invalid table execution guard parameter: {key}')
+        if (not isinstance(guard_parameters['projection_sweeps'], int)
+                or guard_parameters['projection_sweeps'] < 1):
+            raise ValueError('projection_sweeps must be a positive integer')
+        self.table_execution_guard_parameters = guard_parameters
         self.robot = str(self.robot).lower()
         robot_spec(self.robot)
         if self.public_success_version not in {
@@ -1355,7 +1393,9 @@ class CableGraspEnv:
     READY_ARM_QPOS = np.array([0.0, 0.0, 0.0, -1.57079, 0.0, 1.57079, -0.7853])
 
     def __init__(self, config: EnvConfig | None = None):
-        self.config = config or EnvConfig()
+        if config is None:
+            config = EnvConfig(control_pipeline=DEFAULT_CONTROLLER_PROFILE)
+        self.config = config
         self.robot_spec = execution_robot_spec(self.config)
         self.robot = self.robot_spec.name
         self.GRASP_CENTER_LOCAL = np.asarray(
@@ -1431,6 +1471,16 @@ class CableGraspEnv:
         self.arm_actuator_ids = self._arm_actuator_ids
         self._table_execution_guard = None
         self.configure_controller_profile(self.config.controller_profile)
+        self._pipeline_native_actuation = dict(
+            kp=self.model.actuator_gainprm[self.arm_actuator_ids, 0].tolist(),
+            kd=(-self.model.actuator_biasprm[self.arm_actuator_ids, 2]).tolist(),
+            actuator_force_limits=self.model.actuator_forcerange[self.arm_actuator_ids].tolist())
+        if self.config.control_pipeline_config is not None:
+            from .control_pipeline import restore_saved_actuation, verify_restored_pipeline
+            restore_saved_actuation(self, self.config.control_pipeline_config)
+            verify_restored_pipeline(self, self.config.control_pipeline_config)
+            self._control_input_adapter = self.config.control_pipeline_config['layers']['strategy_input']
+            self._control_adapter_config = self.config.control_pipeline_config['layers']['adapter']
         self.hand_id = id_of(
             self.model, mujoco.mjtObj.mjOBJ_BODY,
             self.robot_spec.hand_body_name,
@@ -2496,7 +2546,9 @@ class CableGraspEnv:
                 from .execution_reference import ContinuousExecutionGuard
                 guard_type = ContinuousExecutionGuard if continuous_execution else TableExecutionGuard
                 if type(self._table_execution_guard) is not guard_type:
-                    self._table_execution_guard = guard_type(self)
+                    from .table_execution_guard import GuardConfig
+                    self._table_execution_guard = guard_type(self,
+                        config=GuardConfig(**self.config.table_execution_guard_parameters))
                 guarded_action = self._table_execution_guard.project(guarded_action)
                 velocity_guard_active = velocity_guard_active or self._table_execution_guard.last_active
                 if continuous_execution:
@@ -3042,6 +3094,10 @@ class CableGraspEnv:
             self._table_execution_guard.kp = np.asarray(kp).copy()
             self._table_execution_guard.kv = np.asarray(kd).copy()
 
+    def control_pipeline_configuration(self):
+        from .control_pipeline import pipeline_snapshot
+        return pipeline_snapshot(self)
+
     def _record_actual_robot_velocity(
         self,
         velocity_guard_active: bool,
@@ -3197,6 +3253,7 @@ class CableGraspEnv:
         arm_motion_start_time = self._arm_motion_start_time()
         return {
             "controller_profile": self.config.controller_profile,
+            "control_pipeline_config": self.control_pipeline_configuration(),
             "physics_substep_count": self._physics_steps,
             "controller_control_dt": float(
                 self.model.opt.timestep * max(1, self.config.frame_skip)

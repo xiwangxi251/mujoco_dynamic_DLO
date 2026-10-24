@@ -136,6 +136,10 @@ def record(job):
         dynamicvla_cameras_enabled=True,
         **scene.to_env_overrides()), job['controller_profile'])
     config.table_execution_guard_enabled = job['table_guard']
+    if job.get('control_pipeline') is not None:
+        from panda_cable_grasp.env.control_pipeline import apply_env_pipeline
+        apply_env_pipeline(config, job['control_pipeline'], dict(
+            controller_profile=job['controller_profile'], table_execution_guard_enabled=job['table_guard']))
     env = CableGraspEnv(config)
     env.reset(seed=job['seed'])
     policy = DynamicCableGraspPolicy(env, PolicyConfig(**job.get('rule_config', {})))
@@ -250,6 +254,7 @@ def record(job):
         encoding = {view: verify_video(dest/f'{view}.mp4', len(states)) for view in writers}
         save_json(dest/'metadata.json', dict(protocol_sha256=job['protocol_sha256'],
             scene=scene.asdict(), seed=job['seed'], env_config=asdict(env.config),
+            control_pipeline_config=env.control_pipeline_configuration(),
             policy_config=asdict(policy.config), initial_info=initial, final_info=final, episode_row=row,
             recording=dict(width=WIDTH, height=HEIGHT, fps=FPS, native=True, render_max_state_difference=render_difference,
                 workspace=WORKSPACE.manifest(), workspace_display_only=True,
@@ -272,6 +277,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--bank', type=Path, required=True)
     parser.add_argument('--controller-profile', choices=('legacy', 'enhanced6_bounded_dls_v1', 'enhanced7_continuous_v1'), default='enhanced7_continuous_v1')
+    from panda_cable_grasp.env.control_pipeline import CONTROL_PIPELINES
+    parser.add_argument('--control-pipeline', choices=CONTROL_PIPELINES)
     parser.add_argument('--table-guard', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--follow-target-tangent', action=argparse.BooleanOptionalAction,
                         default=PolicyConfig().follow_target_tangent)
@@ -281,10 +288,14 @@ def main():
     parser.add_argument('--gpus', nargs='+', type=int, default=[0, 1, 2, 4, 5])
     parser.add_argument('--scenes', nargs='+', default=list(SCENARIO_FAMILIES['cable_x075_v1']))
     args = parser.parse_args()
+    from panda_cable_grasp.env.control_pipeline import resolve_cli_pipeline
+    args.table_execution_guard = args.table_guard
+    resolve_cli_pipeline(args, [a.replace('table-guard', 'table-execution-guard') for a in sys.argv[1:]])
+    args.table_guard = args.table_execution_guard
     args.output.mkdir(parents=True, exist_ok=True)
     source_files = [Path(__file__), Path(__file__).with_name('target_node_annotation.py'), ROOT/'src/panda_cable_grasp/env/environment.py',
         ROOT/'src/panda_cable_grasp/policies/scripted.py', ROOT/'src/panda_cable_grasp/scenarios/registry.py',
-        ROOT/'src/panda_cable_grasp/env/control.py',
+        ROOT/'src/panda_cable_grasp/env/control.py', ROOT/'src/panda_cable_grasp/env/control_pipeline.py',
         ROOT/'src/panda_cable_grasp/env/pose_yaw_control.py',
         ROOT/'src/panda_cable_grasp/env/workspace_geometry.py', DEFAULT_TARGET_WORKSPACE]
     rule_config = asdict(PolicyConfig(follow_target_tangent=args.follow_target_tangent))
@@ -294,7 +305,7 @@ def main():
         )
     protocol = dict(family='cable_x075_v1', method='scripted', robot='nero', scenes=args.scenes,
         seeds=list(range(args.seed, args.seed+args.episodes)), episode_seconds=15.,
-        controller_profile=args.controller_profile, table_execution_guard_enabled=args.table_guard,
+        controller_profile=args.controller_profile, control_pipeline=args.control_pipeline, table_execution_guard_enabled=args.table_guard,
         rule_config=rule_config, bank=str(args.bank.resolve()),
         bank_sha256=digest(args.bank/'replay_src_shape_nominal_v1.npz'),
         bank_manifest=json.loads((args.bank/'replay_src_shape_nominal_v1.manifest.json').read_text()),
@@ -316,7 +327,7 @@ def main():
     for episode, seed in enumerate(protocol['seeds'], 1):
         for name in args.scenes:
             jobs.append(dict(scene=name, seed=seed, episode=episode, output=str(args.output),
-                bank=str(args.bank.resolve()), controller_profile=args.controller_profile,
+                bank=str(args.bank.resolve()), controller_profile=args.controller_profile, control_pipeline=args.control_pipeline,
                 rule_config=protocol['rule_config'],
                 table_guard=args.table_guard, gpu=args.gpus[len(jobs) % len(args.gpus)], protocol_sha256=protocol_hash))
     try:

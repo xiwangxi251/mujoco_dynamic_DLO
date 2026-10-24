@@ -32,6 +32,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-name")
     args = parser.parse_args()
+    from ..env.control_pipeline import resolve_cli_pipeline
+    import sys
+    try:
+        resolve_cli_pipeline(args, sys.argv[1:])
+    except ValueError as error:
+        parser.error(str(error))
     if not args.model.is_file():
         parser.error(f"checkpoint not found: {args.model}")
     if args.trials < 1 or args.episode_seconds <= 0.0 or args.video_fps <= 0.0:
@@ -68,6 +74,8 @@ def run(args: argparse.Namespace) -> Path:
     )
     config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
     config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
+    from ..env.control_pipeline import configure_env_from_args
+    configure_env_from_args(config, args)
     env = CableGraspEnv(config)
     run_name = args.run_name or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_seed{args.seed}"
     run_dir = args.output_dir.expanduser().resolve() / run_name
@@ -169,6 +177,7 @@ def run(args: argparse.Namespace) -> Path:
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
         "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "control_pipeline_config": env.control_pipeline_configuration(),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
         "schema_version": 1,

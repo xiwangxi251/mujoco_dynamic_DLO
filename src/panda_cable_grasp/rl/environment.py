@@ -61,6 +61,7 @@ class RLConfig:
     # Vertical-down actions use this step's yaw increment / control period.
     # Archived configurations restore accumulated_target explicitly.
     yaw_control_mode: str = "instantaneous"
+    vertical_down_tilt_gain: float = 50.0
     arm_velocity_limits_enabled: bool = True
     # None preserves historical controller defaults for archived checkpoints.
     arm_acceleration_limits_enabled: bool | None = None
@@ -163,6 +164,9 @@ class RLConfig:
     def __post_init__(self) -> None:
         if self.yaw_control_mode not in {"instantaneous", "accumulated_target"}:
             raise ValueError("Unknown yaw_control_mode")
+        if (isinstance(self.vertical_down_tilt_gain, bool)
+                or not np.isfinite(self.vertical_down_tilt_gain) or self.vertical_down_tilt_gain <= 0):
+            raise ValueError('vertical_down_tilt_gain must be finite and positive')
         if not isinstance(self.ik_acceleration_constraints_enabled, bool):
             raise ValueError("ik_acceleration_constraints_enabled must be boolean")
         if self.ik_acceleration_constraint_mode not in {"soft", "hard"}:
@@ -369,9 +373,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         scenario_names: Sequence[str] | None = None,
         rl_config: RLConfig | None = None,
         geometric_safety_enabled: bool | None = None,
-        table_finger_collision_filter_enabled: bool = True,
+        table_finger_collision_filter_enabled: bool | None = None,
         frame_skip: int | None = None,
         controller_profile: str | None = None,
+        control_pipeline: str | None = None,
+        control_pipeline_overrides: dict | None = None,
+        control_pipeline_config: dict | None = None,
         table_execution_guard_enabled: bool | None = None,
         target_workspace: str | Path | None = None,
         workspace_mask_key: str = "interior",
@@ -383,17 +390,42 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         replay_seed_fallback: str | None = None,
     ):
         super().__init__()
+        from ..env.control_pipeline import pipeline_defaults, validate_snapshot
+        if control_pipeline is None and env_config is not None:
+            control_pipeline = env_config.control_pipeline
+            if control_pipeline_overrides is None:
+                control_pipeline_overrides = env_config.control_pipeline_overrides
+            if control_pipeline_config is None:
+                control_pipeline_config = env_config.control_pipeline_config
+        saved_pipeline = validate_snapshot(control_pipeline_config) if control_pipeline_config else None
+        if saved_pipeline is not None and not saved_pipeline['rl']:
+            raise ValueError('Saved pipeline uses a non-RL strategy adapter')
+        if (control_pipeline is None and controller_profile is None and env_config is None
+                and saved_pipeline is None):
+            control_pipeline = DEFAULT_CONTROLLER_PROFILE
+        if saved_pipeline is not None:
+            control_pipeline = saved_pipeline['base_pipeline']
+        if control_pipeline is not None:
+            defaults = pipeline_defaults(control_pipeline)
+            selected_controller = (control_pipeline_overrides or {}).get(
+                'controller_profile', defaults['env']['controller_profile'])
+            if controller_profile is not None and controller_profile != selected_controller:
+                raise ValueError('control_pipeline conflicts with controller_profile')
+            controller_profile = selected_controller
+        else:
+            defaults = pipeline_defaults(controller_profile or (
+                env_config.controller_profile if env_config is not None else DEFAULT_CONTROLLER_PROFILE))
         controller_profile = controller_profile or (
             env_config.controller_profile if env_config is not None else DEFAULT_CONTROLLER_PROFILE)
         if rl_config is None:
-            modern = controller_profile == DEFAULT_CONTROLLER_PROFILE
-            rl_config = RLConfig(
-                translation_delta_scale=.018 if modern else .010,
-                yaw_delta_scale=.080 if modern else .020,
-                yaw_control_mode='instantaneous' if modern else 'accumulated_target',
-                arm_acceleration_limits_enabled=True if modern else None,
-                ik_acceleration_constraints_enabled=modern,
-                ik_acceleration_constraint_mode='soft' if modern else 'hard')
+            values = dict(saved_pipeline['rl'] if saved_pipeline is not None else defaults['rl'])
+            # Historical direct enhanced6 constructors used None for this field.
+            if control_pipeline is None and controller_profile != DEFAULT_CONTROLLER_PROFILE:
+                values['arm_acceleration_limits_enabled'] = None
+            if control_pipeline is None and saved_pipeline is None:
+                values.pop('action_workspace_path', None)
+                values.pop('action_workspace_sha256', None)
+            rl_config = RLConfig(**values)
         self.rl_config = rl_config
         self._action_workspace = None
         if self.rl_config.action_workspace_path:
@@ -485,6 +517,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 episode_seconds=episode_seconds,
                 dynamicvla_cameras_enabled=dynamicvla_cameras_enabled,
             )
+        if control_pipeline is not None:
+            from ..env.control_pipeline import apply_env_pipeline
+            apply_env_pipeline(env_config, control_pipeline, control_pipeline_overrides,
+                               saved=saved_pipeline)
+            env_config.__post_init__()
         # CableGraspEnv initializes the first scene in its constructor, so replay
         # paths and seed policy must be configured before that initial reset.
         if replay_bank_dir is not None:
@@ -522,9 +559,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self.base_env.config.geometric_safety_enabled = bool(
                 geometric_safety_enabled
             )
-        self.table_finger_collision_filter_enabled = bool(
-            table_finger_collision_filter_enabled
-        )
+        self.table_finger_collision_filter_enabled = (
+            bool(table_finger_collision_filter_enabled) if table_finger_collision_filter_enabled is not None
+            else (control_pipeline in (None, 'legacy')))
         # The PPO training/evaluation interface uses the shared target limiter
         # plus the configured joint acceleration limiter.
         self.base_env.config.arm_acceleration_limit_enabled = (
@@ -1127,7 +1164,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         attributes = ('actuator_gainprm', 'actuator_biasprm', 'actuator_forcerange',
                       'actuator_ctrlrange', 'jnt_range', 'body_mass', 'body_inertia',
                       'geom_friction', 'geom_solref', 'geom_solimp')
+        from ..env.control_pipeline import pipeline_snapshot
         return dict(rl_config=asdict(self.rl_config), env_config=asdict(base.config),
+                    control_pipeline_config=pipeline_snapshot(base, self.rl_config,
+                        action_mode=self.action_mode, adapter=dict(
+                            table_finger_collision_filter_enabled=self.table_finger_collision_filter_enabled)),
                     robot_execution_layout=base.robot_execution_layout(),
                     ready_gripper_version=READY_GRIPPER_VERSION,
                     ready_action_version=READY_ACTION_VERSION,
@@ -2470,6 +2511,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _augment_info(self, info: dict, *, base_success: bool | None = None) -> dict:
         result = dict(info)
+        from ..env.control_pipeline import pipeline_snapshot
+        result['control_pipeline_config'] = pipeline_snapshot(
+            self.base_env, self.rl_config, action_mode=self.action_mode,
+            adapter=dict(table_finger_collision_filter_enabled=self.table_finger_collision_filter_enabled))
         result["ready_gripper_version"] = READY_GRIPPER_VERSION
         result["ready_action_version"] = READY_ACTION_VERSION
         result['height_penalty_ramp_scale'] = self._penalty_ramp_scale('height')
@@ -2971,7 +3016,7 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
             tilt_error = np.zeros(3)
         # This vertical-down decoder uses 50/s for tilt correction as requested;
         # the shared profile gain still governs the historical pose decoder.
-        velocity = 50.0 * tilt_error
+        velocity = self.rl_config.vertical_down_tilt_gain * tilt_error
         velocity[2] += yaw_delta / control_dt
         return velocity
 

@@ -30,6 +30,7 @@ def worker(rank, config, state):
             geometric_safety_enabled=config['geometric_safety_enabled'],
             table_finger_collision_filter_enabled=config['table_finger_collision_filter_enabled'],
             controller_profile=config['controller_profile'],
+            control_pipeline_config=config.get('control_pipeline_config'),
             table_execution_guard_enabled=config['table_execution_guard_enabled'],
             replay_bank_dir=config['replay_bank_dir'], replay_seed_fallback=config['replay_seed_fallback'])
         env.base_env.config.contact_read_cache_enabled = config['contact_read_cache_enabled']

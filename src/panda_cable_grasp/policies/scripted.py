@@ -333,6 +333,11 @@ class DynamicCableGraspPolicy:
 
     def __init__(self, env: CableGraspEnv, config: PolicyConfig | None = None):
         self.env = env
+        saved = getattr(getattr(env, 'config', None), 'control_pipeline_config', None)
+        if (config is None and saved is not None
+                and saved['layers']['strategy_input'] == 'scripted_absolute_pose'):
+            from ..env.control_pipeline import restore_adapter_config
+            config = restore_adapter_config(PolicyConfig, saved['layers']['adapter'])
         self.config = replace(config) if config is not None else PolicyConfig()
         if self.config.tangent_yaw_control_mode is None:
             env_config = getattr(env, "config", None)
@@ -344,6 +349,8 @@ class DynamicCableGraspPolicy:
             self.config.tangent_yaw_control_mode = (
                 "weighted" if supports_weighted_yaw else "full6"
             )
+        env._control_input_adapter = "scripted_absolute_pose"
+        env._control_adapter_config = self.config
         self.phase = Phase.SETTLE
         self.phase_start = 0.0
         self.retry_count = 0
