@@ -50,8 +50,12 @@ def test_non_target_training_shares_execution_defaults_without_changing_task():
     assert RLConfig(target_node_task=True).ordinary_reward_profile == 'legacy'
 
 
-def test_lift_only_mode_is_explicit_and_limited_to_ordinary_session_tasks():
+def test_lift_only_mode_defaults_on_and_is_limited_to_ordinary_session_tasks():
     with patch('sys.argv', ['train']):
+        args = parse_args()
+    assert rl_config_from_args(args).lift_only_mode_enabled
+
+    with patch('sys.argv', ['train', '--no-lift-only-mode']):
         args = parse_args()
     assert not rl_config_from_args(args).lift_only_mode_enabled
 
@@ -68,6 +72,46 @@ def test_lift_only_mode_is_explicit_and_limited_to_ordinary_session_tasks():
         RLConfig(ordinary_reward_profile='legacy', lift_only_mode_enabled=True)
     with pytest.raises(ValueError, match='requires an ordinary session_height_v1 task'):
         RLConfig(target_node_task=True, lift_only_mode_enabled=True)
+
+
+@pytest.mark.parametrize('robot', ['nero', 'panda'])
+def test_fresh_default_selects_lift_geometry_in_the_actual_environment(robot):
+    from panda_cable_grasp.env.environment import PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+
+    with patch('sys.argv', ['train', '--robot', robot]):
+        args = parse_args()
+    env = make_configured_env(args, seed=17, scenario_names=('id_static',))
+    try:
+        env.reset(seed=17)
+        assert env.base_env.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
+        assert env.rl_config.lift_only_mode_enabled
+        assert not env.rl_config.ik_acceleration_constraints_enabled
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize('options', [
+    ['--target-node-task'],
+    ['--ordinary-reward-profile', 'legacy'],
+    ['--ordinary-reward-profile', 'physical_progress_v2'],
+])
+def test_other_task_profiles_keep_lift_only_off(options):
+    with patch('sys.argv', ['train', *options]):
+        args = parse_args()
+    assert not rl_config_from_args(args).lift_only_mode_enabled
+
+
+@pytest.mark.parametrize('saved', [False, True, 'missing'])
+def test_lift_only_reference_retains_saved_or_historical_mode(tmp_path, saved):
+    reference = tmp_path/'reference.json'
+    values = {} if saved == 'missing' else {'lift_only_mode_enabled': saved}
+    reference.write_text(json.dumps({'rl_config': values}))
+    with patch('sys.argv', ['train', '--rl-config-file', str(reference)]):
+        args = parse_args()
+    assert rl_config_from_args(args).lift_only_mode_enabled is (saved is True)
+    with patch('sys.argv', ['train', '--rl-config-file', str(reference), '--lift-only-mode']):
+        args = parse_args()
+    assert rl_config_from_args(args).lift_only_mode_enabled
 
 
 @pytest.mark.parametrize('explicit,expected', [(None, 'physical_progress_v2'),

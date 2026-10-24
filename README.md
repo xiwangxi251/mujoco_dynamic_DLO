@@ -111,16 +111,17 @@ PPO 训练与评估：
 该默认方案的物理滑脱及歧义断开不再额外扣 3 分，明确主动开爪的 −8 保留，详见
 [松脱罚分规则](docs/experiments/policies/ordinary_release_penalties_20261021.md)。
 
-`--lift-only-mode` 是普通 PPO 的可选实验开关，默认关闭。启用后，公开成功判定只看目标线缆：
+新建普通 `session_height_v1` PPO 训练默认开启 `--lift-only-mode`，公开成功判定只看目标线缆：
 最高节点世界系高度超过 0.14 m、至少 18% 节点超过 0.055 m，并连续保持 0.8 s；不要求
 抓取分类器确认、夹爪接触或末端距离。它还会让 `session_height_v1` 的高度、线缆比例和保持奖励
 直接依据目标线缆几何量结算。该模式仅适用于普通 `session_height_v1` 任务，训练配置会保存，
-续训与评估会沿用。关闭时成功判定和奖励行为与现有 dev 默认一致。
+续训与评估会沿用保存值，显式 RLConfig 参考文件也保留原值，历史缺失字段仍关闭。
+可用 `--no-lift-only-mode` 恢复抓取门控的成功判定与奖励；其它奖励 profile 和指定节点任务不自动开启。
 
 ```bash
 panda-cable-rl-train --device cpu
-# 可选：用目标线缆抬升几何判成功并按抬升几何计普通任务奖励
-panda-cable-rl-train --device cpu --lift-only-mode
+# 可选：恢复抓取门控的成功判定与普通任务奖励
+panda-cable-rl-train --device cpu --no-lift-only-mode
 panda-cable-rl-eval --model outputs/rl/train/ppo_dlo_baseline_v4/best_model.zip --headless
 ```
 

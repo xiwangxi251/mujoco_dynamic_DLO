@@ -3,6 +3,13 @@
 
 def configure_training_defaults(args, argv):
     supplied = {item.split('=', 1)[0] for item in argv if item.startswith('--')}
+    # Only new ordinary session-height runs adopt the task-mode default.
+    # Saved/reference RLConfig and missing historical fields keep their meaning.
+    if args.lift_only_mode is None:
+        args.lift_only_mode = bool(
+            args.resume is None and args.rl_config_file is None
+            and not args.target_node_task
+            and args.ordinary_reward_profile == 'session_height_v1')
     scene_options = {'--training-scenarios', '--eval-scenarios',
                      '--training-distribution', '--eval-distribution'}
     saved = {}

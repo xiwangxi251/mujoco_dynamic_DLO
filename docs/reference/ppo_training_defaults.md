@@ -13,7 +13,14 @@
 --eval-freq 0
 --eval-workers 0
 --arm-acceleration-limits
+--lift-only-mode
 ```
+
+新建普通 `session_height_v1` 训练默认开启 lift-only 模式：成功只按目标线缆的
+抬升几何和持续时间判定，不要求抓取分类器确认；相关高度、线缆比例和保持奖励也
+使用既有 lift-only 结算规则，抓取引导奖励保留。`--no-lift-only-mode` 可显式关闭。
+指定节点和其它普通奖励 profile 不自动开启。续训、评估及显式 RLConfig 参考文件
+保留保存值；历史缺失字段仍关闭，不自动转换旧权重的任务定义。
 
 新训练默认开启关节目标指令加速度限制，J1～J7 上限依次为
 `[15, 7.5, 10, 12.5, 15, 20, 20] rad/s²`；可用
