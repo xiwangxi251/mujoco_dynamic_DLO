@@ -99,15 +99,11 @@ class TableExecutionGuard:
         self.last_active = False
         self.last_min_clearance = np.inf
 
-    def project(self, requested, points=None):
+    def constraints(self, points=None):
+        """The shared table halfspaces, including measured-velocity feedback."""
         b, c = self.base, self.config
         points = self.geometry.points() if points is None else points
-        self.steps += 1
         self.last_min_clearance = min((r[1] for r in points), default=np.inf)
-        q = b.data.qpos[b.arm_qpos_adr]
-        # Servo's velocity equilibrium Kp*(target-q) = Kv*qdot. This allows
-        # filtering the final target after the original command limiter.
-        reference = self.kp/self.kv*(requested[:7]-q)
         normals, bounds = [], []
         feedback = False
         for geom, distance, normal, actual_v in points:
@@ -123,10 +119,18 @@ class TableExecutionGuard:
                 feedback = True
             normals.append(normal)
             bounds.append(lower)
-        if not normals:
+        return np.asarray(normals).reshape(-1, 7), np.asarray(bounds), feedback
+
+    def project(self, requested, points=None):
+        b, c = self.base, self.config
+        A, lower, feedback = self.constraints(points)
+        self.steps += 1
+        q = b.data.qpos[b.arm_qpos_adr]
+        # Servo's velocity equilibrium Kp*(target-q) = Kv*qdot.
+        reference = self.kp/self.kv*(requested[:7]-q)
+        if not len(A):
             self.last_active = False
             return requested.copy()
-        A, lower = np.asarray(normals), np.asarray(bounds)
         # Dykstra projection onto point-normal halfspaces. Safety residuals
         # are counted and reported; no silent assertion of feasibility.
         velocity = reference.copy()

@@ -510,6 +510,10 @@ class EnvConfig:
     )
     controller_profile: str = "legacy"
     table_execution_guard_enabled: bool = False
+    # Enhanced6 execution only; disable explicitly to reproduce its historical
+    # threshold-reset guard. The legacy and optional generic-fence paths stay
+    # on their existing execution contract.
+    continuous_execution_reference_enabled: bool = True
     hand_cartesian_velocity_limit_enabled: bool = False
     hand_linear_velocity_limit: float = 1.0
     hand_angular_velocity_limit: float = 2.0
@@ -789,6 +793,8 @@ class EnvConfig:
             raise ValueError("Unknown controller_profile")
         if not isinstance(self.table_execution_guard_enabled, bool):
             raise ValueError("table_execution_guard_enabled must be boolean")
+        if not isinstance(self.continuous_execution_reference_enabled, bool):
+            raise ValueError("continuous_execution_reference_enabled must be boolean")
         if self.table_execution_guard_enabled and self.controller_profile == "legacy":
             raise ValueError("table_execution_guard requires enhanced6_bounded_dls_v1")
         if not isinstance(self.arm_acceleration_limit_enabled, bool):
@@ -2447,9 +2453,15 @@ class CableGraspEnv:
             self.data.xfrc_applied[:] = 0.0
             self._apply_cable_disturbance()
             # 执行动作
-            guarded_action, velocity_guard_active = (
-                self._velocity_guarded_action(applied_action)
-            )
+            continuous_execution = self._uses_continuous_execution_reference()
+            if continuous_execution:
+                # The final coordinated projection below owns both speed and
+                # table protection; do not first reset targets to current q.
+                guarded_action, velocity_guard_active = applied_action.copy(), False
+            else:
+                guarded_action, velocity_guard_active = (
+                    self._velocity_guarded_action(applied_action)
+                )
             (
                 guarded_action,
                 geometric_safety_fence_active,
@@ -2471,12 +2483,16 @@ class CableGraspEnv:
                 self.last_termination_reason = "geometric_safety_violation"
                 truncated = True
                 break
-            if self.config.table_execution_guard_enabled:
-                if self._table_execution_guard is None:
-                    from .table_execution_guard import TableExecutionGuard
-                    self._table_execution_guard = TableExecutionGuard(self)
+            if self.config.table_execution_guard_enabled or continuous_execution:
+                from .table_execution_guard import TableExecutionGuard
+                from .execution_reference import ContinuousExecutionGuard
+                guard_type = ContinuousExecutionGuard if continuous_execution else TableExecutionGuard
+                if type(self._table_execution_guard) is not guard_type:
+                    self._table_execution_guard = guard_type(self)
                 guarded_action = self._table_execution_guard.project(guarded_action)
                 velocity_guard_active = velocity_guard_active or self._table_execution_guard.last_active
+                if continuous_execution:
+                    velocity_guard_active |= self._table_execution_guard.last_velocity_active
             self.data.ctrl[:] = guarded_action
             self._invalidate_contact_cache()
             if self._geometric_safety_filter.last_predicted_step_safe and not self._gravity_ff_enabled:
@@ -2792,6 +2808,12 @@ class CableGraspEnv:
             self.hand_position, self.hand_id,
         )
         return self._hand_jacp, self._hand_jacr
+
+    def _uses_continuous_execution_reference(self) -> bool:
+        return bool(self.config.continuous_execution_reference_enabled
+                    and self.config.controller_profile == "enhanced6_bounded_dls_v1"
+                    and self.config.arm_velocity_limits_enabled
+                    and not self.config.geometric_safety_enabled)
 
     def _velocity_guarded_action(
         self, applied_action: np.ndarray,
@@ -3164,6 +3186,7 @@ class CableGraspEnv:
                 / max(self._physics_steps, 1)
             ),
             "table_execution_guard_enabled": self.config.table_execution_guard_enabled,
+            "continuous_execution_reference_enabled": self._uses_continuous_execution_reference(),
             "table_execution_guard": (self._table_execution_guard.summary() if self._table_execution_guard is not None else None),
             "trial": self.trial_index,
             "episode_seed": self.episode_seed,
