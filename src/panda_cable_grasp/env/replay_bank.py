@@ -96,7 +96,7 @@ class ReplayBank:
         self.path = Path(path)
         archive = np.load(self.path, mmap_mode="r", allow_pickle=False)
         version = int(np.asarray(archive["format_version"]))
-        if version != BANK_FORMAT_VERSION:
+        if version not in {BANK_FORMAT_VERSION, 2}:
             raise ValueError(
                 f"unsupported replay bank format {version} in {self.path}"
             )
@@ -109,6 +109,21 @@ class ReplayBank:
         )
         self.target_index = np.asarray(archive["target_index"], dtype=np.int64)
         self.cable_ids = np.asarray(archive["cable_ids"], dtype=np.int64)
+        if version == 2:
+            counts = np.asarray(archive["node_counts"], dtype=np.int64)
+            lengths = np.asarray(archive["length_scales"], dtype=np.float64)
+            n = self.positions_xy.shape[2]
+            if (counts.shape != self.seeds.shape or not np.all(counts == n)
+                    or lengths.shape != self.seeds.shape or not np.isfinite(lengths).all()
+                    or not np.all(lengths == lengths[0]) or lengths[0] <= 0
+                    or self.cable_ids.shape != (self.entry_count, n)
+                    or not np.all(self.cable_ids == self.cable_ids[0])
+                    or len(np.unique(self.cable_ids[0])) != n):
+                raise ValueError("Only uniform fixed-topology v2 replay banks are supported")
+            self.cable_ids = self.cable_ids[0]
+            scale = float(self.meta.get("source_env_overrides", {}).get("cable_length_scale", 1.0))
+            if not math.isclose(scale, float(lengths[0]), abs_tol=1e-12):
+                raise ValueError("Replay bank metadata disagrees with per-entry cable length")
         self.control_dt = float(self.meta["control_dt"])
         self._seed_to_entry = {
             int(seed): index for index, seed in enumerate(self.seeds)

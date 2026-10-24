@@ -439,6 +439,7 @@ class EnvConfig:
 
     # 线缆 OOD 参数相对 XML 标称值缩放（改变长度、质量、弹性、阻尼和摩擦）
     cable_length_scale: float = 1.0
+    cable_discretization: str = "legacy_v1"
     cable_density_scale: float = 1.0
     cable_stiffness_scale: float = 1.0
     cable_damping_scale: float = 1.0
@@ -614,6 +615,10 @@ class EnvConfig:
             )
         if self.initial_cable_center_x is not None and not math.isfinite(self.initial_cable_center_x):
             raise ValueError("initial_cable_center_x must be finite")
+        if self.cable_discretization not in {'legacy_v1', 'spacing_020_v1'}:
+            raise ValueError('Unsupported cable discretization')
+        if self.cable_discretization != 'legacy_v1' and self._uses_object_scene:
+            raise ValueError('Spacing discretization requires a single cable')
         if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3'}:
             raise ValueError('Unsupported initial placement version')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
@@ -1914,6 +1919,12 @@ class CableGraspEnv:
         return bank
 
     def _check_replay_bank_compatible(self, bank, control_dt):
+        if self.config.cable_discretization != bank.meta.get("cable_discretization", "legacy_v1"):
+            raise ValueError("Replay bank cable discretization/collision model mismatch")
+        if self.config.cable_discretization != "legacy_v1":
+            scale = bank.meta.get("source_env_overrides", {}).get("cable_length_scale", 1.0)
+            if not math.isclose(scale, self.config.cable_length_scale, abs_tol=1e-12):
+                raise ValueError("Replay bank compiled cable length mismatch")
         identities = {}
         source_robot = bank.meta.get('robot')
         if source_robot in ROBOT_SPECS and source_robot != self.robot:
@@ -3419,6 +3430,8 @@ class CableGraspEnv:
             ),
             "initial_shape_source_seed": self._initial_shape_source_seed,
             "cable_length_scale": self.config.cable_length_scale,
+            "cable_discretization": self.config.cable_discretization,
+            "cable_node_count": len(self.cable_ids),
             "cable_density_scale": self.config.cable_density_scale,
             "cable_stiffness_scale": self.config.cable_stiffness_scale,
             "cable_damping_scale": self.config.cable_damping_scale,
@@ -5820,11 +5833,18 @@ class CableGraspEnv:
                 assets={**robot_assets, **object_assets(object_specs)},
             )
         else:
-            spec = mujoco.MjSpec.from_file(
-                str(XML_PATH),
-                include={"robot.xml": selected_robot.xml_path.read_bytes()},
-                assets=robot_assets,
-            )
+            if config.cable_discretization == "spacing_020_v1":
+                from .cable_discretization import spaced_cable_xml
+                spec = mujoco.MjSpec.from_string(
+                    spaced_cable_xml(XML_PATH.read_text(), .8 * config.cable_length_scale),
+                    include={"robot.xml": selected_robot.xml_path.read_bytes()}, assets=robot_assets,
+                )
+            else:
+                spec = mujoco.MjSpec.from_file(
+                    str(XML_PATH),
+                    include={"robot.xml": selected_robot.xml_path.read_bytes()},
+                    assets=robot_assets,
+                )
         base_body = next(
             body for body in spec.bodies if body.name == selected_robot.base_body_name
         )
@@ -6166,6 +6186,9 @@ def _build_object_specs(config: EnvConfig) -> list[DeformableSpec]:
                     for f in (2.0, 0.08, 0.01)
                 ),
             }
+        if config.cable_discretization == "spacing_020_v1":
+            from .cable_discretization import segment_count
+            overrides["count"] = segment_count(.8 * config.cable_length_scale) + 1
         specs.append(family_spec(
             family,
             name,

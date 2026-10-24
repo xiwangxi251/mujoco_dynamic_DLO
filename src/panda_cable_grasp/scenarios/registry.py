@@ -168,6 +168,7 @@ class ScenarioConfig:
     arm_motion_start_delay: float = 0.0
 
     cable_length_scale: float = 1.0
+    cable_discretization: str = "legacy_v1"
     cable_length_ood: bool = False
     cable_material_profile: str = "nominal"
     cable_material_ood: bool = False
@@ -515,6 +516,8 @@ class ScenarioConfig:
             if self.ood_level not in {"low", "high"}:
                 raise ValueError(f"unsupported ood_level: {self.ood_level!r}")
 
+        if self.cable_discretization not in {"legacy_v1", "spacing_020_v1"}:
+            raise ValueError("unsupported cable discretization")
         length_is_nominal = _is_close(self.cable_length_scale, 1.0)
         if self.cable_length_ood == length_is_nominal:
             expected = "non-nominal" if self.cable_length_ood else "nominal"
@@ -644,6 +647,7 @@ class ScenarioConfig:
         # 对象场景字段在默认值时从身份中剔除，保证既有场景的
         # scenario_id/scenario_hash 不因新增字段而改变。
         object_defaults = {
+            "cable_discretization": "legacy_v1",
             "object_family": "cable",
             "object_families": [],
             "n_objects": 1,
@@ -725,6 +729,7 @@ class ScenarioConfig:
             "motion_frequency_scale": self.frequency_scale,
             "shape_motion_scale": self.shape_motion_scale,
             "cable_length_scale": self.cable_length_scale,
+            "cable_discretization": self.cable_discretization,
             "cable_density_scale": self.cable_density_scale,
             "cable_stiffness_scale": self.cable_stiffness_scale,
             "cable_damping_scale": self.cable_damping_scale,
@@ -1443,6 +1448,18 @@ def _registered_scenarios() -> list[ScenarioConfig]:
         tags=source.tags + ('cable_x075_sector_speed_v3', 'initial_yaw'),
         description=f'{source.description} Same simple curve with seed-paired uniform initial yaw in [-180,180) degrees.',
     ))
+    by_name = {scenario.name: scenario for scenario in scenarios}
+    for source_name, name in zip(CABLE_X075_SECTOR_SPEED_V3_SCENARIO_NAMES,
+                                 CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES):
+        source = by_name[source_name]
+        scenarios.append(replace(
+            source, name=name, cable_length_scale=1.0,
+            cable_length_scale_range=None, cable_discretization="spacing_020_v1",
+            initial_shape_bank="replay_src_shape_fixed080_collision_v1" if source.initial_shape_bank else None,
+            replay_bank="replay_src_shape_fixed080_collision_v1" if source.replay_bank else None,
+            tags=source.tags + ("cable_x075_fixed080_collision_v1",),
+            description="Fixed original 0.8m/40 segments; v3 motion and simple yaw; structural near-neighbor collision exclusions.",
+        ))
     return scenarios
 
 
@@ -1487,6 +1504,10 @@ SECTOR_SPEED_NOMINAL_RANGES = {
     'dev_rigid_l1_midshape_v1_x075_surface_v1': (0.15781214589501508, 0.3432631931877228),
     'dev_combined_l1_nominal_x075_surface_v1': (0.13409083703911281, 0.32252254139323017),
 }
+CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES = tuple(
+    name.rsplit("_sector_speed_", 1)[0] + "_fixed080_collision_v1"
+    for name in CABLE_X075_SECTOR_SPEED_V3_SCENARIO_NAMES
+)
 SCENARIO_FAMILIES = {
     "cable_x075_v1": CABLE_X075_SCENARIO_NAMES,
     "cable_x075_force_v1": CABLE_X075_FORCE_SCENARIO_NAMES,
@@ -1494,12 +1515,13 @@ SCENARIO_FAMILIES = {
     "cable_x075_sector_speed_v1": CABLE_X075_SECTOR_SPEED_SCENARIO_NAMES,
     "cable_x075_sector_speed_v2": CABLE_X075_SECTOR_SPEED_V2_SCENARIO_NAMES,
     "cable_x075_sector_speed_v3": CABLE_X075_SECTOR_SPEED_V3_SCENARIO_NAMES,
+    "cable_x075_fixed080_collision_v1": CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES,
 }
 # Daily entry points. Keep the complete historical map above for saved configs
 # and existing tools; do not remove v2 members reused by the active v3 family.
 ACTIVE_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
-    if name in {'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_length_half_one_v1'}
+    if name in {'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_length_half_one_v1'}
 }
 HISTORICAL_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
