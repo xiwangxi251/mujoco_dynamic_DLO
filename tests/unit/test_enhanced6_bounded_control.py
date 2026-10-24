@@ -7,7 +7,7 @@ from panda_cable_grasp.env.control import (
     ENHANCED6_BOUNDED_DLS_V1, absolute_pose_twist, compose_bounded_pd_gravity,
     solve_bounded_full6,
 )
-from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig
+from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig,NERO_REFERENCE_KP,NERO_REFERENCE_KD
 from panda_cable_grasp.env.kinematics import quat_error, rotation_to_quat
 from panda_cable_grasp.env.table_execution_guard import TableExecutionGuard
 from panda_cable_grasp.policies.scripted import DynamicCableGraspPolicy, PolicyConfig
@@ -98,10 +98,8 @@ def test_actuation_and_original_limits_are_preserved(enhanced):
     legacy = CableGraspEnv(EnvConfig(robot="nero"))
     try:
         env = enhanced; ids = env.arm_actuator_ids
-        np.testing.assert_allclose(env.model.actuator_gainprm[ids, 0],
-                                    legacy.model.actuator_gainprm[ids, 0]*4)
-        np.testing.assert_allclose(env.model.actuator_biasprm[ids, 2],
-                                    legacy.model.actuator_biasprm[ids, 2]*2)
+        np.testing.assert_array_equal(env.model.actuator_gainprm[ids, 0],NERO_REFERENCE_KP)
+        np.testing.assert_array_equal(env.model.actuator_biasprm[ids, 2],-np.asarray(NERO_REFERENCE_KD))
         for attr in ("actuator_forcerange", "actuator_ctrlrange", "jnt_range"):
             np.testing.assert_array_equal(getattr(env.model, attr), getattr(legacy.model, attr))
         assert not env.config.arm_acceleration_limit_enabled

@@ -48,6 +48,10 @@ NERO_ARM_JOINT_VELOCITY_LIMITS = (
     math.pi, math.pi, math.pi,
     1.25 * math.pi, 1.25 * math.pi, 1.25 * math.pi, 1.25 * math.pi,
 )
+NERO_REFERENCE_KP = (211.98, 165.64, 69.44, 53.98, 54.95, 79.70, 58.74)
+NERO_REFERENCE_KD = (15.15, 13.67, 5.07, 6.19, 3.77, 5.89, 4.25)
+NERO_AMPLIFIED_KP = (320., 320., 320., 160., 40., 40., 40.)
+NERO_AMPLIFIED_KD = (10., 10., 10., 10., 3., 3., 3.)
 
 # v3 resumes only after 40 ms without penetrating gripper/cable contact.
 REPLAY_CONTACT_CLEAR_SECONDS = 0.04
@@ -509,6 +513,7 @@ class EnvConfig:
         15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0,
     )
     controller_profile: str = "legacy"
+    nero_pd_gain_profile: str = "reference_v1"
     table_execution_guard_enabled: bool = False
     # Enhanced6 execution only; disable explicitly to reproduce its historical
     # threshold-reset guard. The legacy and optional generic-fence paths stay
@@ -793,6 +798,8 @@ class EnvConfig:
             raise ValueError("Unknown controller_profile")
         if not isinstance(self.table_execution_guard_enabled, bool):
             raise ValueError("table_execution_guard_enabled must be boolean")
+        if self.nero_pd_gain_profile not in {"reference_v1", "amplified_v1"}:
+            raise ValueError("Unknown nero_pd_gain_profile")
         if not isinstance(self.continuous_execution_reference_enabled, bool):
             raise ValueError("continuous_execution_reference_enabled must be boolean")
         if self.table_execution_guard_enabled and self.controller_profile == "legacy":
@@ -2947,13 +2954,10 @@ class CableGraspEnv:
         configure_profile(self.config, profile)
         if profile == "enhanced6_bounded_dls_v1":
             if not self._profile_actuation_initialized:
-                # NERO's calibration is not a universal gain multiplier. Panda
-                # keeps its native PD gains, damping and actuator force limits.
+                # Absolute NERO gains, not another multiplier on native XML.
+                # Panda keeps its native actuation and force limits.
                 if self.robot == "nero":
-                    for actuator_id in self._arm_actuator_ids:
-                        self.model.actuator_gainprm[actuator_id, 0] *= 4.0
-                        self.model.actuator_biasprm[actuator_id, 1] *= 4.0
-                        self.model.actuator_biasprm[actuator_id, 2] *= 2.0
+                    self.configure_nero_pd_gains(self.config.nero_pd_gain_profile)
                 self._profile_actuation_initialized = True
             self._gravity_ff_enabled = True
             if self._gravity_model is None:
@@ -3010,6 +3014,29 @@ class CableGraspEnv:
             self.last_bounded_arm_drive_torque[:] = 0.0
             self.last_physical_arm_drive_torque[:] = 0.0
             self.last_ctrl_clip_count = 0
+
+    def configure_nero_pd_gains(self, profile: str) -> None:
+        """Set final gains and refresh the executor's cached servo model.
+
+        Explicit profile selection supports paired diagnostics. Reference
+        position/velocity history, gravity FF and force limits are preserved.
+        """
+        if self.robot != "nero":
+            raise ValueError("NERO PD gain profiles only apply to NERO")
+        if profile == "reference_v1":
+            kp, kd = NERO_REFERENCE_KP, NERO_REFERENCE_KD
+        elif profile == "amplified_v1":
+            kp, kd = NERO_AMPLIFIED_KP, NERO_AMPLIFIED_KD
+        else:
+            raise ValueError("Unknown NERO PD gain profile")
+        ids = self._arm_actuator_ids
+        self.model.actuator_gainprm[ids, 0] = kp
+        self.model.actuator_biasprm[ids, 1] = -np.asarray(kp)
+        self.model.actuator_biasprm[ids, 2] = -np.asarray(kd)
+        self.config.nero_pd_gain_profile = profile
+        if self._table_execution_guard is not None:
+            self._table_execution_guard.kp = np.asarray(kp).copy()
+            self._table_execution_guard.kv = np.asarray(kd).copy()
 
     def _record_actual_robot_velocity(
         self,
