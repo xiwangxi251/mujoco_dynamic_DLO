@@ -12,7 +12,7 @@ def fake_base():
     gain = np.zeros((8, 10));gain[:7, 0] = 10.
     bias = np.zeros_like(gain);bias[:7, 2] = -1.
     return SimpleNamespace(
-        data=SimpleNamespace(qpos=np.zeros(7),qvel=np.zeros(7),ctrl=np.zeros(8)),
+        data=SimpleNamespace(qpos=np.zeros(7),qvel=np.zeros(7),ctrl=np.zeros(8),time=0.),
         model=SimpleNamespace(actuator_gainprm=gain,actuator_biasprm=bias,
             actuator_ctrlrange=np.tile([-3., 3.],(8, 1)),jnt_range=np.tile([-3., 3.],(7, 1)),
             opt=SimpleNamespace(timestep=.002)),
@@ -96,12 +96,14 @@ def test_table_constraint_can_override_smoothness_but_is_never_filtered_afterwar
     assert g.last_stage == 2 and g.last_table_residual <= 2e-6
 
 
-def test_infeasible_table_and_position_intersection_rejects_before_state_mutation():
+def test_infeasible_table_and_position_intersection_continues_with_reported_residual():
     b, g = guard();q = b.data.qpos.copy();v = b.data.qvel.copy();previous = g.position.copy()
-    with pytest.raises(RuntimeError,match='physics step rejected'):
-        g.project(np.zeros(8),[(0,.0015,np.zeros(7),-.2)])
+    target = g.project(np.zeros(8),[(0,.0015,np.zeros(7),-.2)])
     np.testing.assert_array_equal(b.data.qpos,q);np.testing.assert_array_equal(b.data.qvel,v)
-    np.testing.assert_array_equal(g.position,previous)
+    assert np.isfinite(target).all()
+    assert g.recovering and g.last_stage == 4
+    assert g.last_table_residual > 0.
+    assert g.last_recovery_kind == 'execution_min_violation'
     assert g.infeasible_steps == 1
 
 

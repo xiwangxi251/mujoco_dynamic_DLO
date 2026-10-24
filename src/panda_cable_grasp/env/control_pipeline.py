@@ -383,6 +383,7 @@ def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
             if base.config.controller_profile != 'legacy' else None,
         fourth='checked_ik_or_common_limiter' if base.config.controller_profile == DEFAULT_CONTROL_PIPELINE else 'common_limiter',
         fifth='continuous' if base._uses_continuous_execution_reference() else 'historical',
+        numerical_recovery='finite_soft_ik_backup_and_continuous_braking_v1',
         table_geometry='flange/hand/fingers; existing model-specific coverage',
         table_parameters=table_parameters,
         physics_dt=float(base.model.opt.timestep),

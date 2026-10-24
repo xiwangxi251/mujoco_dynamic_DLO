@@ -1,6 +1,7 @@
 """在冻结场景和相同 seed 上统一评估 scripted、expert 与 PPO。"""
 
 from __future__ import annotations
+from ..env.recovery import RecoverySummary, recovery_fields
 from ..env.control_pipeline import pipeline_job_kwargs
 from ..env.control import FULL6_CONTROLLER_PROFILES
 
@@ -237,6 +238,7 @@ def _base_row(
     scenario_id = initial_info.get("scenario_id") or "legacy-shape-current"
     row = {
         "method": method,
+        **recovery_fields(info),
         "episode": episode,
         "scenario_episode_id": f"{scenario_id}:seed-{seed}",
         "scenario_name": scenario_name,
@@ -792,6 +794,10 @@ def _wilson_interval(successes: int, total: int, z: float) -> tuple[float, float
 
 def _aggregate(selected: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(selected)
+    recovery = RecoverySummary()
+    for row in selected:
+        if 'control_recovery_used' in row:
+            recovery.add(row, bool(row['task_success']))
     successes = sum(bool(row["task_success"]) for row in selected)
     failures = total - successes
     outcomes = {outcome: 0 for outcome in TASK_OUTCOME_TYPES}
@@ -802,6 +808,7 @@ def _aggregate(selected: list[dict[str, Any]]) -> dict[str, Any]:
     _, slip_upper = _wilson_interval(slip_failures, failures, 1.644854)
     return {
         "episodes": total,
+        "control_recovery": recovery.result(),
         "task_successes": successes,
         "task_success_rate": successes / total if total else None,
         "task_success_wilson95_low": None if total == 0 else success_low,

@@ -38,6 +38,8 @@ from ..evaluation.failure_taxonomy import (
     scene_fingerprint,
 )
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED
+from ..env.recovery import RECOVERY_FIELDS, recovery_fields
+from ..evaluation.control_recovery import RecoveryReportWriter, annotate_recovery, write_recovery_page
 from ..scenarios.registry import list_scenario_names
 from ..paths import output_path
 from .environment import (
@@ -68,6 +70,7 @@ WORKSPACE_EPISODE_FIELDS = (
 
 EPISODE_FIELDS = (
     "episode",
+    *RECOVERY_FIELDS,
     "seed",
     "actual_episode_seed",
     *WORKSPACE_EPISODE_FIELDS,
@@ -795,6 +798,7 @@ def _episode_row(
     confirmed_times = confirmed_break_times(break_events)
     return {
         "episode": episode,
+        **recovery_fields(final_info),
         "seed": episode_seed,
         "actual_episode_seed": actual_episode_seed,
         **{key: final_info.get(key) for key in WORKSPACE_EPISODE_FIELDS},
@@ -1042,6 +1046,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
     state_size = None
     mjb_path: Path | None = None
     completed_episodes = 0
+    recovery_report = RecoveryReportWriter(output_dir)
+    recovery_recordings = []
     print(
         f"headless_{'results' if args.no_video else 'recordings'}={output_dir.resolve()}",
         flush=True,
@@ -1116,7 +1122,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                     mujoco.mj_getState(env.model, env.data, state, state_spec)
                     recorded_states.append(state)
                     frame_times.append(float(env.data.time))
-                    frames = env.base_env.dynamicvla_camera_rgb()
+                    frames = {name: annotate_recovery(frame, info, float(env.data.time))
+                              for name, frame in env.base_env.dynamicvla_camera_rgb().items()}
                     opst_writer.write(cv2.cvtColor(
                         frames["opst_cam"], cv2.COLOR_RGB2BGR
                     ))
@@ -1224,6 +1231,13 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                 )
                 csv_writer.writerow(row)
                 csv_stream.flush()
+                recovery_report.observe(info, task_success)
+                if not args.no_video:
+                    recovery_recordings.append(dict(episode=episode,
+                        scenario_name=info.get('scenario_name'), success=task_success,
+                        global_video=opst_video_path.name, wrist_video=wrist_video_path.name,
+                        frame_times_s=frame_times.copy(), video_fps=args.video_fps,
+                        **recovery_fields(info)))
 
                 if not args.no_video:
                     assert state_spec is not None
@@ -1278,6 +1292,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                         rewards=np.asarray(recorded_rewards, dtype=np.float64),
                         action_times=np.asarray(action_times, dtype=np.float64),
                         stochastic=np.bool_(args.stochastic),
+                        control_recovery_events_json=np.asarray(info['control_recovery_events_json']),
                     )
 
                 print_episode(episode, episode_return, steps, info)
@@ -1341,6 +1356,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         )
         summary = {
             "episodes": args.episodes,
+            "control_recovery": recovery_report.summary.result(),
             "policy_successes": policy_successes,
             "policy_success_rate": policy_successes / args.episodes,
             "successes": task_successes,
@@ -1412,6 +1428,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
             ) / args.episodes
         manifest["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         manifest["summary"] = summary
+        if recovery_recordings:
+            write_recovery_page(output_dir, recovery_recordings)
         _write_json(manifest_path, manifest)
 
         print(
@@ -1449,6 +1467,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         _write_json(manifest_path, manifest)
         raise
     finally:
+        recovery_report.close()
         env.close()
 
 

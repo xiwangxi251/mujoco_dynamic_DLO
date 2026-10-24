@@ -71,17 +71,19 @@ weight * sum(max(abs(a_command[i]) / acceleration_limit[i] - 1, 0) ** 2)
 两次均未得到可接受结果时，只允许使用重新验证过的可行初始命令，记录
 `verified_start_fallback`；该命令仍经过当前雅可比的末端限速检查，不能直接沿用旧目标。
 
-若连可行备用命令也不存在，抛出带输入快照的专用 `IKSolveError`。PPO 环境只捕获此类
-明确的软模式求解失败，返回 `terminated=False, truncated=True` 和
-`termination_reason=ik_control_failure`，不推进物理或改动执行指令历史，不计算本拍任务奖励
-（返回零），成功标记为 false。此后必须 reset；SB3 worker 的自动 reset 可继续后续回合。
-程序错误、配置错误和其它控制路径的异常仍向上传播，不使用通用异常捕获掩盖它们。
+若连可行备用命令也不存在，求解器仍抛出含输入快照的专用 `IKSolveError`，但 PPO 环境
+将其转换为 `reference_repair` 并请求连续执行层制动，继续物理和当前回合。只有历史目标
+确实越界时才显式重建其历史基准，保留修复前后数值；正常历史及执行层连续参考不重置。
+这不是原 IK 硬约束已满足的声明。奖励和成功判定继续照常计算，不新增失败惩罚，
+不因有限状态下的该类求解失败返回截断。程序错误、配置错误和非有限状态仍明确报错，
+不使用通用异常捕获掩盖它们。
 
 每步 info 包含 `ik_solver_diagnostics`；回合日志 `monitor.csv` 额外保留
 `control_failure`、`ik_solver_recoveries`、`ik_solver_last_recovery_json` 和
 `control_failure_diagnostics_json`。不可恢复诊断含求解输入、模型状态、动作和仿真时间，
 恢复计数覆盖整回合，最近一次恢复诊断不会被后续正常求解清除。reset 清除这些回合状态。
-这些字段是工程事件记录，不应将故障回合视为任务成功。
+`control_failure` 保留兼容字段，不再用它标记可继续的恢复回合；恢复过的回合仍按真实任务
+结果计成败。训练/测试的单独统计和视频事件标注见 [控制恢复报告](control_recovery.md)。
 
 定向验证：`tests/integration/test_ik_execution_entry.py`、
 `tests/unit/test_arm_acceleration_option.py`、`tests/unit/test_soft_ik_acceleration.py`、

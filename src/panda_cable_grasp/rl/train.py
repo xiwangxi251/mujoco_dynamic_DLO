@@ -25,6 +25,7 @@ from stable_baselines3.common.vec_env import (
 )
 
 from ..scenarios.registry import list_scenario_names
+from ..env.recovery import RECOVERY_FIELDS, RecoverySummary, recovery_fields
 from ..env.environment import (
     PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
     PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION,
@@ -781,6 +782,7 @@ class StrictSuccessEvalCallback(BaseCallback):
         returns: list[float] = []
         lengths: list[int] = []
         completed = 0
+        recovery_summary = RecoverySummary()
         print(
             f"strict_eval_start episodes={episodes} workers={self.eval_workers}",
             flush=True,
@@ -817,6 +819,11 @@ class StrictSuccessEvalCallback(BaseCallback):
                 finished = np.flatnonzero(active & np.asarray(dones, dtype=bool))
                 for worker in finished:
                     info = infos[int(worker)]
+                    recovery_summary.add(info, bool(info['success']))
+                    with (self.output_dir/'strict_eval_control_recovery.jsonl').open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(dict(seed=batch_seed+int(worker),
+                            timesteps=self.num_timesteps, seed_offset=seed_offset,
+                            success=bool(info['success']), **recovery_fields(info)))+'\n')
                     first_correct += int(info.get("first_grasp_correct") is True)
                     if "workspace_mask" in info or info.get("action_workspace_enabled", False):
                         with (self.output_dir / "workspace_eval_episodes.jsonl").open("a", encoding="utf-8") as stream:
@@ -854,7 +861,11 @@ class StrictSuccessEvalCallback(BaseCallback):
                 f"strict_eval_progress completed={completed}/{episodes}",
                 flush=True,
             )
+        with (self.output_dir/'strict_eval_control_recovery_summary.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(timesteps=self.num_timesteps, seed_offset=seed_offset,
+                report=recovery_summary.result()))+'\n')
         return {
+            "control_recovery": recovery_summary.result(),
             "first_grasp_correct_rate": first_correct / episodes,
             "success_rate": successes / episodes,
             "strict_success_rate": strict_successes / episodes,
@@ -1710,6 +1721,7 @@ def main() -> None:
             "loaded_lift", "ever_grasped", "lifted_fraction",
             "control_failure", "ik_solver_recoveries",
             "ik_solver_last_recovery_json", "control_failure_diagnostics_json",
+            *RECOVERY_FIELDS,
         ),
     )
 

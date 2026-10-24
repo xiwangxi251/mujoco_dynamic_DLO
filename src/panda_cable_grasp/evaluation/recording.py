@@ -14,6 +14,8 @@ configure_mujoco_runtime()
 import cv2
 import mujoco
 import numpy as np
+from ..env.recovery import recovery_log
+from .control_recovery import annotate_recovery
 
 
 RECORDING_SCHEMA_VERSION = 1
@@ -143,7 +145,9 @@ class EpisodeRecorder:
         return len(self._states) - 1
 
     def _write_frame(self, state_index: int) -> None:
-        frames = self.base_env.dynamicvla_camera_rgb()
+        frames = {name: annotate_recovery(frame, recovery_log(self.base_env).info(),
+                    float(self.base_env.data.time))
+                  for name, frame in self.base_env.dynamicvla_camera_rgb().items()}
         global_rgb = frames["opst_cam"]
         wrist_rgb = frames["wrist_cam"]
         self._global_writer.write(cv2.cvtColor(global_rgb, cv2.COLOR_RGB2BGR))
@@ -234,9 +238,11 @@ class EpisodeRecorder:
             frame_state_indices=np.asarray(self._frame_state_indices, dtype=np.int64),
             frame_times=np.asarray(self._frame_times, dtype=np.float64),
             video_fps=np.asarray(self.video_fps, dtype=np.float64),
+            control_recovery_events_json=np.asarray(recovery_log(self.base_env).info()['control_recovery_events_json']),
             **extra_arrays,
         )
         document = {
+            "control_recovery": recovery_log(self.base_env).info(),
             "recording_schema_version": RECORDING_SCHEMA_VERSION,
             "state_format": "mujoco_mjSTATE_FULLPHYSICS",
             "state_count": len(self._states),

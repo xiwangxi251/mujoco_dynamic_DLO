@@ -17,6 +17,7 @@ from .control import (
     CONTROLLER_PROFILES, IKExecutionCommand, configure_profile, compose_bounded_pd_gravity,
 )
 from .contact_cache import cached_contact_reads
+from .recovery import RecoveryLog, recovery_log
 from .objects import (
     DeformableSpec,
     LaneDrive,
@@ -1858,6 +1859,8 @@ class CableGraspEnv:
         self._gripper_velocity_limit_steps = 0
         self._physics_steps = 0
         self._gravity_torque_saturation_steps = 0
+        self._control_recovery_log = RecoveryLog()
+        self._execution_recovery_request = None
         if self._table_execution_guard is not None:
             self._table_execution_guard.reset()
         self._velocity_guard_steps = 0
@@ -2439,6 +2442,8 @@ class CableGraspEnv:
         self._gripper_velocity_limit_steps = 0
         self._physics_steps = 0
         self._gravity_torque_saturation_steps = 0
+        self._control_recovery_log = RecoveryLog()
+        self._execution_recovery_request = None
         if self._table_execution_guard is not None:
             self._table_execution_guard.reset()
         self._velocity_guard_steps = 0
@@ -3257,6 +3262,7 @@ class CableGraspEnv:
         arm_motion_start_time = self._arm_motion_start_time()
         return {
             "controller_profile": self.config.controller_profile,
+            **recovery_log(self).info(),
             "control_pipeline_config": self.control_pipeline_configuration(),
             "physics_substep_count": self._physics_steps,
             "controller_control_dt": float(

@@ -31,6 +31,7 @@ from ..env.control import (
     solve_bounded_full6, IKExecutionCommand, IKSolveError,
 )
 from ..env.kinematics import quat_error, rotation_to_quat
+from ..env.recovery import recovery_log
 from ..scenarios.registry import ScenarioConfig, get_scenario
 
 
@@ -2451,10 +2452,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         ready_action_wait_active = self._ready_action_wait()
         normalized_action = self._effective_policy_action(requested_action)
         self._ik_execution_command = None
+        self.base_env._execution_recovery_request = None
+        step_start = float(self.data.time)
         try:
             mujoco_action = self._convert_action(normalized_action)
         except IKSolveError as error:
-            return self._truncate_ik_failure(error, requested_action, normalized_action)
+            mujoco_action = self._recover_ik_failure(error, normalized_action)
         command = self._ik_execution_command
         self._ik_execution_command = None
         if command is None:
@@ -2462,6 +2465,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         else:
             _, _, base_success, truncated, info = self.base_env.step(
                 mujoco_action, ik_command=command)
+        status = self._last_ik_solver_diagnostics.get('status')
+        if status not in (None, 'converged'):
+            recovery_log(self.base_env).observe(
+                'ik_reference_repair' if status == 'reference_repair' else 'ik_feasible_backup',
+                step_start, float(self.data.time), status)
+            info.update(recovery_log(self.base_env).info())
         self._total_env_steps += 1
         grasp_status = self._update_grasp_status(info)
         if hasattr(self, '_range_episode'):
@@ -2505,30 +2514,43 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # first pinch may be released and corrected within the original limit.
         return self._observation(), reward, bool(task_success), bool(truncated), info
 
-    def _truncate_ik_failure(self, error, requested_action, normalized_action):
-        """End an engineering failure without advancing physics or inventing reward."""
+    def _recover_ik_failure(self, error, normalized_action):
+        """Finite-state soft IK infeasibility requests continuous braking.
+
+        This repairs a reference only; it does not claim that the original IK
+        hard constraints were satisfied, nor alter the task/reward/episode.
+        """
         self._ik_execution_command = None
-        self._control_failure_requires_reset = True
-        self._total_env_steps += 1
-        self._episode_steps += 1
-        self._control_failure_diagnostics = dict(
-            message=str(error), solver=error.diagnostics,
-            simulation_time=float(self.data.time),
-            requested_action=requested_action.tolist(),
-            effective_action=normalized_action.tolist(),
-            qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist(),
-            last_applied_action=self.base_env._last_applied_action.tolist(),
-        )
-        info = self._augment_info(self.base_env.info(), base_success=False)
-        info.update(termination_reason='ik_control_failure', control_failure=True,
-            success=False, task_success=False, strict_success=False,
-            policy_internal_success=False, physics_advanced=False,
-            episode_return=self._episode_return, episode_steps=self._episode_steps,
-            requested_policy_action=requested_action.copy(),
-            effective_policy_action=normalized_action.copy())
-        # Gymnasium truncation permits the vector worker to reset and continue;
-        # it does not mislabel the event as task success or add a reward penalty.
-        return self._observation(), 0.0, False, True, info
+        base = self.base_env
+        q = self.data.qpos[base.arm_qpos_adr]
+        history = base._last_applied_action[:7]
+        if not np.all(np.isfinite(q)) or not np.all(np.isfinite(history)):
+            raise ValueError('Cannot recover nonfinite IK state/reference') from error
+        guard = base._table_execution_guard
+        previous = getattr(guard, 'position', history)
+        ranges = self.model.jnt_range[base.arm_joint_ids]
+        ctrl_ranges = self.model.actuator_ctrlrange[base.arm_actuator_ids]
+        action = base.ready_ctrl.copy()
+        action[:7] = np.clip(previous, np.maximum(ranges[:, 0], ctrl_ranges[:, 0]),
+                            np.minimum(ranges[:, 1], ctrl_ranges[:, 1]))
+        old_history = history.copy()
+        # An invalid historical target cannot be retained by the common
+        # limiter: its speed interpolation would keep starting outside bounds.
+        # Rebase only this exceptional history onto the last final reference;
+        # the continuous executor retains its own position/velocity history.
+        if (np.any(history < np.maximum(ranges[:, 0], ctrl_ranges[:, 0]))
+                or np.any(history > np.minimum(ranges[:, 1], ctrl_ranges[:, 1]))):
+            base._last_applied_action[:7] = action[:7]
+            base._previous_arm_command_velocity[:] = getattr(guard, 'velocity', np.zeros(7))
+        action[base.gripper_actuator_id] = self._gripper_control(normalized_action[4])
+        base._execution_recovery_request = 'soft_ik_no_verified_feasible_command'
+        self._last_ik_solver_diagnostics = dict(status='reference_repair', message=str(error),
+            solver=error.diagnostics, simulation_time=float(self.data.time),
+            old_reference=old_history.tolist(), repaired_reference=action[:7].tolist(),
+            qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist())
+        self._last_ik_recovery_diagnostics = dict(self._last_ik_solver_diagnostics)
+        self._episode_ik_solver_recoveries += 1
+        return action
 
     def set_penalty_ramp_progress(self, samples, samples_per_step, schedule):
         from .penalty_ramp import validate_schedule

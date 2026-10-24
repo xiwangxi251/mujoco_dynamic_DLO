@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
+from ..evaluation.control_recovery import RecoveryReportWriter
 
 
 class TrainingMetricsCallback(BaseCallback):
@@ -39,6 +40,7 @@ class TrainingMetricsCallback(BaseCallback):
         self.episode_count = 0
         self._file = None
         self._writer = None
+        self._recovery_report = None
         self._rollout_actions: list[np.ndarray] = []
         self._rollout_ik_scales: list[float] = []
         self._rollout_joint_limit_ratios: list[float] = []
@@ -55,6 +57,7 @@ class TrainingMetricsCallback(BaseCallback):
 
     def _on_training_start(self) -> None:
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
+        self._recovery_report = RecoveryReportWriter(self.csv_path.parent)
         file_exists = self.csv_path.exists() and self.csv_path.stat().st_size > 0
         if file_exists:
             with self.csv_path.open("r", encoding="utf-8", newline="") as existing:
@@ -208,6 +211,17 @@ class TrainingMetricsCallback(BaseCallback):
             })
             self._file.flush()
 
+            recovery = self._recovery_report.observe(info, bool(success), timesteps=self.num_timesteps)
+            self.logger.record('recovery/affected_episode_fraction', recovery['affected_episode_fraction'])
+            for key, value in recovery['totals'].items():
+                self.logger.record('recovery/'+key.removeprefix('control_recovery_'), value)
+            for name, group in recovery['groups'].items():
+                self.logger.record('recovery/'+name+'_episodes', group['episodes'])
+                if group['success_rate'] is not None:
+                    self.logger.record('recovery/'+name+'_success_rate', group['success_rate'])
+            self.logger.record('recovery/max_table_residual_m_s', recovery['max_table_residual_m_s'])
+            self.logger.record('recovery/longest_seconds', recovery['longest_continuous_seconds'])
+
             success_rate = float(np.mean(self.success_window))
             strict_success_rate = float(np.mean(self.strict_success_window))
             pinch_rate = float(np.mean(self.pinch_window))
@@ -339,6 +353,8 @@ class TrainingMetricsCallback(BaseCallback):
         self._rollout_premature_close_events.clear()
 
     def _on_training_end(self) -> None:
+        if self._recovery_report is not None:
+            self._recovery_report.close()
         if self._file is not None:
             self._file.close()
             self._file = None

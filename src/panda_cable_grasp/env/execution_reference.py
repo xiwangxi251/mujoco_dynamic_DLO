@@ -4,9 +4,43 @@ Only position targets are changed. Servo equilibrium is a kinematic prediction,
 not a bound on physical velocity/acceleration or a certified contact barrier.
 """
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, linprog
 
 from .table_execution_guard import TableExecutionGuard
+from .recovery import recovery_log
+
+
+def minimum_violation_brake(preferred, lower, upper, A, bound):
+    """Minimax point-normal residual, then nearest continuous braking command.
+
+    LP always has a feasible slack for finite inputs and a nonempty position
+    box. If numerical solvers fail, fixed-budget projected gradient provides
+    a bounded command; it is explicitly NOT claimed to be minimax optimal.
+    """
+    start = np.clip(preferred, lower, upper)
+    try:
+        result = linprog(np.r_[np.zeros(7), 1.],
+            A_ub=np.c_[-A, -np.ones(len(A))] if len(A) else None,
+            b_ub=-bound if len(A) else None,
+            bounds=[*zip(lower, upper), (0., None)], method='highs')
+        if result.success and np.shape(result.x) == (8,) and np.all(np.isfinite(result.x)):
+            value = result.x[:7]
+            if (np.all(value >= lower-1e-8) and np.all(value <= upper+1e-8)
+                    and np.all(A@value >= bound-result.x[7]-1e-7)):
+                relaxed = bound-max(0., result.x[7])-1e-7
+                nearest, feasible = project_constraints(preferred, lower, upper, A, relaxed, [])
+                return (nearest if feasible else np.clip(value, lower, upper)), False
+    except (FloatingPointError, np.linalg.LinAlgError):
+        pass
+    # No generic optimizer on this last path. Descent monotonically reduces
+    # squared positive residual plus a small continuous-braking preference.
+    value = start.copy()
+    regularization = 1e-4
+    step = 1./max(float(np.sum(A*A))+regularization, 1e-12)
+    for _ in range(96):
+        gradient = -A.T@np.maximum(bound-A@value, 0.)+regularization*(value-start)
+        value = np.clip(value-step*gradient, lower, upper)
+    return value, True
 
 
 class AffineSpeedBall:
@@ -75,9 +109,12 @@ def project_constraints(preferred, lower, upper, normals, bounds, balls, sweeps=
         constraints.append(dict(type='ineq',
             fun=lambda v, ball=ball, scale=scale:(ball.limit**2-np.sum((ball.matrix@v+ball.offset)**2))/scale,
             jac=lambda v, ball=ball, scale=scale:-2.*ball.matrix.T@(ball.matrix@v+ball.offset)/scale))
-    solution = minimize(lambda v:.5*np.sum((v-preferred)**2),np.clip(value, lower, upper),
-        jac=lambda v:v-preferred,bounds=list(zip(lower, upper)),constraints=constraints,
-        method='SLSQP',options=dict(ftol=1e-11,maxiter=80))
+    try:
+        solution = minimize(lambda v:.5*np.sum((v-preferred)**2),np.clip(value, lower, upper),
+            jac=lambda v:v-preferred,bounds=list(zip(lower, upper)),constraints=constraints,
+            method='SLSQP',options=dict(ftol=1e-11,maxiter=80))
+    except (FloatingPointError, np.linalg.LinAlgError):
+        return np.clip(preferred, lower, upper), False
     return solution.x, bool(np.all(np.isfinite(solution.x)) and feasible(solution.x))
 
 
@@ -103,11 +140,18 @@ class ContinuousExecutionGuard(TableExecutionGuard):
         self.last_velocity_active = self.last_reference_active = False
         self.last_acceleration_ratio = self.max_acceleration_ratio = 0.
         self.last_table_residual = 0.
+        self.recovering = False
+        self.recovery_feasible_streak = 0
+        self.recovery_reason = ''
+        self.last_recovery_kind = None
 
     def project(self, requested, points=None):
         b = self.base;dt = float(b.model.opt.timestep)
         q = b.data.qpos[b.arm_qpos_adr]
         qdot = b.data.qvel[b.arm_dof_adr]
+        if not all(np.all(np.isfinite(x)) for x in (q, qdot, requested, self.position, self.velocity)):
+            raise ValueError('Nonfinite continuous execution state or request')
+        forced_recovery = getattr(b, '_execution_recovery_request', None)
         gain = self.kp/self.kv;inverse = 1./gain
         vmax = np.asarray(b._arm_velocity_limits)*b.config.low_level_velocity_guard_fraction
         amax = np.asarray(b._arm_acceleration_limits)
@@ -118,6 +162,11 @@ class ContinuousExecutionGuard(TableExecutionGuard):
             self.last_min_clearance = np.inf
         self.steps += 1
 
+        was_recovering = self.recovering
+        if forced_recovery:
+            self.recovering = True
+            self.recovery_reason = str(forced_recovery)
+            self.recovery_feasible_streak = 0
         error = requested[:7]-self.position
         desired_velocity = np.sign(error)*np.minimum(vmax, np.sqrt(2.*amax*np.abs(error)))
         acceleration_enabled = b.config.arm_acceleration_limit_enabled
@@ -125,6 +174,9 @@ class ContinuousExecutionGuard(TableExecutionGuard):
             nominal_velocity = np.clip(desired_velocity, self.velocity-amax*dt, self.velocity+amax*dt)
         else:
             nominal_velocity = np.clip(error/dt, -vmax, vmax)
+        brake_velocity = np.sign(self.velocity)*np.maximum(np.abs(self.velocity)-amax*dt, 0.)
+        if self.recovering:
+            nominal_velocity = brake_velocity
         preferred_position = self.position+dt*nominal_velocity
         preferred = gain*(preferred_position-q)
         ranges = b.model.jnt_range[b.arm_joint_ids]
@@ -185,16 +237,62 @@ class ContinuousExecutionGuard(TableExecutionGuard):
             # A rare last attempt distinguishes slow alternating convergence
             # from an infeasible joint-position/table intersection.
             constraints = [] if not len(A) else [dict(type='ineq', fun=lambda v:A@v-table_lower, jac=lambda v:A)]
-            solution = minimize(lambda v:.5*np.sum((v-preferred)**2),
-                np.clip(velocity, hard_lower, hard_upper),jac=lambda v:v-preferred,
-                bounds=list(zip(hard_lower, hard_upper)),constraints=constraints,
-                method='SLSQP',options=dict(ftol=1e-12,maxiter=100))
-            velocity = solution.x
-            accepted = bool(np.all(np.isfinite(velocity)) and np.all(A@velocity >= table_lower-1e-6)
-                and np.all(velocity >= hard_lower-1e-6) and np.all(velocity <= hard_upper+1e-6))
+            try:
+                solution = minimize(lambda v:.5*np.sum((v-preferred)**2),
+                    np.clip(velocity, hard_lower, hard_upper),jac=lambda v:v-preferred,
+                    bounds=list(zip(hard_lower, hard_upper)),constraints=constraints,
+                    method='SLSQP',options=dict(ftol=1e-12,maxiter=100))
+                velocity = solution.x
+                accepted = bool(np.all(np.isfinite(velocity)) and np.all(A@velocity >= table_lower-1e-6)
+                    and np.all(velocity >= hard_lower-1e-6) and np.all(velocity <= hard_upper+1e-6))
+            except (FloatingPointError, np.linalg.LinAlgError):
+                accepted = False
+        if accepted:
+            converted = np.clip(q+inverse*velocity, position_lower, position_upper)
+            accepted = bool(np.all(A@(gain*(converted-q)) >= table_lower-2e-6))
+        recovery_kind = None
+        relaxed_constraints = []
         if not accepted:
             self.infeasible_steps += 1
-            raise RuntimeError('Continuous execution reference: joint-position/table constraints infeasible; physics step rejected')
+            self.recovering = True
+            self.recovery_reason = 'joint_position_table_infeasible_or_numeric_failure'
+            self.recovery_feasible_streak = 0
+            brake = gain*(self.position+dt*brake_velocity-q)
+            # Preserve reference acceleration and speed whenever their boxes
+            # intersect position bounds. Table corrective speed gets a slack.
+            lower = np.maximum(hard_lower, motion_lower)
+            upper = np.minimum(hard_upper, motion_upper)
+            if acceleration_enabled:
+                lower = np.maximum(lower, acceleration_lower)
+                upper = np.minimum(upper, acceleration_upper)
+            if np.any(lower > upper):
+                relaxed_constraints.append('reference_acceleration')
+                lower, upper = np.maximum(hard_lower, motion_lower), np.minimum(hard_upper, motion_upper)
+            if np.any(lower > upper):
+                relaxed_constraints.append('reference_speed')
+                lower, upper = hard_lower, hard_upper
+            velocity, emergency = minimum_violation_brake(brake, lower, upper, A, table_lower)
+            recovery_kind = 'execution_emergency' if emergency else 'execution_min_violation'
+            relaxed_constraints += ['table_corrective_velocity', 'servo_velocity']
+            stage = 4
+        elif self.recovering:
+            # Three consecutive fully feasible substeps plus stopped reference
+            # velocity prevent immediate normal/fallback target oscillation.
+            if stage == 0 and not forced_recovery and np.max(np.abs(brake_velocity)) < 1e-6:
+                self.recovery_feasible_streak += 1
+            else:
+                self.recovery_feasible_streak = 0
+            recovery_kind = 'execution_braking'
+            if stage > 0 and acceleration_enabled: relaxed_constraints.append('reference_acceleration')
+            if stage > 1: relaxed_constraints.append('reference_speed')
+            if stage > 2: relaxed_constraints.append('servo_velocity')
+            if self.recovery_feasible_streak >= 3:
+                self.recovering = False
+        elif stage > 0:
+            recovery_kind = 'execution_priority_relaxation'
+            relaxed_constraints = ['reference_acceleration'] if acceleration_enabled else []
+            if stage > 1: relaxed_constraints.append('reference_speed')
+            if stage > 2: relaxed_constraints.append('servo_velocity')
 
         target = requested.copy();target[:7] = q+inverse*velocity
         # Remove numerical boundary noise before actuator clipping; no filter or
@@ -202,14 +300,18 @@ class ContinuousExecutionGuard(TableExecutionGuard):
         target[:7] = np.clip(target[:7], position_lower, position_upper)
         actual_servo = gain*(target[:7]-q)
         self.last_table_residual = max(0., float(np.max(table_lower-A@actual_servo, initial=0.)))
-        if self.last_table_residual > 2e-6:
-            self.infeasible_steps += 1
-            raise RuntimeError('Continuous execution table residual after target conversion; physics step rejected')
+        self.last_recovery_kind = recovery_kind
+        if recovery_kind is not None:
+            recovery_log(b).observe(recovery_kind, float(b.data.time), float(b.data.time)+dt,
+                self.recovery_reason if self.recovering or was_recovering or stage == 4
+                else 'priority_relaxation', self.last_table_residual, relaxed_constraints)
         new_velocity = (target[:7]-self.position)/dt
         self.last_acceleration_ratio = float(np.max(np.abs((new_velocity-self.velocity)/dt)/amax))
         self.max_acceleration_ratio = max(self.max_acceleration_ratio, self.last_acceleration_ratio)
-        self.acceleration_relaxations += int(stage > 0 and acceleration_enabled)
-        self.reference_speed_overrides += int(stage > 1)
+        self.acceleration_relaxations += int(acceleration_enabled and (
+            ('reference_acceleration' in relaxed_constraints) if stage == 4 else stage > 0))
+        self.reference_speed_overrides += int(
+            ('reference_speed' in relaxed_constraints) if stage == 4 else stage > 1)
         self.servo_speed_overrides += int(stage > 2)
         self.last_stage = stage
         self.last_reference_active = bool(np.max(np.abs(target[:7]-requested[:7])) > 1e-9)
@@ -226,7 +328,9 @@ class ContinuousExecutionGuard(TableExecutionGuard):
         return target
 
     def summary(self):
-        return dict(super().summary(), execution_reference_version='continuous_coordinated_v1',
+        return dict(super().summary(), execution_reference_version='continuous_recovery_v2',
+            recovering=self.recovering, recovery_feasible_streak=self.recovery_feasible_streak,
+            last_recovery_kind=self.last_recovery_kind,
             reference_position=self.position.tolist(),reference_velocity=self.velocity.tolist(),
             acceleration_relaxation_steps=self.acceleration_relaxations,
             reference_speed_override_steps=self.reference_speed_overrides,
