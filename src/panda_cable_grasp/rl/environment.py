@@ -8,6 +8,7 @@ from __future__ import annotations
 from ..env.control import FULL6_CONTROLLER_PROFILES, DEFAULT_CONTROLLER_PROFILE
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from collections.abc import Sequence
 
@@ -27,7 +28,7 @@ from ..env.environment import (
 from ..env.contact_cache import cached_contact_reads
 from ..env.control import (
     ENHANCED6_BOUNDED_DLS_V1, configure_profile, delta_pose_twist, scaled_full6_profile,
-    solve_bounded_full6, IKExecutionCommand,
+    solve_bounded_full6, IKExecutionCommand, IKSolveError,
 )
 from ..env.kinematics import quat_error, rotation_to_quat
 from ..scenarios.registry import ScenarioConfig, get_scenario
@@ -1210,6 +1211,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     def _convert_action(self, action: np.ndarray) -> np.ndarray:
         """Map a 5-D base-frame delta action to a velocity-safe joint target."""
         self._ik_execution_command = None
+        self._last_ik_solver_diagnostics = {}
         normalized = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
         if normalized.shape != (5,):
             raise ValueError(f"Expected RL action shape (5,), got {normalized.shape}")
@@ -1305,8 +1307,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 self.model.jnt_range[self.base_env.arm_joint_ids, 1],
                 self._full6_control_profile,
                 velocity_limits_enabled=self.rl_config.arm_velocity_limits_enabled,
+                diagnostics=self._last_ik_solver_diagnostics,
                 **command_bounds,
             )
+            if self._last_ik_solver_diagnostics.get('status') not in (None, 'converged'):
+                self._episode_ik_solver_recoveries += 1
+                self._last_ik_recovery_diagnostics = dict(self._last_ik_solver_diagnostics)
             self._last_ik_acceleration_excess_ratio = 0.0
             if command_bounds:
                 command_velocity = (target_qpos-command_bounds['previous_target'])/control_dt
@@ -2327,6 +2333,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._last_ik_target_position = self.base_env.hand_position.copy()
         self._last_ik_task_residual = self._last_ik_linear_residual = self._last_ik_angular_residual = 0.0
         self._last_ik_acceleration_excess_ratio = 0.0
+        self._last_ik_solver_diagnostics = {}
+        self._last_ik_recovery_diagnostics = {}
+        self._episode_ik_solver_recoveries = 0
+        self._control_failure_diagnostics = {}
+        self._control_failure_requires_reset = False
         self._ik_execution_command = None
         self._last_ik_velocity_scale = 1.0
         self._last_ik_singularity_sigma_min = float("inf")
@@ -2434,11 +2445,16 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     @cached_contact_reads
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
+        if self._control_failure_requires_reset:
+            raise RuntimeError("reset() required after IK control failure")
         requested_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
         ready_action_wait_active = self._ready_action_wait()
         normalized_action = self._effective_policy_action(requested_action)
         self._ik_execution_command = None
-        mujoco_action = self._convert_action(normalized_action)
+        try:
+            mujoco_action = self._convert_action(normalized_action)
+        except IKSolveError as error:
+            return self._truncate_ik_failure(error, requested_action, normalized_action)
         command = self._ik_execution_command
         self._ik_execution_command = None
         if command is None:
@@ -2489,6 +2505,31 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # first pinch may be released and corrected within the original limit.
         return self._observation(), reward, bool(task_success), bool(truncated), info
 
+    def _truncate_ik_failure(self, error, requested_action, normalized_action):
+        """End an engineering failure without advancing physics or inventing reward."""
+        self._ik_execution_command = None
+        self._control_failure_requires_reset = True
+        self._total_env_steps += 1
+        self._episode_steps += 1
+        self._control_failure_diagnostics = dict(
+            message=str(error), solver=error.diagnostics,
+            simulation_time=float(self.data.time),
+            requested_action=requested_action.tolist(),
+            effective_action=normalized_action.tolist(),
+            qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist(),
+            last_applied_action=self.base_env._last_applied_action.tolist(),
+        )
+        info = self._augment_info(self.base_env.info(), base_success=False)
+        info.update(termination_reason='ik_control_failure', control_failure=True,
+            success=False, task_success=False, strict_success=False,
+            policy_internal_success=False, physics_advanced=False,
+            episode_return=self._episode_return, episode_steps=self._episode_steps,
+            requested_policy_action=requested_action.copy(),
+            effective_policy_action=normalized_action.copy())
+        # Gymnasium truncation permits the vector worker to reset and continue;
+        # it does not mislabel the event as task success or add a reward penalty.
+        return self._observation(), 0.0, False, True, info
+
     def set_penalty_ramp_progress(self, samples, samples_per_step, schedule):
         from .penalty_ramp import validate_schedule
         validate_schedule(schedule)
@@ -2511,6 +2552,13 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _augment_info(self, info: dict, *, base_success: bool | None = None) -> dict:
         result = dict(info)
+        result['ik_solver_diagnostics'] = dict(getattr(self, '_last_ik_solver_diagnostics', {}))
+        result['ik_solver_recoveries'] = getattr(self, '_episode_ik_solver_recoveries', 0)
+        result['ik_solver_last_recovery_json'] = json.dumps(
+            getattr(self, '_last_ik_recovery_diagnostics', {}), allow_nan=False)
+        result['control_failure'] = bool(getattr(self, '_control_failure_requires_reset', False))
+        result['control_failure_diagnostics_json'] = json.dumps(
+            getattr(self, '_control_failure_diagnostics', {}), allow_nan=False)
         from ..env.control_pipeline import pipeline_snapshot
         result['control_pipeline_config'] = pipeline_snapshot(
             self.base_env, self.rl_config, action_mode=self.action_mode,

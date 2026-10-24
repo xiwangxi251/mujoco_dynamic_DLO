@@ -1708,6 +1708,8 @@ def main() -> None:
         info_keywords=(
             "success", "strict_success", "ever_pinched", "ever_aligned_pinch", "lift_attempt",
             "loaded_lift", "ever_grasped", "lifted_fraction",
+            "control_failure", "ik_solver_recoveries",
+            "ik_solver_last_recovery_json", "control_failure_diagnostics_json",
         ),
     )
 

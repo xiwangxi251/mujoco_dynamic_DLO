@@ -62,6 +62,27 @@ weight * sum(max(abs(a_command[i]) / acceleration_limit[i] - 1, 0) ** 2)
 状态信息增加有效模式、权重和 `ik_acceleration_excess_ratio`。
 后者是第三步输出命令相对于标称加速度的最大超额比例，不是实际关节加速度。
 
+## 数值求解失败处理
+
+软模式对求解器返回的候选解独立检查有限值、关节位置/命令速度和末端命令速度硬边界。
+正常收敛且验证通过时沿用原结果。未收敛但候选解可行、目标函数不劣于经过验证的初始解时，
+允许接受该迭代点，并记录 `accepted_feasible_iterate`，不将状态码误认为无解证明。
+无效候选解会触发一次从另一确定性初值开始的 SLSQP 重试，目标函数及硬边界保持相同。
+两次均未得到可接受结果时，只允许使用重新验证过的可行初始命令，记录
+`verified_start_fallback`；该命令仍经过当前雅可比的末端限速检查，不能直接沿用旧目标。
+
+若连可行备用命令也不存在，抛出带输入快照的专用 `IKSolveError`。PPO 环境只捕获此类
+明确的软模式求解失败，返回 `terminated=False, truncated=True` 和
+`termination_reason=ik_control_failure`，不推进物理或改动执行指令历史，不计算本拍任务奖励
+（返回零），成功标记为 false。此后必须 reset；SB3 worker 的自动 reset 可继续后续回合。
+程序错误、配置错误和其它控制路径的异常仍向上传播，不使用通用异常捕获掩盖它们。
+
+每步 info 包含 `ik_solver_diagnostics`；回合日志 `monitor.csv` 额外保留
+`control_failure`、`ik_solver_recoveries`、`ik_solver_last_recovery_json` 和
+`control_failure_diagnostics_json`。不可恢复诊断含求解输入、模型状态、动作和仿真时间，
+恢复计数覆盖整回合，最近一次恢复诊断不会被后续正常求解清除。reset 清除这些回合状态。
+这些字段是工程事件记录，不应将故障回合视为任务成功。
+
 定向验证：`tests/integration/test_ik_execution_entry.py`、
 `tests/unit/test_arm_acceleration_option.py`、`tests/unit/test_soft_ik_acceleration.py`、
 `tests/integration/test_ik_acceleration_option.py` 和

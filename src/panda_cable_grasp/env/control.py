@@ -35,6 +35,14 @@ class IKExecutionCommand:
     control_dt: float
 
 
+class IKSolveError(RuntimeError):
+    """A known IK numerical/feasibility failure, with replayable inputs."""
+
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
 def scaled_full6_profile(scale=1.0):
     """Scale speed bounds while preserving gains, damping and target horizon."""
     if isinstance(scale, bool) or not np.isfinite(scale) or scale <= 0:
@@ -88,7 +96,8 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
                        profile=ENHANCED6_BOUNDED_DLS_V1, *, velocity_limits_enabled=True,
                        previous_target=None, previous_velocity=None,
                        acceleration_limits=None, control_dt=None,
-                       acceleration_constraint_mode="hard", acceleration_soft_weight=1.0):
+                       acceleration_constraint_mode="hard", acceleration_soft_weight=1.0,
+                       diagnostics=None):
     """Minimize ||Jv-twist||² + damping²||v-ready_bias||² under joint bounds.
 
     Both translation and rotation participate in the same six-dimensional task.
@@ -116,7 +125,7 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
         return _solve_acceleration_bounded_full6(
             j, twist, q, ready_q, limits, lo, hi, profile,
             previous_target, previous_velocity, acceleration_limits, control_dt,
-            acceleration_constraint_mode, acceleration_soft_weight)
+            acceleration_constraint_mode, acceleration_soft_weight, diagnostics)
     lower, upper = (lo-q) / profile.target_horizon, (hi-q) / profile.target_horizon
     if velocity_limits_enabled:
         lower, upper = np.maximum(-limits, lower), np.minimum(limits, upper)
@@ -145,7 +154,7 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
 def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, profile,
                                      previous_target, previous_velocity,
                                      acceleration_limits, control_dt,
-                                     constraint_mode="hard", soft_weight=1.0):
+                                     constraint_mode="hard", soft_weight=1.0, diagnostics=None):
     """Optimize the target velocity that the common execution limiter uses.
 
     The servo target horizon and the policy period are different quantities.
@@ -168,7 +177,7 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
     if constraint_mode == "soft":
         return _solve_soft_acceleration_full6(
             j, twist, q, ready_q, limits, lo, hi, profile,
-            previous, old_velocity, acceleration, dt, soft_weight)
+            previous, old_velocity, acceleration, dt, soft_weight, diagnostics)
     horizon = profile.target_horizon
     offset = previous-q
     lower = np.maximum.reduce((-limits, (lo-previous)/dt, old_velocity-acceleration*dt))
@@ -232,7 +241,8 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
 
 
 def _solve_soft_acceleration_full6(j, twist, q, ready_q, limits, lo, hi, profile,
-                                  previous, old_velocity, acceleration, dt, weight):
+                                  previous, old_velocity, acceleration, dt, weight,
+                                  diagnostics=None):
     """Penalize normalized command-acceleration excess inside the IK solve.
 
     Position, joint speed and Cartesian speed remain hard. Acceleration-derived
@@ -243,8 +253,24 @@ def _solve_soft_acceleration_full6(j, twist, q, ready_q, limits, lo, hi, profile
         raise ValueError("IK acceleration soft weight must be finite and positive")
     lower = np.maximum(-limits, (lo-previous)/dt)
     upper = np.minimum(limits, (hi-previous)/dt)
+
+    audit = diagnostics if diagnostics is not None else {}
+    audit.clear()
+    audit.update(status="solving", attempts=[])
+
+    def failure(message):
+        # Only populate the large replay payload on an unrecoverable failure.
+        audit.update(status="failed", inputs=dict(
+            jacobian=j.tolist(), twist=twist.tolist(), q_current=q.tolist(),
+            ready_q=np.asarray(ready_q).tolist(), joint_velocity_limits=limits.tolist(),
+            joint_lower=lo.tolist(), joint_upper=hi.tolist(),
+            previous_target=previous.tolist(), previous_velocity=old_velocity.tolist(),
+            acceleration_limits=acceleration.tolist(), control_dt=dt,
+            soft_weight=weight, profile=vars(profile).copy()))
+        raise IKSolveError(message, audit)
+
     if np.any(lower > upper):
-        raise RuntimeError("Soft acceleration Full6 joint position/velocity bounds infeasible")
+        failure("Soft acceleration Full6 joint position/velocity bounds infeasible")
     horizon = profile.target_horizon
     offset = previous-q
     bias = (np.eye(7)-np.linalg.pinv(j, rcond=1e-5) @ j) @ (
@@ -274,6 +300,18 @@ def _solve_soft_acceleration_full6(j, twist, q, ready_q, limits, lo, hi, profile
     fixed = upper-lower <= 1e-12
     command[fixed] = lower[fixed]
     free = ~fixed
+
+    def checked(value):
+        if (value.shape != (7,) or not np.all(np.isfinite(value))
+                or np.any(value < lower-1e-8) or np.any(value > upper+1e-8)):
+            return None
+        value = np.clip(value, lower, upper)
+        if any(np.linalg.norm(m@value) > 1.+1e-8 for m in matrices):
+            return None
+        return value
+
+    initial = checked(command)
+    initial_cost = objective(initial)[0] if initial is not None else np.inf
     if np.any(free):
         def unpack(value):
             full = command.copy()
@@ -290,17 +328,49 @@ def _solve_soft_acceleration_full6(j, twist, q, ready_q, limits, lo, hi, profile
             constraints.append(dict(type="ineq",
                 fun=lambda v, m=mf, s=shift: 1.-np.sum((m@v+s)**2),
                 jac=lambda v, m=mf, s=shift: -2*(m@v+s)@m))
-        result = minimize(free_objective, command[free], jac=True,
-            bounds=list(zip(lower[free], upper[free])), constraints=constraints,
-            method="SLSQP", options=dict(ftol=1e-10, maxiter=100))
-        if not result.success:
-            raise RuntimeError(f"Soft acceleration Full6 solve failed: {result.message}")
-        command = unpack(result.x)
-    if (not np.all(np.isfinite(command)) or np.any(command < lower-1e-8)
-            or np.any(command > upper+1e-8)
-            or any(np.linalg.norm(m@command) > 1.+1e-8 for m in matrices)):
-        raise RuntimeError("Soft acceleration Full6 solution violates hard bounds")
-    command = np.clip(command, lower, upper)
+        selected = None
+        # Retry the SAME constrained objective from a different deterministic
+        # start. No bounds are removed or relaxed on the recovery path.
+        starts = (command.copy(), np.clip(np.zeros(7), lower, upper))
+        for index, start in enumerate(starts):
+            try:
+                result = minimize(free_objective, start[free], jac=True,
+                    bounds=list(zip(lower[free], upper[free])), constraints=constraints,
+                    method="SLSQP", options=dict(ftol=1e-10, maxiter=100 if index == 0 else 200))
+                value = np.asarray(result.x, dtype=float)
+                candidate = checked(unpack(value)) if value.shape == (int(free.sum()),) else None
+                cost = objective(candidate)[0] if candidate is not None else np.inf
+                # A non-success status may still contain a usable iterate.
+                # Reject an unfinished iterate worse than the verified start.
+                accepted = candidate is not None and np.isfinite(cost) and (
+                    result.success or initial is None
+                    or cost <= initial_cost+1e-10*max(1., abs(initial_cost)))
+                audit['attempts'].append(dict(success=bool(result.success),
+                    message=str(result.message), hard_feasible=candidate is not None,
+                    accepted=bool(accepted), candidate=[float(v) if np.isfinite(v) else None
+                        for v in value.ravel()]))
+            except (FloatingPointError, np.linalg.LinAlgError) as error:
+                accepted = False
+                audit['attempts'].append(dict(success=False, message=str(error),
+                    hard_feasible=False, accepted=False))
+            if accepted:
+                selected = candidate
+                audit['status'] = ('converged' if index == 0 and result.success else
+                                   'accepted_feasible_iterate' if index == 0 else 'retry_recovered')
+                break
+        if selected is None:
+            # The checked initial point is itself a constrained feasible backup
+            # command, not an unchecked reuse of the previous joint target.
+            if initial is None or not np.isfinite(initial_cost):
+                failure("Soft acceleration Full6 has no verified feasible command")
+            selected = initial
+            audit['status'] = 'verified_start_fallback'
+        command = selected
+    else:
+        command = checked(command)
+        if command is None:
+            failure("Soft acceleration Full6 fixed solution violates hard bounds")
+        audit['status'] = 'converged'
     target = previous+dt*command
     return (target-q)/horizon, target, 1.0
 
