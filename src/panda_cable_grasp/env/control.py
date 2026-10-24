@@ -72,7 +72,8 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
                        ready_q, joint_velocity_limits, joint_lower, joint_upper,
                        profile=ENHANCED6_BOUNDED_DLS_V1, *, velocity_limits_enabled=True,
                        previous_target=None, previous_velocity=None,
-                       acceleration_limits=None, control_dt=None):
+                       acceleration_limits=None, control_dt=None,
+                       acceleration_constraint_mode="hard", acceleration_soft_weight=1.0):
     """Minimize ||Jv-twist||² + damping²||v-ready_bias||² under joint bounds.
 
     Both translation and rotation participate in the same six-dimensional task.
@@ -99,7 +100,8 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
             raise ValueError("Acceleration-aware Full6 requires all command inputs and velocity limits")
         return _solve_acceleration_bounded_full6(
             j, twist, q, ready_q, limits, lo, hi, profile,
-            previous_target, previous_velocity, acceleration_limits, control_dt)
+            previous_target, previous_velocity, acceleration_limits, control_dt,
+            acceleration_constraint_mode, acceleration_soft_weight)
     lower, upper = (lo-q) / profile.target_horizon, (hi-q) / profile.target_horizon
     if velocity_limits_enabled:
         lower, upper = np.maximum(-limits, lower), np.minimum(limits, upper)
@@ -127,7 +129,8 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
 
 def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, profile,
                                      previous_target, previous_velocity,
-                                     acceleration_limits, control_dt):
+                                     acceleration_limits, control_dt,
+                                     constraint_mode="hard", soft_weight=1.0):
     """Optimize the target velocity that the common execution limiter uses.
 
     The servo target horizon and the policy period are different quantities.
@@ -145,6 +148,12 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
                        (previous, old_velocity, acceleration))
             or not np.isfinite(dt) or dt <= 0 or np.any(acceleration <= 0)):
         raise ValueError("Invalid Full6 command history, acceleration limits or period")
+    if constraint_mode not in {"hard", "soft"}:
+        raise ValueError("Unknown IK acceleration constraint mode")
+    if constraint_mode == "soft":
+        return _solve_soft_acceleration_full6(
+            j, twist, q, ready_q, limits, lo, hi, profile,
+            previous, old_velocity, acceleration, dt, soft_weight)
     horizon = profile.target_horizon
     offset = previous-q
     lower = np.maximum.reduce((-limits, (lo-previous)/dt, old_velocity-acceleration*dt))
@@ -205,6 +214,80 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
     target = previous+dt*command
     velocity = (target-q)/horizon
     return velocity, target, 1.0
+
+
+def _solve_soft_acceleration_full6(j, twist, q, ready_q, limits, lo, hi, profile,
+                                  previous, old_velocity, acceleration, dt, weight):
+    """Penalize normalized command-acceleration excess inside the IK solve.
+
+    Position, joint speed and Cartesian speed remain hard. Acceleration-derived
+    stopping-speed bounds belong only to hard mode: keeping them here would
+    silently retain a hard acceleration assumption near joint limits.
+    """
+    if isinstance(weight, bool) or not np.isfinite(weight) or weight <= 0:
+        raise ValueError("IK acceleration soft weight must be finite and positive")
+    lower = np.maximum(-limits, (lo-previous)/dt)
+    upper = np.minimum(limits, (hi-previous)/dt)
+    if np.any(lower > upper):
+        raise RuntimeError("Soft acceleration Full6 joint position/velocity bounds infeasible")
+    horizon = profile.target_horizon
+    offset = previous-q
+    bias = (np.eye(7)-np.linalg.pinv(j, rcond=1e-5) @ j) @ (
+        profile.ready_posture_gain*(np.asarray(ready_q)-q))
+    allowed_change = acceleration*dt
+    matrices = (j[:3]/profile.linear_velocity_limit,
+                j[3:]/profile.angular_velocity_limit)
+
+    def objective(command):
+        servo_velocity = (offset+dt*command)/horizon
+        residual = j@servo_velocity-twist
+        posture = servo_velocity-bias
+        normalized_change = (command-old_velocity)/allowed_change
+        excess = np.maximum(np.abs(normalized_change)-1., 0.)
+        cost = .5*(residual@residual + profile.damping**2*(posture@posture)
+                   + weight*(excess@excess))
+        gradient = (dt/horizon)*(j.T@residual + profile.damping**2*posture)
+        gradient += weight*excess*np.sign(normalized_change)/allowed_change
+        return cost, gradient
+
+    command = np.clip(old_velocity, lower, upper)
+    if np.all(lower <= 0.) and np.all(upper >= 0.):
+        # Scaling toward zero preserves this box and gives a speed-feasible start.
+        scale = min(1., *(1./max(float(np.linalg.norm(m@command)), 1e-12)
+                          for m in matrices))
+        command *= scale
+    fixed = upper-lower <= 1e-12
+    command[fixed] = lower[fixed]
+    free = ~fixed
+    if np.any(free):
+        def unpack(value):
+            full = command.copy()
+            full[free] = value
+            return full
+
+        def free_objective(value):
+            cost, gradient = objective(unpack(value))
+            return cost, gradient[free]
+
+        constraints = []
+        for matrix in matrices:
+            mf, shift = matrix[:, free], matrix[:, fixed]@command[fixed]
+            constraints.append(dict(type="ineq",
+                fun=lambda v, m=mf, s=shift: 1.-np.sum((m@v+s)**2),
+                jac=lambda v, m=mf, s=shift: -2*(m@v+s)@m))
+        result = minimize(free_objective, command[free], jac=True,
+            bounds=list(zip(lower[free], upper[free])), constraints=constraints,
+            method="SLSQP", options=dict(ftol=1e-10, maxiter=100))
+        if not result.success:
+            raise RuntimeError(f"Soft acceleration Full6 solve failed: {result.message}")
+        command = unpack(result.x)
+    if (not np.all(np.isfinite(command)) or np.any(command < lower-1e-8)
+            or np.any(command > upper+1e-8)
+            or any(np.linalg.norm(m@command) > 1.+1e-8 for m in matrices)):
+        raise RuntimeError("Soft acceleration Full6 solution violates hard bounds")
+    command = np.clip(command, lower, upper)
+    target = previous+dt*command
+    return (target-q)/horizon, target, 1.0
 
 
 def compose_bounded_pd_gravity(requested_pd, gravity_feedforward, preexisting_applied, force_range):

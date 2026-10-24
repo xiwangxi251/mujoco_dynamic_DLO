@@ -12,7 +12,7 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
 
 from .environment import RLConfig
-from .resume_config import restored_action_values
+from .resume_config import restored_action_values, restored_ik_acceleration_values
 from .exact_budget import install_exact_budget
 from .metrics import TrainingMetricsCallback, plot_training_curves
 from .penalty_ramp import apply_progress
@@ -88,7 +88,8 @@ def main():
     added = start-PRETRAINING_STEPS
     assert 0 <= added < ADDITIONAL_BUDGET and 0 < args.additional <= ADDITIONAL_BUDGET-added
     configuration = dict(plan['configuration'])
-    configuration['rl_config'] = restored_action_values(configuration['rl_config'])
+    configuration['rl_config'] = restored_ik_acceleration_values(
+        restored_action_values(configuration['rl_config']))
     configuration['workers'] = args.workers
     s = SpeedState(state)
     configuration['rl_config'].update(arm_velocity_limits_enabled=True,

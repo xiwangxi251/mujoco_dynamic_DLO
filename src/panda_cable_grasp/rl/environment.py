@@ -63,8 +63,11 @@ class RLConfig:
     arm_velocity_limits_enabled: bool = True
     # None preserves historical controller defaults for archived checkpoints.
     arm_acceleration_limits_enabled: bool | None = None
-    # Opt-in execution-aware IK; omitted archived settings keep the old decoder.
+    # Fresh enhanced6 training enables this via execution defaults. Raw/archived
+    # interfaces keep the explicit switch so legacy controllers remain supported.
     ik_acceleration_constraints_enabled: bool = False
+    ik_acceleration_constraint_mode: str = "soft"
+    ik_acceleration_soft_weight: float = 1.0
     arm_velocity_limit_scale: float = 1.0
     ik_damping: float = 0.05
     # Task-space IK singularity avoidance is soft: it only becomes active near
@@ -161,6 +164,12 @@ class RLConfig:
             raise ValueError("Unknown yaw_control_mode")
         if not isinstance(self.ik_acceleration_constraints_enabled, bool):
             raise ValueError("ik_acceleration_constraints_enabled must be boolean")
+        if self.ik_acceleration_constraint_mode not in {"soft", "hard"}:
+            raise ValueError("Unknown ik_acceleration_constraint_mode")
+        if (isinstance(self.ik_acceleration_soft_weight, bool)
+                or not np.isfinite(self.ik_acceleration_soft_weight)
+                or self.ik_acceleration_soft_weight <= 0):
+            raise ValueError("ik_acceleration_soft_weight must be finite and positive")
         if self.arm_acceleration_limits_enabled is not None and not isinstance(self.arm_acceleration_limits_enabled, bool):
             raise ValueError("arm_acceleration_limits_enabled must be boolean or None")
         if self.ordinary_reward_profile is None:
@@ -1229,6 +1238,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     previous_velocity=self.base_env._previous_arm_command_velocity,
                     acceleration_limits=self.base_env._arm_acceleration_limits,
                     control_dt=control_dt,
+                    acceleration_constraint_mode=self.rl_config.ik_acceleration_constraint_mode,
+                    acceleration_soft_weight=self.rl_config.ik_acceleration_soft_weight,
                 )
             solved_velocity, target_qpos, self._last_ik_velocity_scale = solve_bounded_full6(
                 jacobian,
@@ -1243,6 +1254,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 velocity_limits_enabled=self.rl_config.arm_velocity_limits_enabled,
                 **command_bounds,
             )
+            self._last_ik_acceleration_excess_ratio = 0.0
+            if command_bounds:
+                command_velocity = (target_qpos-command_bounds['previous_target'])/control_dt
+                ratio = np.abs(command_velocity-command_bounds['previous_velocity']) / (
+                    command_bounds['acceleration_limits']*control_dt)
+                self._last_ik_acceleration_excess_ratio = max(0., float(np.max(ratio))-1.)
             self._singularity_metrics(jacobian)
             self._last_ik_task_residual = float(np.linalg.norm(
                 jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]))
@@ -2247,6 +2264,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         ].reshape(3, 3).copy()
         self._last_ik_target_position = self.base_env.hand_position.copy()
         self._last_ik_task_residual = self._last_ik_linear_residual = self._last_ik_angular_residual = 0.0
+        self._last_ik_acceleration_excess_ratio = 0.0
         self._last_ik_velocity_scale = 1.0
         self._last_ik_singularity_sigma_min = float("inf")
         self._last_ik_singularity_condition = 1.0
@@ -2444,6 +2462,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["rl_grasped_body_id"] = self._locked_body_id
         result["ik_velocity_scale"] = self._last_ik_velocity_scale
         result["ik_acceleration_constraints_enabled"] = self.rl_config.ik_acceleration_constraints_enabled
+        result["ik_acceleration_constraint_mode"] = self.rl_config.ik_acceleration_constraint_mode
+        result["ik_acceleration_soft_weight"] = self.rl_config.ik_acceleration_soft_weight
+        result["ik_acceleration_excess_ratio"] = getattr(self, '_last_ik_acceleration_excess_ratio', 0.0)
         result["yaw_control_mode"] = self.rl_config.yaw_control_mode
         result['ik_task_residual_mixed_units'] = getattr(self, '_last_ik_task_residual', 0.0)
         if self.action_mode != JOINT_TARGET_ACTION_MODE:

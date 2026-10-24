@@ -196,7 +196,7 @@ def checkpoint_action_mode(checkpoint: Path) -> str:
 def evaluation_rl_config(args) -> RLConfig:
     """Restore goal-task parameters from the checkpoint's own manifest."""
     from dataclasses import fields
-    from .resume_config import restored_action_values
+    from .resume_config import restored_action_values, restored_ik_acceleration_values
     saved = {}
     checkpoint = Path(args.model).resolve()
     for directory in (checkpoint.parent, *checkpoint.parents):
@@ -206,10 +206,13 @@ def evaluation_rl_config(args) -> RLConfig:
             break
     allowed = {field.name for field in fields(RLConfig)}
     values = {key: value for key, value in saved.items() if key in allowed}
-    values = restored_action_values(values)
+    values = restored_ik_acceleration_values(restored_action_values(values))
     override = getattr(args, 'ik_acceleration_constraints', None)
     if override is not None:
         values['ik_acceleration_constraints_enabled'] = override
+    for name in ('ik_acceleration_constraint_mode', 'ik_acceleration_soft_weight'):
+        if getattr(args, name, None) is not None:
+            values[name] = getattr(args, name)
     if saved:
         return RLConfig(**values)
     if getattr(args, "target_node_index", None) is not None:
@@ -1584,6 +1587,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
                         help='override saved acceleration-aware enhanced6 PPO IK; missing settings default off; '
                              'requires a checkpoint with joint acceleration limits enabled')
+    parser.add_argument('--ik-acceleration-constraint-mode', choices=('soft', 'hard'), default=None,
+                        help='override saved IK acceleration mode; historical missing modes are hard')
+    parser.add_argument('--ik-acceleration-soft-weight', type=float, default=None,
+                        help='override the soft IK normalized acceleration-excess penalty weight')
     parser.add_argument(
         "--frame-skip",
         type=int,

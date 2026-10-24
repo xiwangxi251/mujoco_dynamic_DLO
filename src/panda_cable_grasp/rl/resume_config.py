@@ -29,6 +29,15 @@ def restored_action_values(values):
     return result
 
 
+def restored_ik_acceleration_values(values):
+    """Old enabled checkpoints used hard IK bounds; missing switches were off."""
+    result = dict(values)
+    result.setdefault('ik_acceleration_constraints_enabled', False)
+    result.setdefault('ik_acceleration_constraint_mode', 'hard')
+    result.setdefault('ik_acceleration_soft_weight', 1.0)
+    return result
+
+
 def read_rl_values(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     values = data.get('rl_config', data)

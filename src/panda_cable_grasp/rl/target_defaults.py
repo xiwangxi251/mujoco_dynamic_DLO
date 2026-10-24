@@ -86,6 +86,14 @@ def configure_target_training_defaults(args, argv):
         values = read_rl_values(reference) if reference is not None else {}
         if 'arm_acceleration_limits_enabled' not in values:
             args.arm_acceleration_limits = True
+    if resume is None and getattr(args, 'ik_acceleration_constraints', None) is None:
+        # Only fresh, unreferenced enhanced6 runs adopt the soft-IK default.
+        # References and resumed runs restore their saved switch independently.
+        args.ik_acceleration_constraints = bool(
+            getattr(args, 'rl_config_file', None) is None
+            and args.controller_profile == 'enhanced6_bounded_dls_v1'
+            and getattr(args, 'arm_acceleration_limits', None) is True
+            and getattr(args, 'arm_velocity_limits', None) is not False)
     if args.target_reward_profile is None:
         args.target_reward_profile = TARGET_PPO_DEFAULTS['target_reward_profile'] if target else 'legacy'
     if (target and args.workspace_scene_family is None and not getattr(args, 'training_scenarios', None)

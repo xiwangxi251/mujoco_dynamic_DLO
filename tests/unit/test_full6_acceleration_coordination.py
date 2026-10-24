@@ -69,7 +69,8 @@ def test_ppo_output_survives_common_limiter_without_pose_rewrite():
         controller_profile='enhanced6_bounded_dls_v1',
         scenario_names=('dev_static_x075_v1',),
         rl_config=RLConfig(arm_acceleration_limits_enabled=True,
-                           ik_acceleration_constraints_enabled=True))
+                           ik_acceleration_constraints_enabled=True,
+                           ik_acceleration_constraint_mode='hard'))
     try:
         env.reset(seed=20260804)
         base = env.base_env

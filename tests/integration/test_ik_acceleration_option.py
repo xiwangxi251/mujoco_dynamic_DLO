@@ -1,4 +1,4 @@
-"""The new decoder is opt-in, including archived, resumed and evaluated models."""
+"""Fresh soft IK defaults and explicit/archived acceleration contracts."""
 import json
 import sys
 import zipfile
@@ -31,10 +31,11 @@ def saved_config(tmp_path, value):
 
 
 @pytest.mark.parametrize('options', [[], ['--future-geometry'], ['--target-node-task']])
-def test_fresh_default_off_keeps_existing_acceleration_on(monkeypatch, options):
+def test_fresh_default_soft_keeps_existing_acceleration_on(monkeypatch, options):
     monkeypatch.setattr(sys, 'argv', ['train', *options])
     config = train.rl_config_from_args(train.parse_args())
-    assert config.ik_acceleration_constraints_enabled is False
+    assert config.ik_acceleration_constraints_enabled is True
+    assert config.ik_acceleration_constraint_mode == 'soft'
     assert config.arm_acceleration_limits_enabled is True
 
 
@@ -54,6 +55,7 @@ def test_serialized_restore_and_explicit_override(monkeypatch, tmp_path, saved, 
         config = train.rl_config_from_args(train.parse_args())
     expected = (False if saved == 'missing' else saved) if override is None else override
     assert config.ik_acceleration_constraints_enabled is expected
+    assert config.ik_acceleration_constraint_mode == 'hard'
     assert config.arm_acceleration_limits_enabled is True
 
 
@@ -65,11 +67,12 @@ def test_fresh_cli_explicit_switch(monkeypatch, enabled):
     assert train.rl_config_from_args(args).ik_acceleration_constraints_enabled is enabled
 
 
-def test_default_off_uses_original_post_ik_acceleration_path():
+def test_explicit_disable_uses_original_post_ik_acceleration_path():
     env = VerticalDownRLCableGraspEnv(robot='nero',
         controller_profile='enhanced6_bounded_dls_v1',
         scenario_names=('dev_static_x075_v1',),
-        rl_config=RLConfig(arm_acceleration_limits_enabled=True))
+        rl_config=RLConfig(arm_acceleration_limits_enabled=True,
+                           ik_acceleration_constraints_enabled=False))
     try:
         _, info = env.reset(seed=20260804)
         assert info[FIELD] is False
@@ -100,3 +103,45 @@ def test_unsupported_execution_combination_rejected(profile, acceleration, veloc
 def test_switch_requires_boolean(value):
     with pytest.raises(ValueError, match='must be boolean'):
         RLConfig(**{FIELD: value})
+
+
+def test_saved_soft_mode_and_weight_restore_with_cli_override(tmp_path, monkeypatch):
+    checkpoint, path = saved_config(tmp_path, True)
+    saved = json.loads(path.read_text())
+    saved['rl_config'].update(ik_acceleration_constraint_mode='soft', ik_acceleration_soft_weight=.3)
+    path.write_text(json.dumps(saved))
+    monkeypatch.setattr(sys, 'argv', ['train', '--resume', str(checkpoint)])
+    cfg = train.rl_config_from_args(train.parse_args())
+    assert cfg.ik_acceleration_constraint_mode == 'soft' and cfg.ik_acceleration_soft_weight == .3
+    monkeypatch.setattr(sys, 'argv', ['evaluate', '--model', str(checkpoint),
+        '--ik-acceleration-constraint-mode', 'hard', '--ik-acceleration-soft-weight', '2'])
+    cfg = evaluate.evaluation_rl_config(evaluate.parse_args())
+    assert cfg.ik_acceleration_constraint_mode == 'hard' and cfg.ik_acceleration_soft_weight == 2.
+
+
+@pytest.mark.parametrize('robot', ['nero', 'panda'])
+def test_fresh_soft_ik_reaches_real_execution_with_fourth_step_unchanged(monkeypatch, robot):
+    monkeypatch.setattr(sys, 'argv', ['train', '--robot', robot,
+        '--training-scenarios', 'id_static', '--curriculum-stage-steps', '0',
+        '--episode-seconds', '.12'])
+    args = train.parse_args()
+    env = train.make_configured_env(args, seed=17, scenario_names=('id_static',))
+    try:
+        env.reset(seed=17)
+        assert env.rl_config.ik_acceleration_constraints_enabled
+        assert env.rl_config.ik_acceleration_constraint_mode == 'soft'
+        assert env.base_env.config.arm_acceleration_limit_enabled
+        for i in range(6):
+            previous_velocity = env.base_env._previous_arm_command_velocity.copy()
+            action = np.array([.1, -.1, .05, .1, 1.]) if i < 3 else np.zeros(5)
+            obs, reward, terminated, truncated, info = env.step(action)
+            assert np.all(np.isfinite(obs)) and np.isfinite(reward)
+            assert info['ik_acceleration_constraint_mode'] == 'soft'
+            assert info['ik_acceleration_excess_ratio'] >= 0.
+            assert np.all(np.abs(env.base_env._previous_arm_command_velocity-previous_velocity)
+                          <= env.base_env._arm_acceleration_limits*.02+1e-8)
+            if terminated or truncated:
+                break
+        assert env.data.time >= .1
+    finally:
+        env.close()

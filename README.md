@@ -18,11 +18,14 @@ yaw 按本拍转角除以控制周期解码，不累加历史朝向目标，同�
 已有 checkpoint 续训和评估保留保存的尺度与解码；旧配置缺失时恢复原 `0.010` / `0.020`
 及 `accumulated_target`。新旧接口分开标记，详见[动作解码约定](docs/reference/ppo_action_decoder.md)。
 
-PPO 的“加速度约束纳入 IK 求解”是独立选项，**默认关闭**。训练或回放可用
-`--ik-acceleration-constraints` 开启，用 `--no-ik-acceleration-constraints` 显式关闭；
-需要增强控制器和已开启的关节目标加速度限制。该开关写入 `rl_config`，续训、回放恢复
-保存值，旧配置缺少该字段时保持关闭。它不改变原有 `--arm-acceleration-limits`
-的默认设置或数值；关闭时沿用原来的 IK 后限幅路径。旧权重切换此选项可能需要重新适应。
+新建增强6 PPO 训练默认开启 IK 内加速度约束，默认使用**软惩罚**：仅惩罚归一化后超过
+标称加速度的部分，平方惩罚权重 `ik_acceleration_soft_weight` 默认为 `1.0`。
+关节位置、关节速度和末端速度保持硬约束。可用 `--no-ik-acceleration-constraints` 关闭，
+或用 `--ik-acceleration-constraint-mode hard` 显式选择历史硬约束模式。
+`--ik-acceleration-soft-weight` 可调整软惩罚权重；这些值均写入 `rl_config`。
+续训和回放恢复保存值：旧配置缺少开关时保持关闭；旧配置已开启而缺少模式时保持硬约束。
+参考配置同样保留历史行为。第四步的公共硬加速度限幅保持原样，IK 允许的超额仍可能在那里
+被压回。详见[IK 加速度软约束](docs/reference/ppo_ik_soft_acceleration.md)。
 
 ## 快速开始
 

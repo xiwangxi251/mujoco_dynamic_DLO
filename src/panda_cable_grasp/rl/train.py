@@ -185,7 +185,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
     reference = getattr(args, "rl_config_file", None)
     inherited = getattr(args, '_resume_rl_config', None)
     if reference is not None or inherited or getattr(args, 'resume', None) is not None:
-        from .resume_config import read_rl_values, explicit_rl_overrides, restored_action_values
+        from .resume_config import (read_rl_values, explicit_rl_overrides,
+                                    restored_action_values, restored_ik_acceleration_values)
         values = dict(inherited or {})
         if reference is not None:
             values.update(read_rl_values(reference))
@@ -210,10 +211,13 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             values['action_workspace_path'] = None
             values['action_workspace_sha256'] = None
         values.update(explicit_rl_overrides(args))
-        return RLConfig(**restored_action_values(values))
+        return RLConfig(**restored_ik_acceleration_values(restored_action_values(values)))
     return RLConfig(
         arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
         ik_acceleration_constraints_enabled=bool(getattr(args, 'ik_acceleration_constraints', False)),
+        ik_acceleration_constraint_mode=getattr(args, 'ik_acceleration_constraint_mode', None) or 'soft',
+        ik_acceleration_soft_weight=(1.0 if getattr(args, 'ik_acceleration_soft_weight', None) is None
+                                    else args.ik_acceleration_soft_weight),
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
         arm_velocity_limit_scale=(1.0 if getattr(args, 'arm_velocity_limit_scale', None) is None
                                   else args.arm_velocity_limit_scale),
@@ -974,8 +978,12 @@ def parse_args() -> argparse.Namespace:
                         help='fresh training default: enabled; saved/reference settings are preserved; '
                              '--no-arm-acceleration-limits disables joint target acceleration limiting')
     parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
-                        help='opt in to acceleration-aware enhanced6 PPO IK; default off for new/missing settings; '
+                        help='fresh enhanced6 training defaults to enabled soft acceleration-aware IK; '
                              'requires joint acceleration limits; saved values are restored on resume')
+    parser.add_argument('--ik-acceleration-constraint-mode', choices=('soft', 'hard'), default=None,
+                        help='fresh default: soft; old enabled checkpoints retain hard bounds')
+    parser.add_argument('--ik-acceleration-soft-weight', type=float, default=None,
+                        help='weight of squared normalized acceleration excess in soft IK (default 1)')
     parser.add_argument('--arm-velocity-limits', action=argparse.BooleanOptionalAction, default=None,
                         help='override saved arm speed guards; gripper speed and position bounds remain')
     parser.add_argument('--arm-velocity-limit-scale', type=float, default=None,
@@ -1987,6 +1995,8 @@ def main() -> None:
             else "strict_height_band_hold_v1"),
         "arm_acceleration_limit_enabled": expected_execution['env_config']['arm_acceleration_limit_enabled'],
         "ik_acceleration_constraints_enabled": rl_config_from_args(args).ik_acceleration_constraints_enabled,
+        "ik_acceleration_constraint_mode": rl_config_from_args(args).ik_acceleration_constraint_mode,
+        "ik_acceleration_soft_weight": rl_config_from_args(args).ik_acceleration_soft_weight,
         "arm_joint_acceleration_limits": expected_execution['env_config']['arm_joint_acceleration_limits'],
         "arm_velocity_limits_enabled": rl_config_from_args(args).arm_velocity_limits_enabled,
         "arm_velocity_limit_scale": rl_config_from_args(args).arm_velocity_limit_scale,
