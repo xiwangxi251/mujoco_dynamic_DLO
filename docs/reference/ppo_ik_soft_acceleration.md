@@ -1,6 +1,6 @@
 # 增强6 IK 内加速度软约束
 
-本次修改限定在动作链路第三步。新建、未指定历史参考配置的增强6 PPO 训练默认开启
+新建、未指定历史参考配置的增强6 PPO 训练默认开启
 `ik_acceleration_constraints_enabled`，使用 `ik_acceleration_constraint_mode=soft`。
 普通任务、指定点任务及 Panda/NERO 的新训练使用同一默认解析。
 该默认需要已开启关节速度及公共加速度限制；显式关闭对应执行限制时不会自动开启 IK 约束。
@@ -27,8 +27,22 @@ weight * sum(max(abs(a_command[i]) / acceleration_limit[i] - 1, 0) ** 2)
 加速度硬区间以及由该硬加速度推导的制动速度硬边界在软模式中不再使用。
 历史 `hard` 模式保留这些边界，历史无 IK 加速度约束模式也仍可恢复。
 
-第四步 `_limit_robot_action` 未修改，原公共硬加速度限幅仍然开启。因此，第三步允许的
-超额在第四步仍可能被压回。本次不宣称最终执行加速度已变软，也不宣称真实运动不碰限位。
+第四步 `_limit_robot_action` 接收第三步传下来的 `IKExecutionCommand`，包含目标、
+上一拍目标/速度、本拍指令速度、预测末端指令速度和控制周期。第四步检查历史一致性、
+目标与指令速度一致性、关节位置/速度及末端速度硬边界，不重新计算雅可比速度，也不再
+对合法的机械臂目标做加速度硬限幅或重复速度/位置裁剪。检查失败抛出明确异常，物理时间
+和目标历史均不前进；不在此处重新求解或悄悄裁剪。
+
+第四步仍限制夹爪开合速度、维持启动等待，并保存本拍目标和第三步提供的速度，供下一拍
+加速度约束及诊断使用。`arm_command_execution_mode=ik_checked` 标记该路径；
+`motion_limit_flags` 只记录第四步实际介入的限幅，不将 IK 内软惩罚标成第四步硬限幅。
+
+没有携带协调 IK 结果的路径（直接关节控制、未开启 IK 内加速度约束、历史控制器）
+继续使用原公共限幅，标记为 `common_limiter`。启动等待期间以及显式开启原通用几何
+过滤器时也沿用公共路径；可选旧版手指目标投影若改动了 IK 目标，会清除对应结果并回到
+公共路径。新训练默认使用的 500 Hz `TableExecutionGuard` 不受影响，仍在每个物理子步
+根据实际状态修正即将下发的目标。第三步的软限制因此不再被第四步硬加速度限幅覆盖，
+但不代表实际关节加速度必然受控，或第五步不会改动目标。
 
 训练/评估参数：
 
@@ -44,11 +58,15 @@ weight * sum(max(abs(a_command[i]) / acceleration_limit[i] - 1, 0) ** 2)
 `configure_target_training_defaults` 解析，并通过实际 worker 配置记录。
 
 状态信息增加有效模式、权重和 `ik_acceleration_excess_ratio`。
-后者是第三步输出命令相对于标称加速度的最大超额比例，不是第四步输出或实际关节加速度。
+后者是第三步输出命令相对于标称加速度的最大超额比例，不是实际关节加速度。
 
-定向验证：`tests/unit/test_soft_ik_acceleration.py`、
+定向验证：`tests/integration/test_ik_execution_entry.py`、
+`tests/unit/test_arm_acceleration_option.py`、`tests/unit/test_soft_ik_acceleration.py`、
 `tests/integration/test_ik_acceleration_option.py` 和
 `tests/unit/test_full6_acceleration_coordination.py`。
-结果：57 项通过；覆盖冲突时允许加速度超限、硬位置/速度保持、惩罚权重、新旧配置恢复、
-关闭开关及 Panda/NERO 的真实物理短回合。日志：
-工作区 `outputs/tmp/ppo-yaw-action-decoder-20261024/soft-ik.log`。
+覆盖协调 IK 目标原样接受且第四步不再计算雅可比速度、软加速度超额穿过第四步、
+硬边界及历史异常拒绝、夹爪/等待/重置、旧控制路径、新旧配置恢复，以及 Panda/NERO
+的真实物理短步与 500 Hz 桌面保护调用。
+
+本次第四步修改的定向检查共 72 项通过（12.21 秒），日志位于工作区
+`outputs/tmp/ppo-yaw-action-decoder-20261024/fourth-entry.log`；未运行完整测试套件或训练。

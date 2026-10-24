@@ -12,7 +12,9 @@ from pathlib import Path
 
 from ..paths import PROJECT_ROOT, output_path
 from ..runtime import configure_mujoco_runtime
-from .control import CONTROLLER_PROFILES, configure_profile, compose_bounded_pd_gravity
+from .control import (
+    CONTROLLER_PROFILES, IKExecutionCommand, configure_profile, compose_bounded_pd_gravity,
+)
 from .contact_cache import cached_contact_reads
 from .objects import (
     DeformableSpec,
@@ -1777,6 +1779,7 @@ class CableGraspEnv:
         self._geometric_safety_filter_count = 0
         self._geometric_safety_fence_steps = 0
         self._last_geometric_safety = self._geometric_safety_filter.last.copy()
+        self._last_arm_command_execution_mode = "common_limiter"
         self._last_motion_limit_flags = {
             "acceleration": False,
             "joint_velocity": False,
@@ -2356,6 +2359,7 @@ class CableGraspEnv:
         self._last_rigid_rotation_acceleration[:] = 0.0
         self._last_rigid_shape_hold_acceleration[:] = 0.0
         self._previous_arm_command_velocity[:] = 0.0
+        self._last_arm_command_execution_mode = "common_limiter"
         self._last_requested_action[:] = self.ready_ctrl
         self._last_applied_action[:] = self.ready_ctrl
         self._last_requested_arm_velocity[:] = 0.0
@@ -2405,7 +2409,9 @@ class CableGraspEnv:
         return self.observation(), self.info()
 
     @cached_contact_reads
-    def step(self, action: np.ndarray) -> tuple[dict, float, bool, bool, dict]:
+    def step(
+        self, action: np.ndarray, *, ik_command: IKExecutionCommand | None = None,
+    ) -> tuple[dict, float, bool, bool, dict]:
         """一个50 Hz控制动作内部执行十个500 Hz物理子步。"""
         # action裁剪。
         action = np.asarray(action, dtype=float)
@@ -2413,12 +2419,20 @@ class CableGraspEnv:
             raise ValueError(f"Expected action shape (8,), got {action.shape}")
         if not np.all(np.isfinite(action)):
             raise ValueError("Action values must be finite")
+        if ik_command is not None:
+            # A coordinated IK target must be checked before any arm clipping.
+            arm_ranges = self.model.actuator_ctrlrange[:7]
+            if (np.any(action[:7] < arm_ranges[:, 0]-1e-8)
+                    or np.any(action[:7] > arm_ranges[:, 1]+1e-8)):
+                raise ValueError("IK execution command exceeds actuator target range")
         clipped_action = np.clip(
             action,
             self.model.actuator_ctrlrange[:, 0],
             self.model.actuator_ctrlrange[:, 1],
         )
-        applied_action = self._limit_robot_action(clipped_action)
+        if ik_command is not None:
+            clipped_action[:7] = action[:7]
+        applied_action = self._limit_robot_action(clipped_action, ik_command=ik_command)
 
         last_qualification = False
         truncated = False
@@ -2563,14 +2577,65 @@ class CableGraspEnv:
                 return 0.0
         return RIGID_MOTION_START_TIME + control_dt
 
-    def _limit_robot_action(self, requested_action: np.ndarray) -> np.ndarray:
-        """按历史版本在控制周期内限制逐关节目标速度。"""
+    def _accept_ik_command(
+        self, requested_action: np.ndarray, command: IKExecutionCommand,
+        control_dt: float,
+    ) -> np.ndarray:
+        """Check the IK result without recomputing or reshaping its velocities."""
+        if (self.config.controller_profile != "enhanced6_bounded_dls_v1"
+                or not self.config.arm_velocity_limits_enabled):
+            raise ValueError("IK execution command requires enhanced6 velocity bounds")
+        arrays = ((command.target, (7,)), (command.previous_target, (7,)),
+                  (command.previous_velocity, (7,)), (command.velocity, (7,)),
+                  (command.hand_velocity, (6,)))
+        if (any(np.shape(value) != shape or not np.all(np.isfinite(value))
+                for value, shape in arrays)
+                or not np.isfinite(command.control_dt)
+                or abs(command.control_dt-control_dt) > 1e-12):
+            raise ValueError("Invalid IK execution command data or control period")
+        if (not np.allclose(command.previous_target, self._last_applied_action[:7],
+                            rtol=0., atol=1e-12)
+                or not np.allclose(command.previous_velocity,
+                                   self._previous_arm_command_velocity,
+                                   rtol=0., atol=1e-12)):
+            raise ValueError("Stale IK execution command history")
+        if (not np.allclose(command.target, requested_action[:7], rtol=0., atol=1e-12)
+                or not np.allclose(command.target,
+                                   command.previous_target+control_dt*command.velocity,
+                                   rtol=0., atol=1e-10)):
+            raise ValueError("IK execution command target/velocity mismatch")
+        ranges = self.model.jnt_range[self.arm_joint_ids]
+        if (np.any(command.target < ranges[:, 0]-1e-8)
+                or np.any(command.target > ranges[:, 1]+1e-8)
+                or np.any(np.abs(command.velocity) > self._arm_velocity_limits+1e-8)):
+            raise ValueError("IK execution command violates joint position/velocity bounds")
+        if (self.config.hand_cartesian_velocity_limit_enabled
+                and (np.linalg.norm(command.hand_velocity[:3])
+                     > self.config.hand_linear_velocity_limit*(1.+1e-8)+1e-8
+                     or np.linalg.norm(command.hand_velocity[3:])
+                     > self.config.hand_angular_velocity_limit*(1.+1e-8)+1e-8)):
+            raise ValueError("IK execution command violates Cartesian velocity bounds")
+        return self._finish_robot_action(
+            requested_action, command.target, command.velocity, command.velocity,
+            command.hand_velocity, dict(acceleration=False, joint_velocity=False,
+                                        cartesian_velocity=False),
+            execution_mode="ik_checked",
+        )
+
+    def _limit_robot_action(
+        self, requested_action: np.ndarray, *,
+        ik_command: IKExecutionCommand | None = None,
+    ) -> np.ndarray:
+        """Accept coordinated IK, or limit targets from other control paths."""
 
         control_dt = float(
             self.model.opt.timestep * max(1, self.config.frame_skip)
         )
         arm_motion_start_time = self._arm_motion_start_time()
         arm_motion_delayed = self.data.time < arm_motion_start_time
+        if (ik_command is not None and not arm_motion_delayed
+                and not self.config.geometric_safety_enabled):
+            return self._accept_ik_command(requested_action, ik_command, control_dt)
         arm_command = (
             self.ready_ctrl[:7]
             if arm_motion_delayed
@@ -2649,6 +2714,22 @@ class CableGraspEnv:
             previous_position_target + applied_velocity * control_dt
         )
 
+        hand_velocity = np.r_[jacp[:, self.arm_dof_adr] @ applied_velocity,
+                              jacr[:, self.arm_dof_adr] @ applied_velocity]
+        return self._finish_robot_action(
+            requested_action, position_target, requested_velocity, applied_velocity,
+            hand_velocity, dict(acceleration=acceleration_limited,
+                                joint_velocity=joint_velocity_limited,
+                                cartesian_velocity=cartesian_velocity_limited),
+            execution_mode="common_limiter",
+        )
+
+    def _finish_robot_action(
+        self, requested_action, position_target, requested_velocity, applied_velocity,
+        hand_velocity, flags, *, execution_mode,
+    ) -> np.ndarray:
+        """Keep gripper slew, optional geometry filtering and command history."""
+        control_dt = float(self.model.opt.timestep * max(1, self.config.frame_skip))
         max_gripper_delta = (
             self.config.gripper_finger_velocity_limit
             * control_dt
@@ -2672,9 +2753,8 @@ class CableGraspEnv:
         applied_action[:7] = position_target
         applied_action[self.gripper_actuator_id] = gripper_command
 
-        # The geometric safety layer is the final common authority for all
-        # controller interfaces.  It operates on the already velocity-limited
-        # target, so projection cannot reintroduce a joint-speed violation.
+        # The optional historical geometry filter retains its common path.
+        # The 500 Hz table execution guard runs later, inside step().
         safe_arm_target, safety_info = self._geometric_safety_filter.project(
             self.data,
             self.arm_qpos_adr,
@@ -2688,31 +2768,20 @@ class CableGraspEnv:
         self._last_geometric_safety = safety_info
         self._geometric_safety_filter_count += int(safety_info["active"])
 
-        commanded_linear_velocity = (
-            jacp[:, self.arm_dof_adr] @ applied_velocity
-        )
-        commanded_angular_velocity = (
-            jacr[:, self.arm_dof_adr] @ applied_velocity
-        )
-        flags = {
-            "acceleration": acceleration_limited,
-            "joint_velocity": joint_velocity_limited,
-            "cartesian_velocity": cartesian_velocity_limited,
-            "gripper_velocity": gripper_velocity_limited,
-        }
+        flags = dict(flags, gripper_velocity=gripper_velocity_limited)
         self._previous_arm_command_velocity[:] = applied_velocity
         self._last_requested_action[:] = requested_action
         self._last_applied_action[:] = applied_action
         self._last_requested_arm_velocity[:] = requested_velocity
         self._last_applied_arm_velocity[:] = applied_velocity
-        self._last_commanded_hand_velocity[:3] = commanded_linear_velocity
-        self._last_commanded_hand_velocity[3:] = commanded_angular_velocity
+        self._last_commanded_hand_velocity[:] = hand_velocity
+        self._last_arm_command_execution_mode = execution_mode
         self._last_motion_limit_flags = flags
         self._motion_limit_steps += 1
         self._motion_limit_active_steps += int(any(flags.values()))
-        self._acceleration_limit_steps += int(acceleration_limited)
-        self._joint_velocity_limit_steps += int(joint_velocity_limited)
-        self._cartesian_velocity_limit_steps += int(cartesian_velocity_limited)
+        self._acceleration_limit_steps += int(flags["acceleration"])
+        self._joint_velocity_limit_steps += int(flags["joint_velocity"])
+        self._cartesian_velocity_limit_steps += int(flags["cartesian_velocity"])
         self._gripper_velocity_limit_steps += int(gripper_velocity_limited)
         return applied_action
 
@@ -3290,6 +3359,8 @@ class CableGraspEnv:
                 self._max_pre_limit_hand_angular_speed
             ),
             "motion_limit_active": any(self._last_motion_limit_flags.values()),
+            "arm_command_execution_mode": getattr(
+                self, "_last_arm_command_execution_mode", "common_limiter"),
             "motion_limit_flags": self._last_motion_limit_flags.copy(),
             "motion_limit_active_ratio": (
                 self._motion_limit_active_steps / motion_limit_denominator

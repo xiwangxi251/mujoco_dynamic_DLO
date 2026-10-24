@@ -26,7 +26,7 @@ from ..env.environment import (
 from ..env.contact_cache import cached_contact_reads
 from ..env.control import (
     ENHANCED6_BOUNDED_DLS_V1, configure_profile, delta_pose_twist, scaled_full6_profile,
-    solve_bounded_full6,
+    solve_bounded_full6, IKExecutionCommand,
 )
 from ..env.kinematics import quat_error, rotation_to_quat
 from ..scenarios.registry import ScenarioConfig, get_scenario
@@ -1157,6 +1157,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _convert_action(self, action: np.ndarray) -> np.ndarray:
         """Map a 5-D base-frame delta action to a velocity-safe joint target."""
+        self._ik_execution_command = None
         normalized = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
         if normalized.shape != (5,):
             raise ValueError(f"Expected RL action shape (5,), got {normalized.shape}")
@@ -1260,6 +1261,14 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 ratio = np.abs(command_velocity-command_bounds['previous_velocity']) / (
                     command_bounds['acceleration_limits']*control_dt)
                 self._last_ik_acceleration_excess_ratio = max(0., float(np.max(ratio))-1.)
+                self._ik_execution_command = IKExecutionCommand(
+                    target=target_qpos.copy(),
+                    previous_target=command_bounds['previous_target'].copy(),
+                    previous_velocity=command_bounds['previous_velocity'].copy(),
+                    velocity=command_velocity.copy(),
+                    hand_velocity=jacobian @ command_velocity,
+                    control_dt=control_dt,
+                )
             self._singularity_metrics(jacobian)
             self._last_ik_task_residual = float(np.linalg.norm(
                 jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]))
@@ -2265,6 +2274,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._last_ik_target_position = self.base_env.hand_position.copy()
         self._last_ik_task_residual = self._last_ik_linear_residual = self._last_ik_angular_residual = 0.0
         self._last_ik_acceleration_excess_ratio = 0.0
+        self._ik_execution_command = None
         self._last_ik_velocity_scale = 1.0
         self._last_ik_singularity_sigma_min = float("inf")
         self._last_ik_singularity_condition = 1.0
@@ -2374,8 +2384,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         requested_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
         ready_action_wait_active = self._ready_action_wait()
         normalized_action = self._effective_policy_action(requested_action)
+        self._ik_execution_command = None
         mujoco_action = self._convert_action(normalized_action)
-        _, _, base_success, truncated, info = self.base_env.step(mujoco_action)
+        command = self._ik_execution_command
+        self._ik_execution_command = None
+        if command is None:
+            _, _, base_success, truncated, info = self.base_env.step(mujoco_action)
+        else:
+            _, _, base_success, truncated, info = self.base_env.step(
+                mujoco_action, ik_command=command)
         self._total_env_steps += 1
         grasp_status = self._update_grasp_status(info)
         if hasattr(self, '_range_episode'):
@@ -2886,7 +2903,12 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
             or self.base_env.config.geometric_safety_enabled
         ):
             return mujoco_action
-        mujoco_action[:7] = self._project_table_safe_target(mujoco_action[:7])
+        safe_target = self._project_table_safe_target(mujoco_action[:7])
+        if not np.array_equal(safe_target, mujoco_action[:7]):
+            # This optional historical filter changes the solved target; use
+            # the original common limiter rather than stale IK diagnostics.
+            self._ik_execution_command = None
+        mujoco_action[:7] = safe_target
         return mujoco_action
 
     def _augment_info(self, info: dict, *, base_success: bool | None = None) -> dict:

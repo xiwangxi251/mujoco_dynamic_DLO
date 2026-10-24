@@ -120,7 +120,7 @@ def test_saved_soft_mode_and_weight_restore_with_cli_override(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
-def test_fresh_soft_ik_reaches_real_execution_with_fourth_step_unchanged(monkeypatch, robot):
+def test_fresh_soft_ik_reaches_real_execution_without_fourth_step_reshaping(monkeypatch, robot):
     monkeypatch.setattr(sys, 'argv', ['train', '--robot', robot,
         '--training-scenarios', 'id_static', '--curriculum-stage-steps', '0',
         '--episode-seconds', '.12'])
@@ -132,14 +132,16 @@ def test_fresh_soft_ik_reaches_real_execution_with_fourth_step_unchanged(monkeyp
         assert env.rl_config.ik_acceleration_constraint_mode == 'soft'
         assert env.base_env.config.arm_acceleration_limit_enabled
         for i in range(6):
-            previous_velocity = env.base_env._previous_arm_command_velocity.copy()
             action = np.array([.1, -.1, .05, .1, 1.]) if i < 3 else np.zeros(5)
             obs, reward, terminated, truncated, info = env.step(action)
             assert np.all(np.isfinite(obs)) and np.isfinite(reward)
             assert info['ik_acceleration_constraint_mode'] == 'soft'
             assert info['ik_acceleration_excess_ratio'] >= 0.
-            assert np.all(np.abs(env.base_env._previous_arm_command_velocity-previous_velocity)
-                          <= env.base_env._arm_acceleration_limits*.02+1e-8)
+            assert not info['motion_limit_flags']['acceleration']
+            if info['arm_command_execution_mode'] == 'ik_checked':
+                np.testing.assert_allclose(
+                    info['applied_arm_velocity'], info['requested_arm_velocity'],
+                    rtol=0., atol=1e-12)
             if terminated or truncated:
                 break
         assert env.data.time >= .1

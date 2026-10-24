@@ -20,6 +20,18 @@ ENHANCED6_BOUNDED_DLS_V1 = Full6ControlProfile()
 CONTROLLER_PROFILES = ("legacy", ENHANCED6_BOUNDED_DLS_V1.name)
 
 
+@dataclass(frozen=True)
+class IKExecutionCommand:
+    """Command-space result carried from coordinated IK to the execution entry."""
+
+    target: np.ndarray
+    previous_target: np.ndarray
+    previous_velocity: np.ndarray
+    velocity: np.ndarray
+    hand_velocity: np.ndarray
+    control_dt: float
+
+
 def scaled_full6_profile(scale=1.0):
     """Scale speed bounds while preserving gains, damping and target horizon."""
     if isinstance(scale, bool) or not np.isfinite(scale) or scale <= 0:
