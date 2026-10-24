@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull
+from .kinematics import current_kinematics
 
 
 @dataclass(frozen=True)
@@ -69,17 +70,18 @@ class TableGeometry:
 
     def points(self):
         b = self.base
+        data = current_kinematics(b)
         rows = []
         for g, vertices in self.meshes:
-            world = vertices @ b.data.geom_xmat[g].reshape(3, 3).T + b.data.geom_xpos[g]
+            world = vertices @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
             valid = np.all(np.abs(world[:, :2]-self.xy) <= self.half, axis=1)
             if not np.any(valid):
                 continue
             indices = np.flatnonzero(valid)
             point = world[indices[np.argmin(world[indices, 2])]]
-            mujoco.mj_jac(b.model, b.data, self.jp, self.jr, point, int(b.model.geom_bodyid[g]))
+            mujoco.mj_jac(b.model, data, self.jp, self.jr, point, int(b.model.geom_bodyid[g]))
             rows.append((g, float(point[2]-self.top), self.jp[2, b.arm_dof_adr].copy(),
-                         float(self.jp[2] @ b.data.qvel)))
+                         float(self.jp[2] @ data.qvel)))
         return rows
 
 
