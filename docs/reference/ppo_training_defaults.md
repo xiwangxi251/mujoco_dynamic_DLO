@@ -99,6 +99,12 @@ PPO 在场景的机械臂 ready 等待期内保持夹爪张开，等待结束后
 包括速度倍率、动作幅度、奖励系数和开关。优先级为：显式命令行参数 >
 显式 `--rl-config-file` 内提供的字段 > checkpoint 的 RLConfig > 缺失字段的默认值。
 参考文件可只提供需要修改的字段；未点名的字段继续继承 checkpoint。
+`arm_acceleration_limits_enabled`、`arm_velocity_limits_enabled` 和
+`arm_velocity_limit_scale` 同样遵循此优先级。文件中明确写出的 `false` 或 `null`
+不会被控制管线自动填入的默认值覆盖；只有字段缺失时才补默认值。
+例如参考文件写 `"arm_acceleration_limits_enabled": false` 时保持关闭，
+显式加 `--arm-acceleration-limits` 才会覆盖为开启。实际生效值写入配置快照，
+偏离命名管线的设置仍标记为 `custom`，保存后按实际值恢复。
 启动时输出 `resume_rl_config`，列出与保存值的差异和历史配置缺失的字段，
 同一记录写入新 `training_config.json` 的 `rl_config_resolution`。
 未知字段或无效 RLConfig 会在启动 worker 前报错。旧清单缺失的参数无法还原，

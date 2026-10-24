@@ -154,6 +154,54 @@ def test_conflicting_names_fail_and_old_alias_remains_usable():
     assert train.rl_config_from_args(old).yaw_control_mode == 'accumulated_target'
 
 
+@pytest.mark.parametrize('acceleration', [False, None])
+@pytest.mark.parametrize('velocity', [False, True])
+def test_reference_choices_reach_runtime_custom_snapshot_and_resume(tmp_path, acceleration, velocity):
+    scale = 1.7 if velocity else 1.0
+    reference = tmp_path/'reference.json'
+    reference.write_text(json.dumps({'rl_config': {
+        'arm_acceleration_limits_enabled': acceleration,
+        'arm_velocity_limits_enabled': velocity,
+        'arm_velocity_limit_scale': scale,
+    }}))
+    parsed = args(['--rl-config-file', str(reference)])
+    env = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
+    restored = None
+    try:
+        audit = env.execution_configuration()
+        snapshot = audit['control_pipeline_config']
+        assert snapshot['name'] == 'custom'
+        assert snapshot['rl']['arm_acceleration_limits_enabled'] is acceleration
+        assert snapshot['rl']['arm_velocity_limits_enabled'] is velocity
+        assert snapshot['rl']['arm_velocity_limit_scale'] == scale
+        assert env.base_env.config.arm_acceleration_limit_enabled is False
+        assert env.base_env.config.arm_velocity_limits_enabled is velocity
+        assert env.base_env.config.arm_velocity_limit_scale == scale
+        assert 'rl.arm_acceleration_limits_enabled' in snapshot['overrides']
+        assert validate_snapshot(snapshot) == snapshot
+        saved = dict(robot='nero', action_mode='task_space_vertical_down',
+            controller_profile='enhanced7_continuous_v1',
+            table_execution_guard_enabled=env.base_env.config.table_execution_guard_enabled,
+            table_finger_collision_filter_enabled=env.table_finger_collision_filter_enabled,
+            rl_interface_version=train.action_interface_version(env.action_mode, env.rl_config), **audit)
+        (tmp_path/'training_config.json').write_text(json.dumps(saved))
+        model = tmp_path/'model.zip'
+        model.touch()
+        resumed = args(['--resume', str(model)])
+        restored = train.make_configured_env(resumed, seed=17, scenario_names=('id_static',))
+        assert restored.execution_configuration()['control_pipeline_config'] == snapshot
+    finally:
+        env.close()
+        if restored is not None:
+            restored.close()
+    override = args(['--rl-config-file', str(reference), '--arm-velocity-limits',
+                     '--arm-velocity-limit-scale', '2.0', '--arm-acceleration-limits'])
+    resolved = train.rl_config_from_args(override)
+    assert resolved.arm_acceleration_limits_enabled is True
+    assert resolved.arm_velocity_limits_enabled is True
+    assert resolved.arm_velocity_limit_scale == 2.0
+
+
 def test_snapshot_defaults_do_not_leak_between_callers():
     first = pipeline_defaults('enhanced7_continuous_v1')
     first['env']['table_execution_guard_enabled'] = False

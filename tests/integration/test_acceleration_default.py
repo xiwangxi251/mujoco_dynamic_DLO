@@ -24,6 +24,9 @@ def test_reference_and_explicit_disable(monkeypatch, tmp_path, saved):
     monkeypatch.setattr(sys, 'argv', ['train', '--rl-config-file', str(reference),
                                     '--no-arm-acceleration-limits'])
     assert train.rl_config_from_args(train.parse_args()).arm_acceleration_limits_enabled is False
+    monkeypatch.setattr(sys, 'argv', ['train', '--rl-config-file', str(reference),
+                                    '--arm-acceleration-limits'])
+    assert train.rl_config_from_args(train.parse_args()).arm_acceleration_limits_enabled is True
 
 
 @pytest.mark.parametrize('saved', [False, True, None, 'missing'])

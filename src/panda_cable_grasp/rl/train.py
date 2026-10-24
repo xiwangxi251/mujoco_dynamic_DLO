@@ -199,16 +199,16 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             values.update(pipeline_rl)
         if reference is not None:
             values.update(read_rl_values(reference))
-        supplied = getattr(args, '_explicit_options', set())
-        if (getattr(args, 'arm_velocity_limits', None) is not None and
-                (snapshot is None or supplied.intersection({'--arm-velocity-limits', '--no-arm-velocity-limits'}))):
-            values['arm_velocity_limits_enabled'] = args.arm_velocity_limits
-        if (getattr(args, 'arm_acceleration_limits', None) is not None and
-                (snapshot is None or supplied.intersection({'--arm-acceleration-limits', '--no-arm-acceleration-limits'}))):
-            values['arm_acceleration_limits_enabled'] = args.arm_acceleration_limits
-        if (getattr(args, 'arm_velocity_limit_scale', None) is not None
-                and (snapshot is None or '--arm-velocity-limit-scale' in supplied)):
-            values['arm_velocity_limit_scale'] = args.arm_velocity_limit_scale
+        # Parsed arguments include automatic pipeline defaults. Use those only
+        # for absent fields: an explicit JSON null is also a saved choice.
+        # Explicit CLI overrides are applied after all file/default merging.
+        for field, argument in (
+                ('arm_velocity_limits_enabled', 'arm_velocity_limits'),
+                ('arm_acceleration_limits_enabled', 'arm_acceleration_limits'),
+                ('arm_velocity_limit_scale', 'arm_velocity_limit_scale')):
+            default = getattr(args, argument, None)
+            if default is not None:
+                values.setdefault(field, default)
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
                 and (inherited is None or getattr(args, 'resume_legacy_full6', False))):
