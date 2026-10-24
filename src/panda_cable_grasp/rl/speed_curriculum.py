@@ -106,7 +106,7 @@ class SpeedEnvironment(VerticalDownRLCableGraspEnv):
             **speed_action_scales(self.rl_config.yaw_control_mode, s.scale))
         self.base_env.config.arm_velocity_limits_enabled = True
         self.base_env.config.arm_velocity_limit_scale = s.scale
-        configure_profile(self.base_env.config, 'enhanced6_bounded_dls_v1')
+        configure_profile(self.base_env.config, self.base_env.config.controller_profile)
         self.base_env._arm_velocity_limits = np.asarray(
             self.base_env.config.arm_joint_velocity_limits)*s.scale
         self._full6_control_profile = scaled_full6_profile(s.scale)
@@ -144,7 +144,8 @@ def verify_workers(audits, state, original_compiled=None):
         assert r['yaw_delta_scale'] == scales['yaw_delta_scale']
         assert r['arm_velocity_limits_enabled'] and r['arm_velocity_limit_scale'] == s.scale
         assert e['arm_velocity_limits_enabled'] and e['arm_velocity_limit_scale'] == s.scale
-        assert e['hand_cartesian_velocity_limit_enabled'] and not e['arm_acceleration_limit_enabled']
+        assert e['hand_cartesian_velocity_limit_enabled']
+        assert e['arm_acceleration_limit_enabled'] == (r.get('arm_acceleration_limits_enabled') is True)
         assert e['hand_linear_velocity_limit'] == .9*s.scale and e['hand_angular_velocity_limit'] == 4*s.scale
         assert f == asdict(scaled_full6_profile(s.scale))
         np.testing.assert_allclose(a['effective_arm_joint_velocity_limits'], np.asarray(e['arm_joint_velocity_limits'])*s.scale)

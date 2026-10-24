@@ -1,6 +1,7 @@
 """动态线缆环境使用的反应式截获脚本策略。"""
 
 from __future__ import annotations
+from ..env.control import FULL6_CONTROLLER_PROFILES
 
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -338,7 +339,7 @@ class DynamicCableGraspPolicy:
             supports_weighted_yaw = (
                 getattr(env, "robot", None) == "nero"
                 and getattr(env_config, "controller_profile", None)
-                == "enhanced6_bounded_dls_v1"
+                in FULL6_CONTROLLER_PROFILES
             )
             self.config.tangent_yaw_control_mode = (
                 "weighted" if supports_weighted_yaw else "full6"
@@ -1091,7 +1092,7 @@ class DynamicCableGraspPolicy:
         if self.config.tangent_yaw_control_mode != "full6":
             if (
                 self.env.robot != "nero"
-                or self.env.config.controller_profile != "enhanced6_bounded_dls_v1"
+                or self.env.config.controller_profile not in FULL6_CONTROLLER_PROFILES
             ):
                 raise ValueError(
                     "Relaxed yaw control requires NERO enhanced6_bounded_dls_v1"
@@ -1101,7 +1102,7 @@ class DynamicCableGraspPolicy:
         orientation_error, _ = self._orientation_error()
         if (
             self.env.robot == "nero"
-            and self.env.config.controller_profile == "enhanced6_bounded_dls_v1"
+            and self.env.config.controller_profile in FULL6_CONTROLLER_PROFILES
         ):
             jacobian = self._task_jacobian()
             linear_velocity, angular_velocity = absolute_pose_twist(

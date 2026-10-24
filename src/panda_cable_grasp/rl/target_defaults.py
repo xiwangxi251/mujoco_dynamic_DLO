@@ -6,13 +6,13 @@ from pathlib import Path
 PPO_EXECUTION_PROFILES = {'nero': {
     'robot': 'nero',
     'action_mode': 'task_space_vertical_down',
-    'controller_profile': 'enhanced6_bounded_dls_v1',
+    'controller_profile': 'enhanced7_continuous_v1',
     'table_execution_guard': True,
     'disable_table_finger_collision_filter': True,
 }, 'panda': {
     'robot': 'panda',
     'action_mode': 'task_space_vertical_down',
-    'controller_profile': 'enhanced6_bounded_dls_v1',
+    'controller_profile': 'enhanced7_continuous_v1',
     'table_execution_guard': True,
     'disable_table_finger_collision_filter': True,
 }, 'legacy': {
@@ -87,11 +87,11 @@ def configure_target_training_defaults(args, argv):
         if 'arm_acceleration_limits_enabled' not in values:
             args.arm_acceleration_limits = True
     if resume is None and getattr(args, 'ik_acceleration_constraints', None) is None:
-        # Only fresh, unreferenced enhanced6 runs adopt the soft-IK default.
+        # Only fresh, unreferenced enhanced7 runs adopt the soft-IK default.
         # References and resumed runs restore their saved switch independently.
         args.ik_acceleration_constraints = bool(
             getattr(args, 'rl_config_file', None) is None
-            and args.controller_profile == 'enhanced6_bounded_dls_v1'
+            and args.controller_profile == 'enhanced7_continuous_v1'
             and getattr(args, 'arm_acceleration_limits', None) is True
             and getattr(args, 'arm_velocity_limits', None) is not False)
     if args.target_reward_profile is None:

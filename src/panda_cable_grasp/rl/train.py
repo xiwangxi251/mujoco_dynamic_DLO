@@ -1,6 +1,7 @@
 """使用Stable-Baselines3 PPO训练动态线缆抓取策略。"""
 
 from __future__ import annotations
+from ..env.control import FULL6_CONTROLLER_PROFILES
 
 import argparse
 import csv
@@ -213,9 +214,14 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         values.update(explicit_rl_overrides(args))
         return RLConfig(**restored_ik_acceleration_values(restored_action_values(values)))
     return RLConfig(
+        translation_delta_scale=(.018 if args.controller_profile == 'enhanced7_continuous_v1' else .010),
+        yaw_delta_scale=(.080 if args.controller_profile == 'enhanced7_continuous_v1' else .020),
+        yaw_control_mode=('instantaneous' if args.controller_profile == 'enhanced7_continuous_v1'
+                          else 'accumulated_target'),
         arm_acceleration_limits_enabled=getattr(args, 'arm_acceleration_limits', None),
         ik_acceleration_constraints_enabled=bool(getattr(args, 'ik_acceleration_constraints', False)),
-        ik_acceleration_constraint_mode=getattr(args, 'ik_acceleration_constraint_mode', None) or 'soft',
+        ik_acceleration_constraint_mode=(getattr(args, 'ik_acceleration_constraint_mode', None)
+            or ('soft' if args.controller_profile == 'enhanced7_continuous_v1' else 'hard')),
         ik_acceleration_soft_weight=(1.0 if getattr(args, 'ik_acceleration_soft_weight', None) is None
                                     else args.ik_acceleration_soft_weight),
         arm_velocity_limits_enabled=(getattr(args, 'arm_velocity_limits', None) is not False),
@@ -311,7 +317,7 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
     if args.rl_config_file is not None or args.target_node_task:
         return
     if (args.robot in {'nero', 'panda'} and args.action_mode == 'task_space_vertical_down'
-            and args.controller_profile == 'enhanced6_bounded_dls_v1'):
+            and args.controller_profile in FULL6_CONTROLLER_PROFILES):
         from .action_workspace import DEFAULT_ACTION_WORKSPACE
         args.action_workspace = DEFAULT_ACTION_WORKSPACE
 
@@ -978,7 +984,7 @@ def parse_args() -> argparse.Namespace:
                         help='fresh training default: enabled; saved/reference settings are preserved; '
                              '--no-arm-acceleration-limits disables joint target acceleration limiting')
     parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
-                        help='fresh enhanced6 training defaults to enabled soft acceleration-aware IK; '
+                        help='fresh enhanced7 training defaults to enabled soft acceleration-aware IK; '
                              'requires joint acceleration limits; saved values are restored on resume')
     parser.add_argument('--ik-acceleration-constraint-mode', choices=('soft', 'hard'), default=None,
                         help='fresh default: soft; old enabled checkpoints retain hard bounds')
@@ -1282,9 +1288,9 @@ def parse_args() -> argparse.Namespace:
         parser.error(str(error))
     if args.robot not in ROBOT_SPECS or args.action_mode not in ('task_space', 'task_space_vertical_down', 'joint_target'):
         parser.error('Saved robot/action mode is unsupported; specify the intended execution settings')
-    if args.controller_profile not in ('legacy', 'enhanced6_bounded_dls_v1'):
+    if args.controller_profile not in ('legacy', *FULL6_CONTROLLER_PROFILES):
         parser.error('Unsupported saved controller profile')
-    if args.table_execution_guard and args.controller_profile != 'enhanced6_bounded_dls_v1':
+    if args.table_execution_guard and args.controller_profile not in FULL6_CONTROLLER_PROFILES:
         parser.error('Table execution guard requires enhanced6; explicitly disable it for a legacy controller')
     if args.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} and not args.target_node_task:
         parser.error("tolerance_progress_v2/v3/v4/v5 requires --target-node-task")
@@ -1578,7 +1584,7 @@ def parse_args() -> argparse.Namespace:
             args.resume_legacy_full6 and version == "full6_workspace_target_node_v1"
             and args.robot == "nero" and args.action_mode == "task_space_vertical_down"
             and args.target_node_task and args.observation_mode == "state"
-            and args.controller_profile == "enhanced6_bounded_dls_v1"
+            and args.controller_profile in FULL6_CONTROLLER_PROFILES
         )
         if version != action_interface_version(args.action_mode, rl_config_from_args(args)) and not compatible_legacy:
             parser.error(
@@ -1596,8 +1602,8 @@ def parse_args() -> argparse.Namespace:
             args.rollout_initial_sampling = checkpoint_terminal_sampling(
                 args.resume, args.rollout_gate_profile, args.workspace_scene_family)
     if not rl_config_from_args(args).arm_velocity_limits_enabled:
-        if (args.robot, args.controller_profile, args.action_mode) != (
-                'nero', 'enhanced6_bounded_dls_v1', 'task_space_vertical_down'):
+        if (args.robot != 'nero' or args.controller_profile not in FULL6_CONTROLLER_PROFILES
+                or args.action_mode != 'task_space_vertical_down'):
             parser.error('Uncapped arm execution is validated only for NERO enhanced6 vertical-down task space')
     if args.penalty_ramp_reference_workers is not None:
         if args.penalty_ramp_reference_workers < 1 or args.resume is not None:
@@ -1611,8 +1617,8 @@ def parse_args() -> argparse.Namespace:
     if speed_config.arm_velocity_limit_scale != 1:
         if not speed_config.arm_velocity_limits_enabled:
             parser.error('A speed limit scale requires enabled arm velocity guards')
-        if (args.robot, args.controller_profile, args.action_mode) != (
-                'nero', 'enhanced6_bounded_dls_v1', 'task_space_vertical_down'):
+        if (args.robot != 'nero' or args.controller_profile not in FULL6_CONTROLLER_PROFILES
+                or args.action_mode != 'task_space_vertical_down'):
             parser.error('Scaled arm guards are validated only for NERO enhanced6 vertical-down task space')
     from .future_geometry import resolve_future_mode
     from .target_defaults import checkpoint_configuration
@@ -2181,7 +2187,7 @@ def main() -> None:
         from .future_geometry import OBSERVATION_VERSION, FUTURE_NAMES
         configuration['observation_interface_version'] = OBSERVATION_VERSION
         configuration['observation_names'] += list(FUTURE_NAMES)
-    if args.controller_profile == "enhanced6_bounded_dls_v1":
+    if args.controller_profile in FULL6_CONTROLLER_PROFILES:
         configuration["action"] = configuration["action"].split(";", 1)[0] + "; enhanced full6 bounded DLS, gravity feedforward and enhanced servo"
     configuration['action'] += ('; arm velocity guards enabled' if configuration['arm_velocity_limits_enabled']
                                 else '; arm velocity guards disabled, joint position bounds and gripper speed retained')

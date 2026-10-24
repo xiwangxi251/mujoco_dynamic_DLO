@@ -1,6 +1,7 @@
 """在冻结场景和相同 seed 上统一评估 scripted、expert 与 PPO。"""
 
 from __future__ import annotations
+from ..env.control import FULL6_CONTROLLER_PROFILES
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -1172,7 +1173,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             "weighted"
             if getattr(args, "robot", "panda") == "nero"
             and getattr(args, "controller_profile", "legacy")
-            == "enhanced6_bounded_dls_v1"
+            in FULL6_CONTROLLER_PROFILES
             else "full6"
         )
     git_status = _git_text("status", "--porcelain=v1")

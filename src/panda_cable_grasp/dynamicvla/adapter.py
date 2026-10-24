@@ -8,6 +8,7 @@ where the model's task-space command is converted to robot controls.
 """
 
 from __future__ import annotations
+from ..env.control import FULL6_CONTROLLER_PROFILES
 
 from dataclasses import dataclass
 
@@ -237,7 +238,7 @@ class DynamicVLATaskSpaceAdapter:
         desired_quaternion = self.last_pose_command[3:]
         if (
             self.env.robot == "nero"
-            and self.env.config.controller_profile == "enhanced6_bounded_dls_v1"
+            and self.env.config.controller_profile in FULL6_CONTROLLER_PROFILES
         ):
             current_rotation = self.env.data.xmat[self.env.hand_id].reshape(3, 3)
             position_error = desired_position - self.env.hand_position

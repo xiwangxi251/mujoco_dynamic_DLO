@@ -14,7 +14,7 @@ from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspE
 from panda_cable_grasp.rl.train import parse_args, make_configured_env, rl_config_from_args
 from panda_cable_grasp.rl.workspace import WORKSPACE_SCENE_FAMILIES
 
-PROFILE = 'enhanced6_bounded_dls_v1'
+PROFILE = 'enhanced7_continuous_v1'
 
 
 @pytest.mark.parametrize('selector', [['--robot', 'panda'], ['--execution-profile', 'panda']])
@@ -31,8 +31,8 @@ def test_panda_shares_training_defaults(selector):
     assert tuple(args.training_scenario_names) == WORKSPACE_SCENE_FAMILIES['cable_x075_v1']
     assert rl_config_from_args(args).ordinary_reward_profile == 'session_height_v1'
     assert rl_config_from_args(args).arm_acceleration_limits_enabled is True
-    assert rl_config_from_args(args).ik_acceleration_constraints_enabled is False
-    assert rl_config_from_args(args).lift_only_mode_enabled is False
+    assert rl_config_from_args(args).ik_acceleration_constraints_enabled is True
+    assert rl_config_from_args(args).lift_only_mode_enabled is True
 
 
 def test_panda_optional_ik_and_lift_only_modes_work_together():
@@ -66,7 +66,7 @@ def panda():
 def test_base_ready_pose_axes_and_native_actuation(panda):
     panda.reset(seed=71)
     b = panda.base_env
-    legacy = CableGraspEnv(EnvConfig(robot='panda'))
+    legacy = CableGraspEnv(EnvConfig(robot='panda', controller_profile='legacy'))
     nero = CableGraspEnv(EnvConfig(robot='nero', controller_profile=PROFILE))
     try:
         np.testing.assert_allclose(b.data.xpos[b.model.body('link0').id], [.35, 0, 0], atol=1e-12)

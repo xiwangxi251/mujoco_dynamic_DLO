@@ -1,6 +1,8 @@
 # NERO 对照包 PD 增益
 
-Enhanced6 默认 `nero_pd_gain_profile="reference_v1"`，七关节最终生效值为：
+> 本实现现归入 `enhanced7_continuous_v1`（默认）。原增强6名称保留旧底层行为，详见[版本选择](controller_profiles.md)。
+
+增强7默认解析为 `nero_pd_gain_profile="reference_v1"`（增强6默认 `amplified_v1`），七关节最终生效值为：
 
 | 关节 | Kp | Kd |
 |---|---:|---:|
@@ -21,5 +23,5 @@ Enhanced6 默认 `nero_pd_gain_profile="reference_v1"`，七关节最终生效�
 保留其位置／速度参考历史。独立增益切换试验应保留切换瞬态，不能把完整窗口峰值
 都归因新参数的稳态性能。
 
-默认增益更改只在本任务分支，需用户验收后才能合入dev。后续比较以实际速度、20ms
+版本化默认经用户授权合入dev。后续比较以实际速度、20ms
 平均加速度和关节跟踪误差完整分布为主；不以抓取成功率替代控制品质。

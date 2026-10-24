@@ -3,7 +3,7 @@
 这是一个基于 MuJoCo 的 Franka Panda / 松灵 NERO 动态柔性线缆抓取项目，包含规则策略、
 PPO 强化学习、特权专家数据采集、DynamicVLA 和视觉 Diffusion Policy。产品代码统一位于
 `src/panda_cable_grasp/`，所有实验产物统一写入 `outputs/`。规则策略等通用入口默认机器人仍为 Panda；
-PPO 新训练默认 NERO、垂直向下动作、增强控制器及碰桌执行保护。NERO
+PPO 新训练默认 NERO、垂直向下动作、`enhanced7_continuous_v1` 控制器及碰桌执行保护。NERO
 使用仓库内 `assets/mujoco/nero/` 的 AgileX 官方模型和网格资源。
 
 PPO 新训练可用 `--robot panda` 或 `--execution-profile panda` 选择 Panda 适配栈：
@@ -12,13 +12,17 @@ PPO 新训练可用 `--robot panda` 或 `--execution-profile panda` 选择 Panda
 fast 训练回合课程、2000 万步和 48 worker 默认设置。全局默认机器人仍为 NERO；
 历史 Panda 配置用 `--execution-profile legacy`，续训和评估恢复保存的执行配置。
 
-新建 PPO 动作尺度为 `translation_delta_scale=0.018` m/步、
+新建环境和共享命令默认使用增强7连续控制；原增强6可用
+`--controller-profile enhanced6_bounded_dls_v1` 选择，原 `legacy` 也保留。
+旧模型续训/评估恢复保存的控制器。版本差异见[控制器版本](docs/reference/controller_profiles.md)。
+
+默认增强7的新建 PPO 动作尺度为 `translation_delta_scale=0.018` m/步、
 `yaw_delta_scale=0.080` rad/步。垂直向下模式默认采用 `yaw_control_mode=instantaneous`：
 yaw 按本拍转角除以控制周期解码，不累加历史朝向目标，同时保留基于实际姿态的向下倾斜纠正。
 已有 checkpoint 续训和评估保留保存的尺度与解码；旧配置缺失时恢复原 `0.010` / `0.020`
 及 `accumulated_target`。新旧接口分开标记，详见[动作解码约定](docs/reference/ppo_action_decoder.md)。
 
-新建增强6 PPO 训练默认开启 IK 内加速度约束，默认使用**软惩罚**：仅惩罚归一化后超过
+新建增强7 PPO 训练默认开启 IK 内加速度约束，默认使用**软惩罚**：仅惩罚归一化后超过
 标称加速度的部分，平方惩罚权重 `ik_acceleration_soft_weight` 默认为 `1.0`。
 关节位置、关节速度和末端速度保持硬约束。可用 `--no-ik-acceleration-constraints` 关闭，
 或用 `--ik-acceleration-constraint-mode hard` 显式选择历史硬约束模式。

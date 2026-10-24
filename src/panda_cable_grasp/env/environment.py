@@ -2,6 +2,7 @@
 """
 
 from __future__ import annotations
+from .control import FULL6_CONTROLLER_PROFILES, DEFAULT_CONTROLLER_PROFILE
 
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -177,7 +178,7 @@ def robot_spec(name: str) -> RobotSpec:
 def execution_robot_spec(config) -> RobotSpec:
     """Panda enhanced6 uses the NERO task frame; legacy layouts stay frozen."""
     spec = robot_spec(config.robot)
-    if spec.name == "panda" and config.controller_profile == "enhanced6_bounded_dls_v1":
+    if spec.name == "panda" and config.controller_profile in FULL6_CONTROLLER_PROFILES:
         return replace(spec, base_offset=ROBOT_SPECS["nero"].base_offset,
                        # Offline FK calibration to NERO's ready TCP (0.70, 0, 0.25),
                        # approach down, closing axis +Y. No reset-time IK or teleport.
@@ -512,12 +513,12 @@ class EnvConfig:
     arm_joint_acceleration_limits: tuple[float, ...] = (
         15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0,
     )
-    controller_profile: str = "legacy"
-    nero_pd_gain_profile: str = "reference_v1"
+    controller_profile: str = DEFAULT_CONTROLLER_PROFILE
+    # None selects the named controller's calibration: enhanced6 keeps the
+    # original amplified gains; enhanced7 uses the evaluated reference gains.
+    nero_pd_gain_profile: str | None = None
     table_execution_guard_enabled: bool = False
-    # Enhanced6 execution only; disable explicitly to reproduce its historical
-    # threshold-reset guard. The legacy and optional generic-fence paths stay
-    # on their existing execution contract.
+    # Enhanced7 only. Enhanced6 always retains the historical execution path.
     continuous_execution_reference_enabled: bool = True
     hand_cartesian_velocity_limit_enabled: bool = False
     hand_linear_velocity_limit: float = 1.0
@@ -798,12 +799,12 @@ class EnvConfig:
             raise ValueError("Unknown controller_profile")
         if not isinstance(self.table_execution_guard_enabled, bool):
             raise ValueError("table_execution_guard_enabled must be boolean")
-        if self.nero_pd_gain_profile not in {"reference_v1", "amplified_v1"}:
+        if self.nero_pd_gain_profile not in {None, "reference_v1", "amplified_v1"}:
             raise ValueError("Unknown nero_pd_gain_profile")
         if not isinstance(self.continuous_execution_reference_enabled, bool):
             raise ValueError("continuous_execution_reference_enabled must be boolean")
         if self.table_execution_guard_enabled and self.controller_profile == "legacy":
-            raise ValueError("table_execution_guard requires enhanced6_bounded_dls_v1")
+            raise ValueError("table_execution_guard requires an enhanced6/enhanced7 controller")
         if not isinstance(self.arm_acceleration_limit_enabled, bool):
             raise ValueError("arm_acceleration_limit_enabled must be boolean")
         if not isinstance(self.arm_velocity_limits_enabled, bool):
@@ -2605,9 +2606,9 @@ class CableGraspEnv:
         control_dt: float,
     ) -> np.ndarray:
         """Check the IK result without recomputing or reshaping its velocities."""
-        if (self.config.controller_profile != "enhanced6_bounded_dls_v1"
+        if (self.config.controller_profile != "enhanced7_continuous_v1"
                 or not self.config.arm_velocity_limits_enabled):
-            raise ValueError("IK execution command requires enhanced6 velocity bounds")
+            raise ValueError("IK execution command requires enhanced7 velocity bounds")
         arrays = ((command.target, (7,)), (command.previous_target, (7,)),
                   (command.previous_velocity, (7,)), (command.velocity, (7,)),
                   (command.hand_velocity, (6,)))
@@ -2818,7 +2819,7 @@ class CableGraspEnv:
 
     def _uses_continuous_execution_reference(self) -> bool:
         return bool(self.config.continuous_execution_reference_enabled
-                    and self.config.controller_profile == "enhanced6_bounded_dls_v1"
+                    and self.config.controller_profile == "enhanced7_continuous_v1"
                     and self.config.arm_velocity_limits_enabled
                     and not self.config.geometric_safety_enabled)
 
@@ -2945,19 +2946,22 @@ class CableGraspEnv:
         if profile not in set(CONTROLLER_PROFILES):
             raise ValueError(f"unknown controller profile: {profile}")
         if self.config.table_execution_guard_enabled and profile == "legacy":
-            raise ValueError("Table execution guard requires enhanced6_bounded_dls_v1")
+            raise ValueError("Table execution guard requires an enhanced6/enhanced7 controller")
         if self._profile_actuation_initialized and profile == "legacy":
             raise ValueError("cannot revert an initialized model's actuator gains in-place")
-        if (profile == "enhanced6_bounded_dls_v1" and self.robot == "panda"
+        if self._profile_actuation_initialized and profile != self.config.controller_profile:
+            raise ValueError("Reconstruct the environment to switch controller versions")
+        if (profile in FULL6_CONTROLLER_PROFILES and self.robot == "panda"
                 and self.robot_spec.base_offset != ROBOT_SPECS["nero"].base_offset):
             raise ValueError("Construct Panda with enhanced6 before compiling its task-frame layout")
         configure_profile(self.config, profile)
-        if profile == "enhanced6_bounded_dls_v1":
+        if profile in FULL6_CONTROLLER_PROFILES:
             if not self._profile_actuation_initialized:
                 # Absolute NERO gains, not another multiplier on native XML.
                 # Panda keeps its native actuation and force limits.
                 if self.robot == "nero":
-                    self.configure_nero_pd_gains(self.config.nero_pd_gain_profile)
+                    self.configure_nero_pd_gains(self.config.nero_pd_gain_profile or (
+                        "reference_v1" if profile == "enhanced7_continuous_v1" else "amplified_v1"))
                 self._profile_actuation_initialized = True
             self._gravity_ff_enabled = True
             if self._gravity_model is None:

@@ -42,8 +42,9 @@ def test_all_levels_final_gate_and_added_schedule():
     assert PRETRAINING_STEPS+20000000 == 36997280
 
 
-def test_every_live_stage_survives_reset_without_physics_change():
-    env = SpeedEnvironment(robot='nero', controller_profile='enhanced6_bounded_dls_v1',
+@pytest.mark.parametrize('profile', ['enhanced6_bounded_dls_v1', 'enhanced7_continuous_v1'])
+def test_every_live_stage_survives_reset_without_physics_change(profile):
+    env = SpeedEnvironment(robot='nero', controller_profile=profile,
         table_execution_guard_enabled=True, geometric_safety_enabled=False,
         table_finger_collision_filter_enabled=False,
         scenario_names=('dev_static_x075_v1',))
@@ -53,6 +54,7 @@ def test_every_live_stage_survives_reset_without_physics_change():
         for i in range(5):
             s = SpeedState(dict(version='warm_speed_curriculum_v1', level_index=i, generation=i))
             env.configure_speed_stage(s.record())
+            assert env.base_env.config.controller_profile == profile
             env.reset(seed=20260804)
             a = env.execution_configuration()
             verify_workers([a], s.record(), base_hashes)

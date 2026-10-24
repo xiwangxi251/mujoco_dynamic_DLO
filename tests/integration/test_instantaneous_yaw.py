@@ -20,7 +20,7 @@ from panda_cable_grasp.rl.train import rl_config_from_args
 @pytest.fixture(params=['nero', 'panda'])
 def env(request):
     value = VerticalDownRLCableGraspEnv(robot=request.param,
-        controller_profile='enhanced6_bounded_dls_v1',
+        controller_profile='enhanced7_continuous_v1',
         table_execution_guard_enabled=True, table_finger_collision_filter_enabled=False,
         scenario_names=('id_static',), episode_seconds=.2)
     value.reset(seed=17)

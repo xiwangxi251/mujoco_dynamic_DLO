@@ -1,5 +1,7 @@
 # PPO 动作增量与当拍 yaw 解码
 
+> 本实现现归入 `enhanced7_continuous_v1`（默认）。原增强6名称保留旧底层行为，详见[版本选择](controller_profiles.md)。
+
 本约定描述 `fix/ppo-yaw-action-decoder-20261024` 中的动作解码实现，基于 `dev@0a63e52`。
 最终执行加速度包络由独立配置及实现负责。
 

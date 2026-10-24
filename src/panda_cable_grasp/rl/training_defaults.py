@@ -1,4 +1,5 @@
 """Resolve ordinary training defaults without redirecting explicit or saved runs."""
+from ..env.control import FULL6_CONTROLLER_PROFILES
 
 
 def configure_training_defaults(args, argv):
@@ -46,7 +47,7 @@ def configure_training_defaults(args, argv):
     fresh_ordinary = (
         args.resume is None and not args.target_node_task and args.rl_config_file is None
         and args.robot in {'nero', 'panda'} and args.action_mode == 'task_space_vertical_down'
-        and args.observation_mode == 'state' and args.controller_profile == 'enhanced6_bounded_dls_v1'
+        and args.observation_mode == 'state' and args.controller_profile in FULL6_CONTROLLER_PROFILES
         and args.curriculum_stage_steps > 0 and args.eval_freq == 0 and not custom_course)
     if args.rollout_ability_curriculum is None:
         args.rollout_ability_curriculum = bool(fresh_ordinary)

@@ -7,7 +7,7 @@ from panda_cable_grasp.env.control import (
     ENHANCED6_BOUNDED_DLS_V1, absolute_pose_twist, compose_bounded_pd_gravity,
     solve_bounded_full6,
 )
-from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig,NERO_REFERENCE_KP,NERO_REFERENCE_KD
+from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig,NERO_AMPLIFIED_KP,NERO_AMPLIFIED_KD
 from panda_cable_grasp.env.kinematics import quat_error, rotation_to_quat
 from panda_cable_grasp.env.table_execution_guard import TableExecutionGuard
 from panda_cable_grasp.policies.scripted import DynamicCableGraspPolicy, PolicyConfig
@@ -98,8 +98,8 @@ def test_actuation_and_original_limits_are_preserved(enhanced):
     legacy = CableGraspEnv(EnvConfig(robot="nero"))
     try:
         env = enhanced; ids = env.arm_actuator_ids
-        np.testing.assert_array_equal(env.model.actuator_gainprm[ids, 0],NERO_REFERENCE_KP)
-        np.testing.assert_array_equal(env.model.actuator_biasprm[ids, 2],-np.asarray(NERO_REFERENCE_KD))
+        np.testing.assert_array_equal(env.model.actuator_gainprm[ids, 0],NERO_AMPLIFIED_KP)
+        np.testing.assert_array_equal(env.model.actuator_biasprm[ids, 2],-np.asarray(NERO_AMPLIFIED_KD))
         for attr in ("actuator_forcerange", "actuator_ctrlrange", "jnt_range"):
             np.testing.assert_array_equal(getattr(env.model, attr), getattr(legacy.model, attr))
         assert not env.config.arm_acceleration_limit_enabled
@@ -183,8 +183,8 @@ def test_ppo_delta_semantics_full6_and_execution_guard(yaw_mode, gain):
 def test_invalid_profile_and_guard_combinations_fail_early():
     assert EnvConfig(robot="panda", controller_profile=PROFILE).robot == "panda"
     with pytest.raises(ValueError):
-        EnvConfig(robot="nero", table_execution_guard_enabled=True)
-    legacy = CableGraspEnv(EnvConfig(robot="panda"))
+        EnvConfig(robot="nero", controller_profile="legacy", table_execution_guard_enabled=True)
+    legacy = CableGraspEnv(EnvConfig(robot="panda", controller_profile="legacy"))
     try:
         with pytest.raises(ValueError, match="before compiling"):
             legacy.configure_controller_profile(PROFILE)

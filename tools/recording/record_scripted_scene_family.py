@@ -271,7 +271,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--bank', type=Path, required=True)
-    parser.add_argument('--controller-profile', choices=('legacy', 'enhanced6_bounded_dls_v1'), default='enhanced6_bounded_dls_v1')
+    parser.add_argument('--controller-profile', choices=('legacy', 'enhanced6_bounded_dls_v1', 'enhanced7_continuous_v1'), default='enhanced7_continuous_v1')
     parser.add_argument('--table-guard', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--follow-target-tangent', action=argparse.BooleanOptionalAction,
                         default=PolicyConfig().follow_target_tangent)
@@ -290,7 +290,7 @@ def main():
     rule_config = asdict(PolicyConfig(follow_target_tangent=args.follow_target_tangent))
     if rule_config['tangent_yaw_control_mode'] is None:
         rule_config['tangent_yaw_control_mode'] = (
-            'weighted' if args.controller_profile == 'enhanced6_bounded_dls_v1' else 'full6'
+            'weighted' if args.controller_profile in ('enhanced6_bounded_dls_v1', 'enhanced7_continuous_v1') else 'full6'
         )
     protocol = dict(family='cable_x075_v1', method='scripted', robot='nero', scenes=args.scenes,
         seeds=list(range(args.seed, args.seed+args.episodes)), episode_seconds=15.,

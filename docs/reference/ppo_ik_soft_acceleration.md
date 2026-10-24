@@ -1,6 +1,8 @@
-# 增强6 IK 内加速度软约束
+# 增强7 IK 内加速度软约束
 
-新建、未指定历史参考配置的增强6 PPO 训练默认开启
+> 本实现现归入 `enhanced7_continuous_v1`（默认）。原增强6名称保留旧底层行为，详见[版本选择](controller_profiles.md)。
+
+新建、未指定历史参考配置的增强7 PPO 训练默认开启
 `ik_acceleration_constraints_enabled`，使用 `ik_acceleration_constraint_mode=soft`。
 普通任务、指定点任务及 Panda/NERO 的新训练使用同一默认解析。
 该默认需要已开启关节速度及公共加速度限制；显式关闭对应执行限制时不会自动开启 IK 约束。

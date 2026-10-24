@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from ..env.control import FULL6_CONTROLLER_PROFILES, DEFAULT_CONTROLLER_PROFILE
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -370,7 +371,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         geometric_safety_enabled: bool | None = None,
         table_finger_collision_filter_enabled: bool = True,
         frame_skip: int | None = None,
-        controller_profile: str = "legacy",
+        controller_profile: str | None = None,
         table_execution_guard_enabled: bool | None = None,
         target_workspace: str | Path | None = None,
         workspace_mask_key: str = "interior",
@@ -382,7 +383,18 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         replay_seed_fallback: str | None = None,
     ):
         super().__init__()
-        self.rl_config = rl_config or RLConfig()
+        controller_profile = controller_profile or (
+            env_config.controller_profile if env_config is not None else DEFAULT_CONTROLLER_PROFILE)
+        if rl_config is None:
+            modern = controller_profile == DEFAULT_CONTROLLER_PROFILE
+            rl_config = RLConfig(
+                translation_delta_scale=.018 if modern else .010,
+                yaw_delta_scale=.080 if modern else .020,
+                yaw_control_mode='instantaneous' if modern else 'accumulated_target',
+                arm_acceleration_limits_enabled=True if modern else None,
+                ik_acceleration_constraints_enabled=modern,
+                ik_acceleration_constraint_mode='soft' if modern else 'hard')
+        self.rl_config = rl_config
         self._action_workspace = None
         if self.rl_config.action_workspace_path:
             from .action_workspace import load_action_workspace
@@ -492,8 +504,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         env_config.arm_velocity_limit_scale = self.rl_config.arm_velocity_limit_scale
         # Panda's enhanced task-frame base and calibrated ready pose are selected
         # at model compilation, before the first reset.
-        if env_config.robot == "panda" and controller_profile != "legacy":
-            configure_profile(env_config, controller_profile)
+        configure_profile(env_config, controller_profile)
         self.base_env = CableGraspEnv(env_config)
         self.base_env.config.arm_motion_start_immediate = bool(
             target_workspace is not None and workspace_start_protocol == "policy_from_initial_v3")
@@ -502,11 +513,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             configure_profile(self.base_env.config, controller_profile)
             self.base_env.configure_controller_profile(controller_profile)
             if self.base_env.config.frame_skip != 10:
-                raise ValueError("enhanced6_bounded_dls_v1 requires a 20 ms control period")
+                raise ValueError("Full6 controllers require a 20 ms control period")
         if table_execution_guard_enabled is not None:
             self.base_env.config.table_execution_guard_enabled = bool(table_execution_guard_enabled)
         if self.base_env.config.table_execution_guard_enabled and self.base_env.config.controller_profile == "legacy":
-            raise ValueError("Table execution guard requires enhanced6_bounded_dls_v1")
+            raise ValueError("Table execution guard requires an enhanced6/enhanced7 controller")
         if geometric_safety_enabled is not None:
             self.base_env.config.geometric_safety_enabled = bool(
                 geometric_safety_enabled
@@ -522,7 +533,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                  if self.rl_config.arm_acceleration_limits_enabled is None
                  else self.rl_config.arm_acceleration_limits_enabled))
         if self.rl_config.ik_acceleration_constraints_enabled and (
-                self.base_env.config.controller_profile != "enhanced6_bounded_dls_v1"
+                self.base_env.config.controller_profile not in FULL6_CONTROLLER_PROFILES
                 or not self.base_env.config.arm_acceleration_limit_enabled):
             raise ValueError("IK acceleration constraints require enhanced6 and enabled joint acceleration limits")
         # The wrapper converts task-space actions to joint targets, while the
@@ -530,7 +541,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # Reapplying a controller must honor the serialized arm-limit switch.
         self.base_env.config.hand_cartesian_velocity_limit_enabled = (
             self.rl_config.arm_velocity_limits_enabled
-            and self.base_env.config.controller_profile == "enhanced6_bounded_dls_v1"
+            and self.base_env.config.controller_profile in FULL6_CONTROLLER_PROFILES
         )
         self.action_mode = TASK_SPACE_ACTION_MODE
         if self.rl_config.target_node_task:
@@ -1219,7 +1230,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
         jacp, jacr = self.base_env._hand_jacobian()
         jacobian = np.vstack((jacp, jacr))[:, self.base_env.arm_dof_adr]
-        if self.base_env.config.controller_profile == "enhanced6_bounded_dls_v1":
+        if self.base_env.config.controller_profile in FULL6_CONTROLLER_PROFILES:
             linear_velocity, pose_angular_velocity = delta_pose_twist(
                 world_translation,
                 control_dt,
@@ -1261,14 +1272,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 ratio = np.abs(command_velocity-command_bounds['previous_velocity']) / (
                     command_bounds['acceleration_limits']*control_dt)
                 self._last_ik_acceleration_excess_ratio = max(0., float(np.max(ratio))-1.)
-                self._ik_execution_command = IKExecutionCommand(
-                    target=target_qpos.copy(),
-                    previous_target=command_bounds['previous_target'].copy(),
-                    previous_velocity=command_bounds['previous_velocity'].copy(),
-                    velocity=command_velocity.copy(),
-                    hand_velocity=jacobian @ command_velocity,
-                    control_dt=control_dt,
-                )
+                if self.base_env.config.controller_profile == "enhanced7_continuous_v1":
+                    self._ik_execution_command = IKExecutionCommand(
+                        target=target_qpos.copy(),
+                        previous_target=command_bounds['previous_target'].copy(),
+                        previous_velocity=command_bounds['previous_velocity'].copy(),
+                        velocity=command_velocity.copy(),
+                        hand_velocity=jacobian @ command_velocity,
+                        control_dt=control_dt,
+                    )
             self._singularity_metrics(jacobian)
             self._last_ik_task_residual = float(np.linalg.norm(
                 jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]))
@@ -2490,7 +2502,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 rotation_to_quat(rotation), rotation_to_quat(self._desired_hand_rotation))))
             result['tcp_position_error_m'] = float(np.linalg.norm(self.base_env.hand_position
                 - getattr(self, '_last_ik_target_position', self.base_env.hand_position)))
-            if self.base_env.config.controller_profile == 'enhanced6_bounded_dls_v1':
+            if self.base_env.config.controller_profile in FULL6_CONTROLLER_PROFILES:
                 result['ik_linear_residual_m_s'] = getattr(self, '_last_ik_linear_residual', 0.0)
                 result['ik_angular_residual_rad_s'] = getattr(self, '_last_ik_angular_residual', 0.0)
         q = self.data.qpos[self.base_env.arm_qpos_adr]

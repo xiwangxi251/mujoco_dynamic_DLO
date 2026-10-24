@@ -17,7 +17,10 @@ class Full6ControlProfile:
 
 
 ENHANCED6_BOUNDED_DLS_V1 = Full6ControlProfile()
-CONTROLLER_PROFILES = ("legacy", ENHANCED6_BOUNDED_DLS_V1.name)
+ENHANCED7_CONTINUOUS_V1 = replace(ENHANCED6_BOUNDED_DLS_V1, name="enhanced7_continuous_v1")
+DEFAULT_CONTROLLER_PROFILE = ENHANCED7_CONTINUOUS_V1.name
+FULL6_CONTROLLER_PROFILES = (ENHANCED6_BOUNDED_DLS_V1.name, ENHANCED7_CONTINUOUS_V1.name)
+CONTROLLER_PROFILES = ("legacy", *FULL6_CONTROLLER_PROFILES)
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,7 @@ def configure_profile(config, profile):
         raise ValueError(f"unknown controller profile: {profile}")
     if profile != "legacy":
         if config.robot not in {"nero", "panda"}:
-            raise ValueError("enhanced6_bounded_dls_v1 requires a supported seven-joint robot")
+            raise ValueError("Full6 controllers require a supported seven-joint robot")
         config.frame_skip = 10
         # The serialized arm switch also governs profile reconfiguration.
         config.arm_acceleration_limit_enabled = (
@@ -312,6 +315,7 @@ def compose_bounded_pd_gravity(requested_pd, gravity_feedforward, preexisting_ap
 
 def add_controller_arguments(parser):
     import argparse
-    parser.add_argument("--controller-profile", choices=CONTROLLER_PROFILES, default="legacy")
+    parser.add_argument("--controller-profile", choices=CONTROLLER_PROFILES,
+                        default=DEFAULT_CONTROLLER_PROFILE)
     parser.add_argument("--table-execution-guard", action=argparse.BooleanOptionalAction, default=False,
                         help="enable 500 Hz near-table command projection (enhanced6)")

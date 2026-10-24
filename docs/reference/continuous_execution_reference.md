@@ -1,6 +1,8 @@
 # 第五层连续执行参考
 
-Enhanced6 在默认开启的 `EnvConfig.continuous_execution_reference_enabled` 下，
+> 本实现现归入 `enhanced7_continuous_v1`（默认）。原增强6名称保留旧底层行为，详见[版本选择](controller_profiles.md)。
+
+增强7在默认开启的 `EnvConfig.continuous_execution_reference_enabled` 下，
 每 2 ms 保存并推进上一子步的最终位置参考与参考速度。取消原来的“实际速度达到
 阈值便把位置目标重设为当前关节角、下一子步又恢复原目标”的执行路径。
 第三／第四层和 PD、重力补偿、力矩饱和、物理参数不变。

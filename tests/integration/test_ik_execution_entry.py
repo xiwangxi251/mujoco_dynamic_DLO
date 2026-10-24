@@ -9,7 +9,7 @@ from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspE
 
 def make_env(robot='nero', mode='soft', **kwargs):
     return VerticalDownRLCableGraspEnv(
-        robot=robot, controller_profile='enhanced6_bounded_dls_v1',
+        robot=robot, controller_profile='enhanced7_continuous_v1',
         scenario_names=('dev_static_x075_v1',),
         rl_config=RLConfig(arm_acceleration_limits_enabled=True,
                            ik_acceleration_constraints_enabled=True,

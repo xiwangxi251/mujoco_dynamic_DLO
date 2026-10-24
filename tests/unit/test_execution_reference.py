@@ -108,7 +108,7 @@ def test_infeasible_table_and_position_intersection_rejects_before_state_mutatio
 @pytest.mark.parametrize('robot',['nero','panda'])
 def test_environment_routes_final_target_and_resets_history(robot):
     from panda_cable_grasp.env.environment import CableGraspEnv,EnvConfig
-    b = CableGraspEnv(EnvConfig(robot=robot,controller_profile='enhanced6_bounded_dls_v1',
+    b = CableGraspEnv(EnvConfig(robot=robot,controller_profile='enhanced7_continuous_v1',
         table_execution_guard_enabled=True,arm_acceleration_limit_enabled=True))
     try:
         b.reset(seed=15)

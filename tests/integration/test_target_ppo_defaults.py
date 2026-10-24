@@ -13,7 +13,7 @@ def test_target_training_enables_validated_stack_and_new_seven_scenes_by_default
         args = parse_args()
     assert args.robot == 'nero'
     assert args.action_mode == 'task_space_vertical_down'
-    assert args.controller_profile == 'enhanced6_bounded_dls_v1'
+    assert args.controller_profile == 'enhanced7_continuous_v1'
     assert args.table_execution_guard
     assert args.disable_table_finger_collision_filter
     assert args.target_reward_profile == 'tolerance_progress_v6'
@@ -34,7 +34,7 @@ def test_non_target_training_shares_execution_defaults_without_changing_task():
     with patch('sys.argv', ['train']):
         args = parse_args()
     assert (args.robot, args.action_mode, args.controller_profile) == (
-        'nero', 'task_space_vertical_down', 'enhanced6_bounded_dls_v1')
+        'nero', 'task_space_vertical_down', 'enhanced7_continuous_v1')
     assert args.table_execution_guard
     assert args.disable_table_finger_collision_filter
     assert args.execution_defaults_source == 'fresh_default:nero'
@@ -85,7 +85,7 @@ def test_fresh_default_selects_lift_geometry_in_the_actual_environment(robot):
         env.reset(seed=17)
         assert env.base_env.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
         assert env.rl_config.lift_only_mode_enabled
-        assert not env.rl_config.ik_acceleration_constraints_enabled
+        assert env.rl_config.ik_acceleration_constraints_enabled
     finally:
         env.close()
 
@@ -149,7 +149,7 @@ def test_explicit_legacy_execution_and_individual_overrides(target):
 def test_panda_override_selects_shared_enhanced_execution():
     with patch('sys.argv', ['train', '--robot', 'panda']):
         args = parse_args()
-    assert args.robot == 'panda' and args.controller_profile == 'enhanced6_bounded_dls_v1'
+    assert args.robot == 'panda' and args.controller_profile == 'enhanced7_continuous_v1'
     assert args.table_execution_guard and args.rollout_ability_curriculum
 
 
