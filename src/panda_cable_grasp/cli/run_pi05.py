@@ -314,6 +314,9 @@ def run(args: argparse.Namespace) -> Path:
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         ))
         try:
+            # Match _run_episode: adapter initialization registers the actual
+            # strategy input and adapter parameters in the pipeline contract.
+            DynamicVLATaskSpaceAdapter(env, DynamicVLAAdapterConfig())
             pipeline_contracts[scenario.name] = env.control_pipeline_configuration()
             mujoco.mj_saveModel(env.model, str(run_dir / "models" / f"{scenario.name}.mjb"), None)
         finally:
