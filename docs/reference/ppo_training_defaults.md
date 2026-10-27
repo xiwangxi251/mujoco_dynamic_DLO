@@ -12,7 +12,7 @@
 --rollout-gate-profile fast
 --eval-freq 0
 --eval-workers 0
---arm-acceleration-limits
+--no-arm-acceleration-limits
 --lift-only-mode
 ```
 
@@ -22,9 +22,11 @@
 指定节点和其它普通奖励 profile 不自动开启。续训、评估及显式 RLConfig 参考文件
 保留保存值；历史缺失字段仍关闭，不自动转换旧权重的任务定义。
 
-新训练默认开启关节目标指令加速度限制，J1～J7 上限依次为
-`[15, 7.5, 10, 12.5, 15, 20, 20] rad/s²`；可用
-`--no-arm-acceleration-limits` 显式关闭。速度限制总开关关闭时，加速度限制也不生效。
+增强7新训练默认关闭关节目标指令加速度限制及 IK 内加速度约束，
+同时保留速度限制、500 Hz 连续执行参考、碰桌保护和原 PD 配置。
+需要恢复软约束时显式传入 `--arm-acceleration-limits --ik-acceleration-constraints`。
+J1～J7 标称值仍为 `[15, 7.5, 10, 12.5, 15, 20, 20] rad/s²`。
+速度限制总开关关闭时，加速度限制也不生效。
 该限制约束控制周期之间的关节目标速度变化，不等于实际物理关节加速度硬上限；
 桌面安全保护保留最终优先权。
 续训与评估保留保存的设置，历史配置缺失该字段时保留原控制器行为；

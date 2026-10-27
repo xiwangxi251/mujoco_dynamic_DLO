@@ -92,9 +92,11 @@ def configure_target_training_defaults(args, argv):
         reference = getattr(args, 'rl_config_file', None)
         values = read_rl_values(reference) if reference is not None else {}
         if 'arm_acceleration_limits_enabled' not in values:
-            args.arm_acceleration_limits = True
+            from ..env.control_pipeline import pipeline_defaults
+            args.arm_acceleration_limits = pipeline_defaults(
+                args.control_pipeline)['env']['arm_acceleration_limit_enabled']
     if resume is None and getattr(args, 'ik_acceleration_constraints', None) is None:
-        # Only fresh, unreferenced enhanced7 runs adopt the soft-IK default.
+        # Fresh enhanced7 runs use soft IK only when acceleration is enabled.
         # References and resumed runs restore their saved switch independently.
         args.ik_acceleration_constraints = bool(
             getattr(args, 'rl_config_file', None) is None

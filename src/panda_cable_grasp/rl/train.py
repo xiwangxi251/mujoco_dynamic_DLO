@@ -1014,10 +1014,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rl-config-file", type=Path,
                         help="explicit reference RLConfig JSON; preserves its non-target reward/action values")
     parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
-                        help='fresh training default: enabled; saved/reference settings are preserved; '
+                        help='fresh enhanced7 default: disabled; saved/reference settings are preserved; '
                              '--no-arm-acceleration-limits disables joint target acceleration limiting')
     parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
-                        help='fresh enhanced7 training defaults to enabled soft acceleration-aware IK; '
+                        help='fresh enhanced7 default: disabled; opt in to soft acceleration-aware IK; '
                              'requires joint acceleration limits; saved values are restored on resume')
     parser.add_argument('--ik-acceleration-constraint-mode', choices=('soft', 'hard'), default=None,
                         help='fresh default: soft; old enabled checkpoints retain hard bounds')

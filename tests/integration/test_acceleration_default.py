@@ -7,10 +7,10 @@ from panda_cable_grasp.rl.evaluate import evaluation_rl_config
 
 
 @pytest.mark.parametrize('options', [[], ['--future-geometry'], ['--target-node-task']])
-def test_fresh_training_enables_acceleration(monkeypatch, options):
+def test_fresh_training_disables_acceleration(monkeypatch, options):
     monkeypatch.setattr(sys, 'argv', ['train', *options])
     args = train.parse_args()
-    assert train.rl_config_from_args(args).arm_acceleration_limits_enabled is True
+    assert train.rl_config_from_args(args).arm_acceleration_limits_enabled is False
 
 
 @pytest.mark.parametrize('saved', [False, True, None, 'missing'])
@@ -20,7 +20,7 @@ def test_reference_and_explicit_disable(monkeypatch, tmp_path, saved):
     reference.write_text(json.dumps({'rl_config': values}))
     monkeypatch.setattr(sys, 'argv', ['train', '--rl-config-file', str(reference)])
     assert train.rl_config_from_args(train.parse_args()).arm_acceleration_limits_enabled is (
-        True if saved == 'missing' else saved)
+        False if saved == 'missing' else saved)
     monkeypatch.setattr(sys, 'argv', ['train', '--rl-config-file', str(reference),
                                     '--no-arm-acceleration-limits'])
     assert train.rl_config_from_args(train.parse_args()).arm_acceleration_limits_enabled is False

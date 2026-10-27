@@ -35,6 +35,13 @@ def test_cli_and_direct_api_resolve_the_same_six_layers(name, robot):
         if direct is not None:
             assert direct.execution_configuration()['control_pipeline_config'] == snapshot
         assert parsed.controller_profile == name
+        if name == 'enhanced7_continuous_v1':
+            assert not snapshot['env']['arm_acceleration_limit_enabled']
+            assert not snapshot['rl']['arm_acceleration_limits_enabled']
+            assert not snapshot['rl']['ik_acceleration_constraints_enabled']
+            assert snapshot['env']['continuous_execution_reference_enabled']
+            assert snapshot['env']['arm_velocity_limits_enabled']
+            assert snapshot['env']['table_execution_guard_enabled']
     finally:
         via_cli.close()
         if direct is not None:
@@ -110,7 +117,8 @@ def test_bad_snapshot_and_incompatible_robot_fail_before_execution():
 
 
 def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_path):
-    parsed = args(['--no-table-execution-guard', '--ik-acceleration-soft-weight', '.2'])
+    parsed = args(['--no-table-execution-guard', '--ik-acceleration-soft-weight', '.2',
+                   '--arm-acceleration-limits', '--ik-acceleration-constraints'])
     env = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
     try:
         audit = env.execution_configuration()
@@ -125,6 +133,8 @@ def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_pat
     model = tmp_path/'model.zip'
     model.touch()
     resumed = args(['--resume', str(model)])
+    assert train.rl_config_from_args(resumed).arm_acceleration_limits_enabled is True
+    assert train.rl_config_from_args(resumed).ik_acceleration_constraints_enabled is True
     assert train.rl_config_from_args(resumed).ik_acceleration_soft_weight == .2
     restored = train.make_configured_env(resumed, seed=17, scenario_names=('id_static',))
     try:
@@ -134,6 +144,8 @@ def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_pat
     with patch('sys.argv', ['eval', '--model', str(model)]):
         evaluated = evaluate.parse_args()
     assert evaluate.evaluation_rl_config(evaluated).ik_acceleration_soft_weight == .2
+    assert evaluate.evaluation_rl_config(evaluated).arm_acceleration_limits_enabled is True
+    assert evaluate.evaluation_rl_config(evaluated).ik_acceleration_constraints_enabled is True
     override = args(['--resume', str(model), '--ik-acceleration-soft-weight', '.7'])
     assert train.rl_config_from_args(override).ik_acceleration_soft_weight == .7
     fresh = args(['--control-pipeline-config', str(tmp_path/'training_config.json')])
@@ -177,7 +189,8 @@ def test_reference_choices_reach_runtime_custom_snapshot_and_resume(tmp_path, ac
         assert env.base_env.config.arm_acceleration_limit_enabled is False
         assert env.base_env.config.arm_velocity_limits_enabled is velocity
         assert env.base_env.config.arm_velocity_limit_scale == scale
-        assert 'rl.arm_acceleration_limits_enabled' in snapshot['overrides']
+        if acceleration is None:
+            assert 'rl.arm_acceleration_limits_enabled' in snapshot['overrides']
         assert validate_snapshot(snapshot) == snapshot
         saved = dict(robot='nero', action_mode='task_space_vertical_down',
             controller_profile='enhanced7_continuous_v1',

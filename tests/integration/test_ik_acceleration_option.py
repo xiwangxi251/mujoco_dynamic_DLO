@@ -1,4 +1,4 @@
-"""Fresh soft IK defaults and explicit/archived acceleration contracts."""
+"""Acceleration opt-in and explicit/archived acceleration contracts."""
 import json
 import sys
 import zipfile
@@ -31,12 +31,12 @@ def saved_config(tmp_path, value):
 
 
 @pytest.mark.parametrize('options', [[], ['--future-geometry'], ['--target-node-task']])
-def test_fresh_default_soft_keeps_existing_acceleration_on(monkeypatch, options):
+def test_fresh_default_disables_acceleration_and_soft_ik(monkeypatch, options):
     monkeypatch.setattr(sys, 'argv', ['train', *options])
     config = train.rl_config_from_args(train.parse_args())
-    assert config.ik_acceleration_constraints_enabled is True
+    assert config.ik_acceleration_constraints_enabled is False
     assert config.ik_acceleration_constraint_mode == 'soft'
-    assert config.arm_acceleration_limits_enabled is True
+    assert config.arm_acceleration_limits_enabled is False
 
 
 @pytest.mark.parametrize('saved', ['missing', False, True])
@@ -62,7 +62,7 @@ def test_serialized_restore_and_explicit_override(monkeypatch, tmp_path, saved, 
 @pytest.mark.parametrize('enabled', [False, True])
 def test_fresh_cli_explicit_switch(monkeypatch, enabled):
     option = '--ik-acceleration-constraints' if enabled else '--no-ik-acceleration-constraints'
-    monkeypatch.setattr(sys, 'argv', ['train', option])
+    monkeypatch.setattr(sys, 'argv', ['train', '--arm-acceleration-limits', option])
     args = train.parse_args()
     assert train.rl_config_from_args(args).ik_acceleration_constraints_enabled is enabled
 
@@ -122,6 +122,7 @@ def test_saved_soft_mode_and_weight_restore_with_cli_override(tmp_path, monkeypa
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
 def test_fresh_soft_ik_reaches_real_execution_without_fourth_step_reshaping(monkeypatch, robot):
     monkeypatch.setattr(sys, 'argv', ['train', '--robot', robot,
+        '--arm-acceleration-limits', '--ik-acceleration-constraints',
         '--training-scenarios', 'id_static', '--curriculum-stage-steps', '0',
         '--episode-seconds', '.12'])
     args = train.parse_args()

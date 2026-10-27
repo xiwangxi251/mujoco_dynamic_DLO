@@ -58,7 +58,7 @@ def pipeline_defaults(name):
     result = dict(
         env=dict(controller_profile=name, frame_skip=10 if enhanced else 20,
             arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
-            arm_acceleration_limit_enabled=True,
+            arm_acceleration_limit_enabled=not modern,
             hand_cartesian_velocity_limit_enabled=enhanced,
             hand_linear_velocity_limit=.9 if enhanced else 1.,
             hand_angular_velocity_limit=4. if enhanced else 2.,
@@ -71,8 +71,8 @@ def pipeline_defaults(name):
             yaw_delta_scale=.080 if modern else .020,
             yaw_control_mode='instantaneous' if modern else 'accumulated_target',
             vertical_down_tilt_gain=50., arm_velocity_limits_enabled=True,
-            arm_velocity_limit_scale=1., arm_acceleration_limits_enabled=True,
-            ik_acceleration_constraints_enabled=modern,
+            arm_velocity_limit_scale=1., arm_acceleration_limits_enabled=not modern,
+            ik_acceleration_constraints_enabled=False,
             ik_acceleration_constraint_mode='soft' if modern else 'hard',
             ik_acceleration_soft_weight=1.),
     )

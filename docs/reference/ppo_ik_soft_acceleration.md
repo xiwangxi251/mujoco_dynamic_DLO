@@ -2,8 +2,10 @@
 
 > 本实现现归入 `enhanced7_continuous_v1`（默认）。原增强6名称保留旧底层行为，详见[版本选择](controller_profiles.md)。
 
-新建、未指定历史参考配置的增强7 PPO 训练默认开启
-`ik_acceleration_constraints_enabled`，使用 `ik_acceleration_constraint_mode=soft`。
+新建、未指定历史参考配置的增强7 PPO 训练默认关闭加速度限制总开关和
+`ik_acceleration_constraints_enabled`。显式使用
+`--arm-acceleration-limits --ik-acceleration-constraints` 可恢复软约束，
+其模式仍为 `ik_acceleration_constraint_mode=soft`。
 普通任务、指定点任务及 Panda/NERO 的新训练使用同一默认解析。
 该默认需要已开启关节速度及公共加速度限制；显式关闭对应执行限制时不会自动开启 IK 约束。
 
@@ -54,7 +56,7 @@ weight * sum(max(abs(a_command[i]) / acceleration_limit[i] - 1, 0) ** 2)
 --ik-acceleration-soft-weight 1.0
 ```
 
-新训练命令行默认采用 soft。参考文件及 checkpoint 缺少开关时按历史默认关闭；
+新训练开关默认关闭，显式启用时默认采用 soft。参考文件及 checkpoint 缺少开关时按历史默认关闭；
 保存开关为 true、缺少模式时恢复 hard。显式 CLI 优先于参考文件及保存配置。
 底层 `RLConfig` 的裸开关默认保留 false，以支持直接构造历史控制器；新训练默认由
 `configure_target_training_defaults` 解析，并通过实际 worker 配置记录。
