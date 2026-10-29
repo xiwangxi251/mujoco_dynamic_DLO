@@ -249,7 +249,7 @@ def configure_target_evaluation(env, args, model=None):
         args.resolved_evaluation_stage = dict(phase=int(model.ordinary_evaluation_phase),
                                              scenarios=names, motion_difficulty=difficulty,
                                              source='checkpoint')
-    if env.goal is not None and getattr(args, 'saved_stage_evaluation', False):
+    if env.goal is not None and env.rl_config.target_reward_profile != "session_target_e7_v1" and getattr(args, 'saved_stage_evaluation', False):
         if saved.get('workspace_curriculum'):
             from .target_defaults import saved_curriculum_stage
             from .workspace import workspace_stages

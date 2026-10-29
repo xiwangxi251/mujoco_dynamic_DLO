@@ -182,18 +182,22 @@ class RLConfig:
         if self.ordinary_reward_profile is None:
             self.ordinary_reward_profile = "legacy" if self.target_node_task else "session_height_v1"
         if self.reward_slip is None:
-            self.reward_slip = (0.0 if not self.target_node_task
+            self.reward_slip = (0.0 if (not self.target_node_task or self.target_reward_profile == "session_target_e7_v1")
                                 and self.ordinary_reward_profile == "session_height_v1" else -3.0)
         if self.ordinary_reward_profile not in {"legacy", "physical_progress_v1", "physical_progress_v2", "session_height_v1"}:
             raise ValueError("Unknown ordinary reward profile")
         if self.ordinary_reward_profile == "session_height_v1" and not self.height_band_reward_enabled:
             raise ValueError("session_height_v1 requires height-band rewards")
-        if self.ordinary_reward_profile != "legacy" and self.target_node_task:
+        session_target = self.target_reward_profile == "session_target_e7_v1"
+        if session_target and (not self.target_node_task or self.ordinary_reward_profile != "session_height_v1"
+                               or not self.lift_only_mode_enabled or self.target_node_tolerance != 2):
+            raise ValueError("session_target_e7_v1 requires target task, session height, lift geometry and tolerance 2")
+        if self.ordinary_reward_profile != "legacy" and self.target_node_task and not session_target:
             raise ValueError("Ordinary reward profile cannot enable target-node task")
         if not isinstance(self.lift_only_mode_enabled, bool):
             raise ValueError("lift_only_mode_enabled must be boolean")
         if self.lift_only_mode_enabled and (
-            self.target_node_task
+            (self.target_node_task and not session_target)
             or self.ordinary_reward_profile != "session_height_v1"
         ):
             raise ValueError(
@@ -208,7 +212,7 @@ class RLConfig:
                 or not isinstance(self.target_node_tolerance, int)
                 or self.target_node_tolerance < 0):
             raise ValueError("target_node_tolerance must be a nonnegative integer")
-        if self.target_reward_profile not in {"legacy", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
+        if self.target_reward_profile not in {"legacy", "session_target_e7_v1", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
             raise ValueError("unknown target reward profile")
         if self.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
             if not self.target_node_task or self.target_node_tolerance != 2 or self.target_position_reward_radius != 4:
@@ -586,6 +590,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.rl_config.target_node_task:
             from .target_node import TargetNodeTask
             self.goal = TargetNodeTask(self, seed)
+            if self.rl_config.target_reward_profile == "session_target_e7_v1":
+                if target_workspace is not None or workspace_start_protocol != "policy_from_initial_v2":
+                    raise ValueError("E7 target task forbids conditioned resets and historical target masks")
+                from .target_e7 import Enhanced7Target
+                self.goal = Enhanced7Target(self, seed)
             if target_workspace is not None:
                 from .workspace import WorkspaceMask, WorkspaceTargetNode
                 self._workspace = WorkspaceMask(target_workspace, workspace_mask_key)
@@ -1444,6 +1453,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             pinch_confirmed
             and distance <= self.base_env.config.max_pad_distance
             and lift_delta >= self.rl_config.secured_lift_delta
+            and (not self._target_e7 or self.goal.matches())
         )
         raw_secured_candidate = bool(secured_geometry_valid and raw_bilateral)
         # v6 uses the already confirmed physical grasp and its existing contact
@@ -1594,6 +1604,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     ) -> tuple[float, float]:
         """Penalize an unloaded pinch without making avoiding pinch optimal."""
         pinch_now = bool(grasp_status["pinch_confirmed"])
+        if self._target_e7:
+            pinch_now = pinch_now and self.goal.matches()
         lift_delta = max(0.0, float(grasp_status["grasp_lift_delta"]))
         action_seconds = float(
             self.model.opt.timestep * max(1, self.base_env.config.frame_skip)
@@ -1708,9 +1720,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.rl_config.ordinary_reward_profile == "session_height_v1":
             height_pinched = self._current_lift_reward_holding(grasp_status)
         if lift_only_profile:
-            # The optional mode rewards measured cable lift even when the
-            # legacy grasp classifier misses a folded multi-strand pinch.
-            height_pinched = True
+            height_pinched = (self.goal.reward_holding() if self._target_e7 else True)
         self._last_lift_reward_grasp_gate_bypassed = lift_only_profile
         pregrasp = not physical_pinch
         # Session-height shaping follows geometry through holding and release.
@@ -1797,7 +1807,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._max_contacting_fingers, contacting_fingers
         )
 
-        secured_grasp = bool(grasp_status["secured_grasp"])
+        secured_grasp = bool(grasp_status["secured_grasp"]) and (goal_match or not self._target_e7)
         new_pinch = pinch_confirmed and not self._pinch_rewarded
         pinch_transition = bool(
             pinch_confirmed and not (self.goal.previous_match if self.goal
@@ -1954,7 +1964,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._cable_lift_credit_previous = capped_lifted_fraction
         if self._cable_fraction_credit is not None:
             cable_lift_progress = self._cable_fraction_credit.update(
-                capped_lifted_fraction, lift_only_profile or pinch_confirmed)
+                capped_lifted_fraction,
+                self.goal.reward_holding() if self._target_e7 else lift_only_profile or pinch_confirmed)
         elif revised_progress:
             heights = self._lift_credit_heights()
             lift_holding = physical_pinch
@@ -1972,7 +1983,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self._session_lift_credit is not None:
             if lift_only_profile:
                 delta = self._session_lift_credit.update(
-                    self._target_peak_lift_reward_height(), 0
+                    self._target_peak_lift_reward_height(),
+                    (0 if self.goal.reward_holding() else None) if self._target_e7 else 0
                 )
             else:
                 holding = self._current_lift_reward_holding(grasp_status)
@@ -1991,7 +2003,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if secured_grasp and goal_match:
             self._secured_session_target_match = True
         penalty_target_match = self.goal is None or (
-            self._secured_session_target_match if revised_progress
+            self._secured_session_target_match if revised_progress or self._target_e7
             else self.goal.previous_secured
         )
         active_open, physical_slip, ambiguous_release = (
@@ -2112,8 +2124,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     @property
     def _continuous_approach_rewards(self):
-        return (not self.rl_config.target_node_task
+        return ((not self.rl_config.target_node_task or self._target_e7)
                 and self.rl_config.ordinary_reward_profile == "session_height_v1")
+
+    @property
+    def _target_e7(self):
+        return self.rl_config.target_reward_profile == "session_target_e7_v1"
 
     @property
     def _ordinary_progress(self):
@@ -2383,7 +2399,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._cable_lift_credit_previous = self._cable_lift_credit_high_water
         from .cable_fraction_credit import CableFractionCredit
         self._cable_fraction_credit = (CableFractionCredit(self._cable_lift_credit_previous)
-            if not self.rl_config.target_node_task and self.rl_config.ordinary_reward_profile
+            if (not self.rl_config.target_node_task or self._target_e7) and self.rl_config.ordinary_reward_profile
             in {"legacy", "session_height_v1"} else None)
         from .lift_credit import HighWaterLiftCredit
         self._lift_progress_credit = (HighWaterLiftCredit(

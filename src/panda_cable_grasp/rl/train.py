@@ -211,6 +211,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             if default is not None:
                 values.setdefault(field, default)
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
+        if values["target_reward_profile"] == "session_target_e7_v1":
+            values.update(target_node_task=True, target_node_tolerance=2, lift_only_mode_enabled=True)
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
                 and (inherited is None or getattr(args, 'resume_legacy_full6', False))):
             values.update(target_node_task=True, target_node_tolerance=2,
@@ -400,6 +402,9 @@ def make_configured_env(
     if getattr(args, 'future_geometry', False):
         from .future_geometry import FutureGeometryObservation
         return FutureGeometryObservation(env)
+    if getattr(args, "target_reward_profile", None) == "session_target_e7_v1":
+        from .target_e7 import configure_initial
+        configure_initial(env, args.resume, args.workspace_scene_family)
     return env
 
 
@@ -1010,7 +1015,7 @@ def parse_args() -> argparse.Namespace:
         metavar="{" + ",".join(ACTIVE_SCENARIO_FAMILIES) + "}",
         help="Active scene family; archived family names remain accepted for saved configurations")
     parser.add_argument("--target-node-task", action="store_true")
-    parser.add_argument("--target-reward-profile", choices=("legacy", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
+    parser.add_argument("--target-reward-profile", choices=("legacy", "session_target_e7_v1", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
     parser.add_argument("--rl-config-file", type=Path,
                         help="explicit reference RLConfig JSON; preserves its non-target reward/action values")
     parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
@@ -1348,7 +1353,7 @@ def parse_args() -> argparse.Namespace:
             parser.error("Workspace scene family cannot be combined with an explicit training scenario list")
         args.training_scenarios = ",".join(WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family])
     if args.action_workspace is not None:
-        if args.target_node_task or args.action_mode != 'task_space_vertical_down':
+        if (args.target_node_task and args.target_reward_profile != 'session_target_e7_v1') or args.action_mode != 'task_space_vertical_down':
             parser.error('Action workspace requires ordinary vertical-down task space')
         from .action_workspace import ActionWorkspace
         try:
@@ -1950,6 +1955,9 @@ def main() -> None:
             curriculum=curriculum_callback,
             seed_pool_size=args.eval_seed_pool_size,
         ))
+    if args.target_reward_profile == "session_target_e7_v1":
+        from .target_e7 import TargetAdaptationCurriculum
+        callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
     callbacks = CallbackList(callback_items)
     from .workspace import WorkspaceMask, workspace_stages
     resolved_workspace_stages = workspace_stages(args.training_scenario_names) if args.workspace_curriculum else None
@@ -2282,6 +2290,16 @@ def main() -> None:
     if not args.target_node_task and args.ordinary_reward_profile in {'legacy', 'session_height_v1'}:
         from .cable_fraction_credit import CableFractionCredit
         configuration['cable_lift_reward_version'] = CableFractionCredit.version
+    if args.target_reward_profile == "session_target_e7_v1":
+        from .target_e7 import PROTOCOL
+        configuration.update(target_adaptation_protocol=PROTOCOL,
+            workspace_goal_sampling="static_initial_xy_dynamic_all_material_v1",
+            reward_accounting_version="ordinary_e7_target_qualified_v1",
+            lift_reward_holding_version="ordinary_peak_geometry_with_target_holding_v1",
+            cable_lift_reward_qualification_version="ordinary_fraction_with_target_holding_v1",
+            rl_success_definition="ordinary lift geometry AND confirmed assigned material grasp, continuous 0.8s at 500Hz",
+            hold_reward_timer_version="target_qualified_public_geometry_hold_v1",
+            continuous_approach_reward_version="continuous_geometric_potential_v1")
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
     )
