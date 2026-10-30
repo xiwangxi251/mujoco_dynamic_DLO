@@ -132,3 +132,42 @@ durably. Compare only available common measurements and retain that limitation.
 
 Additional checks:6 tests passed covering narrow populations, immutable episode
 reuse, mismatched-result rejection and existing selection reward/course behavior.
+
+## Independent recovery after Windows process-group interruption
+
+User asked why interruption was not recovered and checked. Inspecting the launch
+path found the command process belongs to a Windows job with KILL_ON_JOB_CLOSE,
+without breakaway permission. Hiding a child console did not establish independent
+process lifetime. The old supervisor and trainer both disappeared without a fatal
+Python log; this is consistent with job cleanup, but their exact termination event
+was not recorded. No matching application-crash event was found.
+
+A short process launched with Win32_Process.Create and pythonw was confirmed
+outside the Windows job (IsProcessInJob=False), continued after launcher return,
+and wrote its final tick after58 seconds. The new supervisor refuses a training
+launch if it belongs to a job. Every descendant still uses hidden creation flags.
+Its intentional failed child was correctly reported with exit1 and absent child.
+
+No original pilot model survived at28,672 samples: the50k checkpoint threshold
+was not reached. The4096-step smoke has a different schedule and is not silently
+substituted as the pilot's continuation model. Preserve all old logs/status and
+results, then use a distinct recovery1 directory and a fresh200k attempt from the
+same ordinary20M source. Failed28,672 samples remain separately recorded, for
+228,672 total pilot-attempt samples; separate4096 smoke is still excluded. This
+is a fresh engineering replacement, not an exact continuation of lost weights.
+
+Keep4 workers and all original PPO/scientific settings. Sample checkpoint interval
+is now4096. Also atomically save policy, optimizer and course after every completed
+PPO update, verifying finite tensors, with a hash receipt. A real tiny PPO test
+verified an8-step/2-update checkpoint reload, preserved optimizer, and continuation
+to12 steps. Six existing selection/probe tests plus this test passed (7 total).
+
+Repaired supervisor tools/experiments/repair_target_selection_pilot.py performs
+only pilot training and its15 postprobe episodes, directly reusing the completed
+15 baseline episodes and already-passed smoke. It verifies frozen source, original
+policy, parent manifest, baseline report and worker physics identity. No videos.
+A new3h wall deadline starts with recovery launch because the earlier window was
+consumed by interruption and diagnosis; do not extend training beyond200k. Future
+compatible-checkpoint recoveries are bounded to2, with exact process-group absence
+verification; never restart a healthy worker, discard failure counts, or reset a
+trained model under the label of resume. Main dev remains unchanged.

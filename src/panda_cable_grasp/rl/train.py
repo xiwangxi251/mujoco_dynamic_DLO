@@ -1983,6 +1983,9 @@ def main() -> None:
         else:
             from .target_e7 import TargetAdaptationCurriculum
             callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
+    if args.target_selection_course:
+        from .selection_checkpoint import SelectionRecoveryCheckpoint
+        callback_items.append(SelectionRecoveryCheckpoint(args.output))
     callbacks = CallbackList(callback_items)
     from .workspace import WorkspaceMask, workspace_stages
     resolved_workspace_stages = workspace_stages(args.training_scenario_names) if args.workspace_curriculum else None
