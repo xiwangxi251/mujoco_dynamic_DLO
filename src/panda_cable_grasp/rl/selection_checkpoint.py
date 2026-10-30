@@ -3,6 +3,8 @@ from pathlib import Path
 import hashlib
 import json
 import time
+import os
+import datetime as dt
 import torch
 from stable_baselines3.common.callbacks import BaseCallback
 
@@ -14,6 +16,9 @@ class SelectionRecoveryCheckpoint(BaseCallback):
         self.seen_updates=-1
 
     def _on_step(self):
+        deadline = os.environ.get('TARGET_WIDE_DEADLINE')
+        if deadline and dt.datetime.now(dt.timezone.utc).timestamp() >= dt.datetime.fromisoformat(deadline).timestamp()-600:
+            return False
         return True
 
     def _on_rollout_start(self):

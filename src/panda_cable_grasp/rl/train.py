@@ -213,6 +213,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
         if getattr(args, 'target_selection_course', None) is not None:
             values['target_selection_course'] = bool(args.target_selection_course)
+        if getattr(args, 'target_selection_wide_reward', None) is not None:
+            values['target_selection_wide_reward'] = bool(args.target_selection_wide_reward)
         if values["target_reward_profile"] == "session_target_e7_v1":
             values.update(target_node_task=True, target_node_tolerance=2, lift_only_mode_enabled=True)
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
@@ -250,6 +252,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
         target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
         target_selection_course=bool(getattr(args, 'target_selection_course', False)),
+        target_selection_wide_reward=bool(getattr(args, 'target_selection_wide_reward', False)),
         target_node_task=getattr(args, "target_node_task", False),
         target_u_min=getattr(args, "target_u_min", 1.0 / 6.0),
         target_u_max=getattr(args, "target_u_max", 5.0 / 6.0),
@@ -1319,6 +1322,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument('--ordinary-family-curriculum', action=argparse.BooleanOptionalAction, default=None,
                         help='Map ordinary L1 curriculum to the selected placement family; enabled by default rollout course')
+    parser.add_argument('--target-selection-wide-reward', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     from .target_defaults import configure_target_training_defaults
     try:
@@ -1333,6 +1337,12 @@ def parse_args() -> argparse.Namespace:
                 from .resume_config import read_rl_values
                 inherited_selection = dict(inherited_selection, **read_rl_values(args.rl_config_file))
             args.target_selection_course = bool(inherited_selection.get('target_selection_course', False))
+        if args.target_selection_wide_reward is None:
+            wide_values = getattr(args, '_resume_rl_config', {}) or {}
+            if args.rl_config_file is not None:
+                from .resume_config import read_rl_values
+                wide_values = dict(wide_values, **read_rl_values(args.rl_config_file))
+            args.target_selection_wide_reward = bool(wide_values.get('target_selection_wide_reward', False))
         configure_ordinary_reward_default(args)
         from .training_defaults import configure_training_defaults
         configure_training_defaults(args, sys.argv[1:])
@@ -1979,7 +1989,7 @@ def main() -> None:
     if args.target_reward_profile == "session_target_e7_v1":
         if args.target_selection_course:
             from .target_selection import SelectionCurriculum
-            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family))
+            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family, wide=args.target_selection_wide_reward))
         else:
             from .target_e7 import TargetAdaptationCurriculum
             callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
@@ -2329,9 +2339,10 @@ def main() -> None:
             hold_reward_timer_version="target_qualified_public_geometry_hold_v1",
             continuous_approach_reward_version="continuous_geometric_potential_v1")
     if args.target_selection_course:
-        from .target_selection import PROTOCOL as selection_protocol
+        from .target_selection import PROTOCOL, WIDE_PROTOCOL
+        selection_protocol = WIDE_PROTOCOL if args.target_selection_wide_reward else PROTOCOL
         configuration.update(target_selection_protocol=selection_protocol,
-            reward_accounting_version='ordinary_e7_target_selection_v2',
+            reward_accounting_version=('ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
             target_adaptation_protocol=None)
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"

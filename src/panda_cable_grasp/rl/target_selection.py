@@ -32,6 +32,34 @@ PROTOCOL = dict(version=VERSION, success='unchanged target +/-2 and original geo
     evaluation='paired fixed states and targets; report first capture and full task separately',
     terminal_sampling=POLICY)
 
+WIDE_VERSION = 'target_selection_wide_v1'
+WIDE_PROTOCOL = deepcopy(PROTOCOL)
+WIDE_PROTOCOL.update(version=WIDE_VERSION, reward=dict(
+    position_quality='max(-1, 3*(1-max(abs(actual-goal)-2,0)/20))',
+    settlement='first confirmed holding quality plus positive best-quality improvements; episode net <=3',
+    wrong_event=0., wrong_hold_per_second=0., voluntary_wrong_release_once=0.,
+    first_target_capture_once=2., capture_seconds=.1, phase0_reach_alignment_scale=2.,
+    phase0_lift_hold_scale=.25, wrong_holding_reach_alignment=0.))
+
+
+def grasp_quality(error):
+    return max(-1., 3.*(1.-max(float(error)-2.,0.)/20.))
+
+
+class BestGraspQuality:
+    def __init__(self):
+        self.best = None
+        self.total = 0.
+
+    def update(self, error):
+        if error is None:
+            return 0.
+        quality = grasp_quality(error)
+        reward = quality if self.best is None else max(0.,quality-self.best)
+        self.best = quality if self.best is None else max(self.best,quality)
+        self.total += reward
+        return reward
+
 
 class SelectionTarget(Enhanced7Target):
     def __init__(self, wrapper, seed):
@@ -46,6 +74,8 @@ class SelectionTarget(Enhanced7Target):
         self.wrong_event_debit = self.wrong_hold_debit = 0.
         self.was_wrong_holding = False
         self.reached = False
+        self.quality_credit = BestGraspQuality()
+        self.wide_reward = bool(getattr(self.wrapper.rl_config, "target_selection_wide_reward", False))
 
     def qualify(self, physical_qualification):
         result = super().qualify(physical_qualification)
@@ -68,25 +98,33 @@ class SelectionTarget(Enhanced7Target):
         if self.selection_phase == 0:
             for key in ('reward_lift_progress', 'reward_cable_lift_progress', 'reward_strict_hold'):
                 components[key] *= .25
-        event = min(1., max(0., 4.-self.wrong_event_debit)) if wrong and not self.was_wrong_holding else 0.
-        self.wrong_event_debit += event
-        dt = float(self.base.config.frame_skip) * float(self.base.model.opt.timestep)
-        hold = min(.1*dt, max(0., 1.-self.wrong_hold_debit)) if wrong else 0.
-        self.wrong_hold_debit += hold
-        release = bool(self.was_wrong_holding and not wrong and not self.material_holding()
-            and not self.wrapper._gripper_closed and not self.wrong_release_paid)
-        self.wrong_release_paid |= release
+        if getattr(self, 'wide_reward', False):
+            error = abs(self.actual_index()-self.index) if self.material_holding() else None
+            quality_reward = self.quality_credit.update(error)
+            components.update(reward_wrong_target_grasp=0., reward_wrong_target_hold=0.,
+                reward_wrong_target_release=0., reward_grasp_position_quality=quality_reward)
+        else:
+            event = min(1., max(0., 4.-self.wrong_event_debit)) if wrong and not self.was_wrong_holding else 0.
+            self.wrong_event_debit += event
+            step_dt = float(self.base.config.frame_skip) * float(self.base.model.opt.timestep)
+            hold = min(.1*step_dt, max(0., 1.-self.wrong_hold_debit)) if wrong else 0.
+            self.wrong_hold_debit += hold
+            release = bool(self.was_wrong_holding and not wrong and not self.material_holding()
+                and not self.wrapper._gripper_closed and not self.wrong_release_paid)
+            self.wrong_release_paid |= release
+            components.update(reward_wrong_target_grasp=-event, reward_wrong_target_hold=-hold,
+                reward_wrong_target_release=.5*release)
         captured = self.capture_high_water + 1e-12 >= .1 and not self.first_capture_paid
         self.first_capture_paid |= captured
-        components.update(reward_wrong_target_grasp=-event, reward_wrong_target_hold=-hold,
-            reward_wrong_target_release=.5*release, reward_first_target_capture=2.*captured)
+        components['reward_first_target_capture'] = 2.*captured
         self.was_wrong_holding = wrong
         _, distance, tangent, _, _ = self.nearest(self.wrapper._grasp_center_position())
         alignment, _ = self.wrapper._alignment_terms(distance, tangent)
         self.reached |= distance <= .04 and alignment >= .9
 
     def info(self):
-        return dict(super().info(), target_selection_version=VERSION,
+        return dict(super().info(), target_selection_version=(WIDE_VERSION if self.wide_reward else VERSION),
+            grasp_position_quality_best=self.quality_credit.best, grasp_position_quality_total=self.quality_credit.total,
             target_selection_phase=self.selection_phase, target_reached=self.reached,
             target_capture_success=self.capture_high_water + 1e-12 >= .1,
             target_capture_hold_high_water=self.capture_high_water,
@@ -98,18 +136,18 @@ def selection_layout(family, phase, weights=None):
     return curriculum_layout(family, 0 if phase < 2 else phase-1, weights)
 
 
-def load_selection_state(checkpoint):
+def load_selection_state(checkpoint, wide=False):
     if checkpoint is None:
         return None
     with zipfile.ZipFile(checkpoint) as archive:
         state = json.loads(archive.read('data')).get('target_selection_state')
-    if not state or state.get('version') != VERSION:
+    if not state or state.get('version') != (WIDE_VERSION if wide else VERSION):
         raise ValueError('Selection course resume requires its own compatible checkpoint')
     return state
 
 
 def configure_selection(env, checkpoint, family):
-    state = load_selection_state(checkpoint)
+    state = load_selection_state(checkpoint, env.rl_config.target_selection_wide_reward)
     phase = state['phase'] if state else 0
     mix, difficulty = selection_layout(family, phase, state.get('weights') if state else None)
     env.set_rollout_curriculum(phase, tuple(mix), tuple(mix.values()), difficulty)
@@ -170,8 +208,11 @@ class PairedTargetResets(gym.Wrapper):
 
 
 class SelectionCurriculum(BaseCallback):
-    def __init__(self, output, family):
+    def __init__(self, output, family, wide=False):
         super().__init__()
+        self.version = WIDE_VERSION if wide else VERSION
+        self.protocol = WIDE_PROTOCOL if wide else PROTOCOL
+        self.accumulators = {}
         self.output, self.family = Path(output), family
 
     def _apply(self):
@@ -182,7 +223,7 @@ class SelectionCurriculum(BaseCallback):
 
     def _on_training_start(self):
         state = getattr(self.model, 'target_selection_state', None) or {}
-        if state and (state.get('version') != VERSION or state.get('family') != self.family):
+        if state and (state.get('version') != self.version or state.get('family') != self.family):
             raise ValueError('Incompatible target selection course state')
         self.phase = int(state.get('phase', 0))
         self.phase_started = int(state.get('phase_started', self.num_timesteps))
@@ -195,16 +236,20 @@ class SelectionCurriculum(BaseCallback):
         self._save()
 
     def _save(self, write=True):
-        state = dict(version=VERSION, family=self.family, phase=self.phase,
+        state = dict(version=self.version, family=self.family, phase=self.phase,
             phase_started=self.phase_started, weights=self.weights, rates=self.rates,
             next_update=self.next_update, queues={n:list(q) for n,q in self.queues.items()})
         self.model.target_selection_state = deepcopy(state)
         if write:
-            atomic_json(self.output/'target_selection_status.json', dict(state, protocol=PROTOCOL,
+            atomic_json(self.output/'target_selection_status.json', dict(state, protocol=self.protocol,
                 timesteps=self.num_timesteps, updated_at=time.time()))
 
     def _on_step(self):
-        for done, info in zip(self.locals['dones'], self.locals['infos']):
+        for worker, (done, info) in enumerate(zip(self.locals['dones'], self.locals['infos'])):
+            acc = self.accumulators.setdefault(worker, {})
+            for key, value in info.items():
+                if key.startswith('reward_') and isinstance(value, (float, int, np.floating)):
+                    acc[key] = acc.get(key, 0.) + float(value)
             if not done:
                 continue
             row = dict(success=int(bool(info['success'])), loaded=int(bool(info['loaded_lift'])),
@@ -215,7 +260,9 @@ class SelectionCurriculum(BaseCallback):
                 self.queues.setdefault(info['scenario_name'], deque(maxlen=100)).append(row)
             self.file.write(json.dumps(dict(timesteps=self.num_timesteps, phase=info['target_selection_phase'],
                 seed=info.get('episode_seed'), scene=info['scenario_name'], target=info['goal_node_index'],
-                wrong_debit=info['wrong_target_event_debit']+info['wrong_target_hold_debit'], **row))+'\n')
+                wrong_debit=info['wrong_target_event_debit']+info['wrong_target_hold_debit'],
+                reward_sums=acc, quality_best=info.get('grasp_position_quality_best'), **row))+'\n')
+            self.accumulators[worker] = {}
         self.file.flush()
         self._save(write=False)
         return True
