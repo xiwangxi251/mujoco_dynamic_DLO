@@ -1338,6 +1338,9 @@ def parse_args() -> argparse.Namespace:
         configure_training_defaults(args, sys.argv[1:])
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
+    if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
+            or args.replay_bank_dir is None):
+        parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
     try:
         configure_action_workspace_default(args)
     except (ValueError, OSError, TypeError) as error:
@@ -1772,9 +1775,6 @@ def main() -> None:
     audit_path.with_suffix('.tmp').write_text(json.dumps(worker_audit, indent=2, default=str), encoding='utf-8')
     audit_path.with_suffix('.tmp').replace(audit_path)
 
-    if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
-            or args.replay_bank_dir is None):
-        parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
     warm_start_record = None
     if args.resume is None:
         starting_timesteps = 0

@@ -67,6 +67,28 @@ def make_probe_env(seed,scene):
     assert expected['robot_execution_layout']==actual['robot_execution_layout']
     return env
 
+def probe_targets(candidates):
+    """Prefer interior quantiles, then maximize separation on narrow populations."""
+    values=[int(v) for v in candidates]
+    targets=[values[round((len(values)-1)*q)] for q in (.2,.5,.8)]
+    if len(set(targets))!=3 or min(b-a for a,b in zip(targets,targets[1:]))<=4:
+        middle=max(values,key=lambda v:min(v-values[0],values[-1]-v))
+        targets=[values[0],middle,values[-1]]
+    if len(set(targets))!=3 or min(b-a for a,b in zip(targets,targets[1:]))<=4:
+        raise ValueError('Declared population cannot supply three non-overlapping +/-2 targets; do not replace seed')
+    return targets
+
+def existing_probe_result(path, seed, scene, target, digest, checkpoint_sha):
+    if not path.exists():return None
+    saved=read(path);row=saved['result']
+    if (row['seed'],row['scene'],row['goal'],row['initial_state_sha256'])!=(seed,scene,target,digest):
+        raise ValueError('Existing episode identity differs; never overwrite or resimulate it')
+    if saved.get('checkpoint_sha256',checkpoint_sha)!=checkpoint_sha:
+        raise ValueError('Existing checkpoint identity differs')
+    if row['steps']!=len(saved['trace']) or abs(row['return_sum']-sum(t['reward'] for t in saved['trace']))>1e-8:
+        raise ValueError('Existing result is incomplete; preserve it for diagnosis')
+    return row
+
 def probe_group(job):
     import numpy as np
     import torch,mujoco
@@ -81,8 +103,9 @@ def probe_group(job):
     try:
         env.reset(seed=seed)
         candidates=env.goal.candidates
-        targets=[int(candidates[round((len(candidates)-1)*q)]) for q in (.2,.5,.8)]
-        assert len(set(targets))==3 and min(np.diff(targets))>4
+        targets=probe_targets(candidates)
+        checkpoint_sha=sha(checkpoint)
+        reused=0
         for target in targets:
             obs,info=env.reset(seed=seed,options={'goal_node_index':target})
             spec=mujoco.mjtState.mjSTATE_INTEGRATION
@@ -90,6 +113,11 @@ def probe_group(job):
             digest=hashlib.sha256(state.tobytes()).hexdigest()
             assert env.data.time==0 and (state_hash is None or digest==state_hash)
             state_hash=digest
+            result_path=Path(folder)/f'seed_{seed}_goal_{target}.json'
+            previous=existing_probe_result(result_path,seed,scene,target,digest,checkpoint_sha)
+            if previous is not None:
+                rows.append(previous);reused+=1
+                continue
             initial_action=model.predict(obs,deterministic=True)[0].tolist()
             closest=float('inf');confirmed=[];trace=[]
             for step in range(750):
@@ -123,12 +151,18 @@ def probe_group(job):
                 actual_grasp_nodes=sorted(set(confirmed)),min_goal_distance=closest,
                 steps=step+1,return_sum=sum(f['reward'] for f in trace))
             rows.append(row)
-            save(Path(folder)/f'seed_{seed}_goal_{target}.json',dict(result=row,trace=trace))
-        actions=np.array([x['action'] for x in ready_response])
-        return dict(seed=seed,scene=scene,targets=targets,initial_state_sha256=state_hash,
+            save(result_path,dict(result=row,trace=trace,checkpoint_sha256=checkpoint_sha))
+        actions=np.array([r['initial_action'] for r in rows])
+        ready_actions=np.array([x['action'] for x in ready_response]) if ready_response else None
+        group=dict(seed=seed,scene=scene,targets=targets,initial_state_sha256=state_hash,
+            checkpoint_sha256=checkpoint_sha,reused_episode_count=reused,
+            initial_xyz_max_action_l2=float(max(np.linalg.norm(a-b) for a in actions[:,:3] for b in actions[:,:3])),
             shared_ready_state_actions=ready_response,
-            shared_ready_xyz_max_action_l2=float(max(np.linalg.norm(a-b) for a in actions[:,:3] for b in actions[:,:3])),
+            shared_ready_xyz_max_action_l2=(float(max(np.linalg.norm(a-b) for a in ready_actions[:,:3] for b in ready_actions[:,:3])) if ready_response else None),
+            shared_ready_limitation=('Earlier completed episodes retained; shared-ready counterfactuals were not durably saved by original coordinator. No episode rerun.' if reused and not ready_response else None),
             rows=rows)
+        save(Path(folder)/f'group_{seed}.json',group)
+        return group
     finally:env.close()
 
 def probe(checkpoint,output):
@@ -137,12 +171,13 @@ def probe(checkpoint,output):
     for i,seed in enumerate(range(20260820,20260825)):
         scene=('dev_static_x075_fixed080_collision_v1' if i%2==0 else 'dev_static_midshape_v1_x075_fixed080_collision_v1')
         jobs.append((seed,scene,str(checkpoint),str(output)))
-    save(output/'status.json',dict(status='running',completed=0,planned=15,started_at=now()))
+    completed=len(list(output.glob('seed_*_goal_*.json')))
+    save(output/'status.json',dict(status='running',completed=completed,planned=15,started_at=now()))
     groups=[]
     with concurrent.futures.ProcessPoolExecutor(max_workers=2) as pool:
         for future in concurrent.futures.as_completed([pool.submit(probe_group,j) for j in jobs]):
             groups.append(future.result())
-            save(output/'status.json',dict(status='running',completed=len(groups)*3,planned=15,updated_at=now()))
+            save(output/'status.json',dict(status='running',completed=len(list(output.glob('seed_*_goal_*.json'))),planned=15,updated_at=now()))
     rows=[r for g in groups for r in g['rows']]
     report=dict(checkpoint_sha256=sha(checkpoint),checkpoint=str(checkpoint),groups=groups,episodes=len(rows),
         first_grasp_correct=sum(r['first_grasp_correct'] for r in rows),
@@ -174,21 +209,38 @@ def common(output,timesteps,smoke=False):
         '--torch-threads','1','--worker-affinity','none','--n-steps','1024',
         '--penalty-ramp-reference-workers','48']
 
-def supervise(failure_probe=False):
+def supervise(failure_probe=False, continuation=False):
     RUN.mkdir(parents=True,exist_ok=True)
     name='failure_probe' if failure_probe else 'pipeline'
+    parent=read(RUN/'pipeline_status.json') if continuation else None
+    original_start=parent['started_at'] if parent else now()
+    manifest_path=RUN/('manifest_continuation1.json' if continuation else 'manifest.json')
     status=dict(run_id=RUN.name,status='starting',stage='preparing',supervisor_pid=os.getpid(),
-        supervisor_birth=process_birth(os.getpid()),started_at=now(),heartbeat_at=now(),
+        supervisor_birth=process_birth(os.getpid()),started_at=original_start,heartbeat_at=now(),
         last_progress_at=now(),completed=0,planned=200000,recovery_attempts=0,recovery_limit=0,
         heartbeat_timeout_seconds=120,progress_timeout_seconds=1800,wall_budget_seconds=10800,
-        error=None,exit_code=None,source=str(SOURCE),manifest=str(RUN/'manifest.json'))
+        error=None,exit_code=None,source=str(SOURCE),manifest=str(manifest_path))
+    if parent:
+        save(RUN/'failure_history/original_pipeline_status.json',parent)
+        status.update(continuation_started_at=now(),parent_manifest_sha256=parent['manifest_sha256'],
+            continuation_action='Complete only six never-executed episodes with separated valid targets; reuse nine immutable results')
     path=RUN/f'{name}_status.json';save(path,status)
-    child=None;started=time.monotonic()
+    child=None;started=time.monotonic()-(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(original_start)).total_seconds()
     try:
         if failure_probe:
             stages=[('intentional_failure',[sys.executable,'-c','raise RuntimeError("intentional supervisor probe")'],None)]
         else:
-            with (RUN/'pipeline.lock').open('x') as lock:lock.write(str(os.getpid()))
+            if continuation:
+                receipt=read(RUN/'continuation_preflight.json')
+                if not receipt.get('old_process_groups_absent') or parent['status']!='failed':
+                    raise RuntimeError('Independent old-process absence evidence and failed parent required')
+                if sha(RUN/'manifest.json')!=parent['manifest_sha256']:
+                    raise RuntimeError('Parent manifest identity changed')
+                for relative,digest in receipt['preserved_episode_sha256'].items():
+                    if sha(RUN/relative)!=digest:raise RuntimeError('Preserved episode identity changed')
+                if (RUN/'smoke').exists() or (RUN/'pilot').exists():
+                    raise RuntimeError('Continuation only permitted before any training has started')
+            with (RUN/('pipeline.continuation1.lock' if continuation else 'pipeline.lock')).open('x') as lock:lock.write(str(os.getpid()))
             assert sha(INPUT/'checkpoint.zip')=='087c838958a577af0d0efacbe25c435b575b7a0dd9a7cde80d59d820cfc069e2'
             assert sha(ROOT/'outputs/targetnode_e7_10m_20261030/ordinary_model.zip')=='83e928152bcdce5ded1e985732d0cbee8be1bc9cfc491ebdc858aa1d8dd90e34'
             values=read(INPUT/'training_config.json')['rl_config']
@@ -208,7 +260,11 @@ def supervise(failure_probe=False):
                 training_source='ordinary enhanced7 20M; zero new goal columns; fresh optimizer/counter',
                 ordinary_model_sha256=sha(ROOT/'outputs/targetnode_e7_10m_20261030/ordinary_model.zip'),
                 diagnostic_reference_sha256=sha(INPUT/'checkpoint.zip'),created_at=now())
-            save(RUN/'manifest.json',manifest);status['manifest_sha256']=sha(RUN/'manifest.json')
+            manifest.update(parent_manifest_sha256=parent['manifest_sha256'] if parent else None,
+                original_started_at=original_start,diagnostic_target_rule='20/50/80 percentiles; when tolerance regions overlap, valid endpoints and max-min middle',
+                target_overrides_for_original_missing_groups={'20260822':[2,8,15],'20260824':[25,32,39]},
+                preserved_episode_count=9 if continuation else 0)
+            save(manifest_path,manifest);status['manifest_sha256']=sha(manifest_path)
         for name,command,progress in stages:
             status.update(stage=name,status='starting',stage_completed=0,last_progress_at=now())
             last_progress=time.monotonic();last_value=-1
@@ -217,7 +273,7 @@ def supervise(failure_probe=False):
                 child=subprocess.Popen(command,cwd=SOURCE,env=environment(),stdout=stdout,stderr=stderr,creationflags=FLAGS)
                 status.update(child_pid=child.pid,child_birth=process_birth(child.pid),command=command)
                 while True:
-                    status['heartbeat_at']=now()
+                    status['heartbeat_at']=status['source_updated_at']=now()
                     if progress and progress.exists():
                         data=read(progress);value=data.get('timesteps',data.get('completed',0))
                         status['stage_completed']=value
@@ -260,7 +316,8 @@ def supervise(failure_probe=False):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--probe',type=Path);parser.add_argument('--output',type=Path)
-    parser.add_argument('--failure-probe',action='store_true');args=parser.parse_args()
+    parser.add_argument('--failure-probe',action='store_true')
+    parser.add_argument('--continue-unstarted',action='store_true');args=parser.parse_args()
     os.environ.update(environment());sys.path.insert(0,str(SOURCE/'src'))
     if args.probe:probe(args.probe,args.output)
-    else:supervise(args.failure_probe)
+    else:supervise(args.failure_probe,args.continue_unstarted)

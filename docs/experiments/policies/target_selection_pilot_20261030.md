@@ -99,3 +99,36 @@ penalty ramp/target continuity, and actual spawned resume configuration).
 The supervisor's intentional failing child was correctly recorded as failed,
 exit1, child not alive. Initial local missing-psutil setup failure was preserved;
 the supervisor now uses standard-library process birth identity.
+
+## Engineering continuation, 2026-10-30
+
+The initial reference probe completed9 episodes and stopped before executing the
+other6: interior20/50/80% quantiles for seed20260822 were5/8/12, and seed20260824
+were28/32/36. Their ±2 neighborhoods overlap. This was an overly restrictive
+layout assertion in the diagnostic, not a PPO or physical failure. No smoke or
+pilot sample was committed. On the user's follow-up, finish the already-authorized
+work without requiring another approval of this implementation detail.
+
+Keep the original9 JSON files byte-for-byte, with SHA256 in continuation_preflight.
+For a narrow population, use its valid endpoints and the valid node maximizing
+minimum distance to both endpoints. Thus the two unexecuted seed groups use
+2/8/15 and25/32/39. Apply the same deterministic rule in the postpilot probe.
+No seed replacement, completed-episode retry, task-tolerance relaxation, reward
+change, training extension or result selection occurs. Reuse verifies episode
+identity, initial physics hash and trace completeness; incompatible files fail.
+
+The old supervisor/probe and child groups were independently verified absent
+before editing or continuation. Preserve original manifest, failed status, logs,
+source commit and lock. A new clean source commit and child manifest retain the
+original manifest hash as parent. Original3h wall deadline remains12:01:50UTC;
+only previously unexecuted simulation work is continued, with no automatic
+simulation retries. Source still uses exactly4 CPU training workers and200k steps.
+
+Original coordinator did not durably save the post-ready action-only comparison
+for the9 retained episodes. Do not rerun them to reconstruct that data. Their
+initial-state goal-dependent actions and first/full grasp outcomes are available;
+mark missing post-ready comparisons explicitly. New groups save their metadata
+durably. Compare only available common measurements and retain that limitation.
+
+Additional checks:6 tests passed covering narrow populations, immutable episode
+reuse, mismatched-result rejection and existing selection reward/course behavior.
