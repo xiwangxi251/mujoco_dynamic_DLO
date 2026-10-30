@@ -56,6 +56,7 @@ class RLConfig:
     target_position_reward_radius: int = 4
     target_wrong_event_penalty: float = 2.0
     target_wrong_event_cap: float = 8.0
+    target_selection_course: bool = False
     cable_position_scale: float = 0.50
     cable_velocity_scale: float = 1.0
     translation_delta_scale: float = 0.018
@@ -189,6 +190,8 @@ class RLConfig:
         if self.ordinary_reward_profile == "session_height_v1" and not self.height_band_reward_enabled:
             raise ValueError("session_height_v1 requires height-band rewards")
         session_target = self.target_reward_profile == "session_target_e7_v1"
+        if self.target_selection_course and not session_target:
+            raise ValueError('target selection course requires session_target_e7_v1')
         if session_target and (not self.target_node_task or self.ordinary_reward_profile != "session_height_v1"
                                or not self.lift_only_mode_enabled or self.target_node_tolerance != 2):
             raise ValueError("session_target_e7_v1 requires target task, session height, lift geometry and tolerance 2")
@@ -594,7 +597,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 if target_workspace is not None or workspace_start_protocol != "policy_from_initial_v2":
                     raise ValueError("E7 target task forbids conditioned resets and historical target masks")
                 from .target_e7 import Enhanced7Target
-                self.goal = Enhanced7Target(self, seed)
+                if self.rl_config.target_selection_course:
+                    from .target_selection import SelectionTarget
+                    self.goal = SelectionTarget(self, seed)
+                else:
+                    self.goal = Enhanced7Target(self, seed)
             if target_workspace is not None:
                 from .workspace import WorkspaceMask, WorkspaceTargetNode
                 self._workspace = WorkspaceMask(target_workspace, workspace_mask_key)
@@ -2886,6 +2893,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self.set_training_scenario_distribution(names, probabilities)
         self._rollout_pending_phase = int(phase)
         self._rollout_difficulties = values
+
+    def set_target_selection_phase(self, phase):
+        if not self.rl_config.target_selection_course or int(phase) not in range(4):
+            raise ValueError('Invalid opt-in target selection phase')
+        self.goal.pending_selection_phase = int(phase)
 
     def set_motion_difficulty(self, difficulty: float) -> None:
         """Set low-to-nominal motion difficulty for subsequent episode resets."""

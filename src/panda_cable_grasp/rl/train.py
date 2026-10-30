@@ -211,6 +211,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             if default is not None:
                 values.setdefault(field, default)
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
+        if getattr(args, 'target_selection_course', None) is not None:
+            values['target_selection_course'] = bool(args.target_selection_course)
         if values["target_reward_profile"] == "session_target_e7_v1":
             values.update(target_node_task=True, target_node_tolerance=2, lift_only_mode_enabled=True)
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
@@ -247,6 +249,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         action_workspace_path=str(args.action_workspace.resolve()) if getattr(args, 'action_workspace', None) else None,
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
         target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
+        target_selection_course=bool(getattr(args, 'target_selection_course', False)),
         target_node_task=getattr(args, "target_node_task", False),
         target_u_min=getattr(args, "target_u_min", 1.0 / 6.0),
         target_u_max=getattr(args, "target_u_max", 5.0 / 6.0),
@@ -403,8 +406,15 @@ def make_configured_env(
         from .future_geometry import FutureGeometryObservation
         return FutureGeometryObservation(env)
     if getattr(args, "target_reward_profile", None) == "session_target_e7_v1":
-        from .target_e7 import configure_initial
-        configure_initial(env, args.resume, args.workspace_scene_family)
+        if getattr(args, 'target_selection_course', False):
+            from .target_selection import configure_selection, PairedTargetResets
+            configure_selection(env, args.resume, args.workspace_scene_family)
+            with np.load(args.replay_bank_dir/'replay_src_shape_fixed080_collision_v1.npz') as bank:
+                seeds = bank['seeds'].copy()
+            env = PairedTargetResets(env, seeds, seed)
+        else:
+            from .target_e7 import configure_initial
+            configure_initial(env, args.resume, args.workspace_scene_family)
     return env
 
 
@@ -1039,6 +1049,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-u-min", type=float, default=1.0 / 6.0)
     parser.add_argument("--target-u-max", type=float, default=5.0 / 6.0)
     parser.add_argument("--target-node-tolerance", type=int, default=2)
+    parser.add_argument('--target-selection-course', action=argparse.BooleanOptionalAction, default=None,
+                        help='opt-in paired-state target selection course and bounded wrong-grasp feedback')
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
     parser.add_argument("--timesteps", type=int, default=20_000_000,
@@ -1315,6 +1327,12 @@ def parse_args() -> argparse.Namespace:
         from .resume_environment import configure_resume_environment
         configure_resume_environment(args, sys.argv[1:])
         configure_target_training_defaults(args, sys.argv[1:])
+        if args.target_selection_course is None:
+            inherited_selection = getattr(args, '_resume_rl_config', {}) or {}
+            if args.rl_config_file is not None:
+                from .resume_config import read_rl_values
+                inherited_selection = dict(inherited_selection, **read_rl_values(args.rl_config_file))
+            args.target_selection_course = bool(inherited_selection.get('target_selection_course', False))
         configure_ordinary_reward_default(args)
         from .training_defaults import configure_training_defaults
         configure_training_defaults(args, sys.argv[1:])
@@ -1754,6 +1772,9 @@ def main() -> None:
     audit_path.with_suffix('.tmp').write_text(json.dumps(worker_audit, indent=2, default=str), encoding='utf-8')
     audit_path.with_suffix('.tmp').replace(audit_path)
 
+    if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
+            or args.replay_bank_dir is None):
+        parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
     warm_start_record = None
     if args.resume is None:
         starting_timesteps = 0
@@ -1956,8 +1977,12 @@ def main() -> None:
             seed_pool_size=args.eval_seed_pool_size,
         ))
     if args.target_reward_profile == "session_target_e7_v1":
-        from .target_e7 import TargetAdaptationCurriculum
-        callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
+        if args.target_selection_course:
+            from .target_selection import SelectionCurriculum
+            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family))
+        else:
+            from .target_e7 import TargetAdaptationCurriculum
+            callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
     callbacks = CallbackList(callback_items)
     from .workspace import WorkspaceMask, workspace_stages
     resolved_workspace_stages = workspace_stages(args.training_scenario_names) if args.workspace_curriculum else None
@@ -2300,6 +2325,11 @@ def main() -> None:
             rl_success_definition="ordinary lift geometry AND confirmed assigned material grasp, continuous 0.8s at 500Hz",
             hold_reward_timer_version="target_qualified_public_geometry_hold_v1",
             continuous_approach_reward_version="continuous_geometric_potential_v1")
+    if args.target_selection_course:
+        from .target_selection import PROTOCOL as selection_protocol
+        configuration.update(target_selection_protocol=selection_protocol,
+            reward_accounting_version='ordinary_e7_target_selection_v2',
+            target_adaptation_protocol=None)
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
     )
