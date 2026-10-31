@@ -59,6 +59,7 @@ class RLConfig:
     target_selection_course: bool = False
     target_selection_wide_reward: bool = False
     target_selection_pregrasp_reward: bool = False
+    target_selection_signed_reward: bool = False
     cable_position_scale: float = 0.50
     cable_velocity_scale: float = 1.0
     translation_delta_scale: float = 0.018
@@ -196,6 +197,8 @@ class RLConfig:
             raise ValueError('wide reward requires target selection course')
         if self.target_selection_pregrasp_reward and not self.target_selection_wide_reward:
             raise ValueError('pregrasp reward requires target selection wide reward')
+        if self.target_selection_signed_reward and not self.target_selection_pregrasp_reward:
+            raise ValueError('signed reward requires pregrasp selection reward')
         if self.target_selection_course and not session_target:
             raise ValueError('target selection course requires session_target_e7_v1')
         if session_target and (not self.target_node_task or self.ordinary_reward_profile != "session_height_v1"
@@ -2520,6 +2523,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         reward, reward_components = self._reward(
             normalized_action, task_success, info, grasp_status
         )
+        if self.goal is not None and getattr(self.goal, 'signed_reward', False):
+            reward_components['reward_pregrasp_selection_progress'] = self.goal.settle_selection_potential(
+                terminal=bool(task_success or truncated))
+            reward = float(sum(reward_components.values()))
 
         self._episode_return += reward
         self._episode_steps += 1

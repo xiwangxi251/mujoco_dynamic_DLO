@@ -145,13 +145,22 @@ def probe_group(job):
                 closest=min(closest,float(info['target_distance']))
                 trace.append(dict(t=float(env.data.time),action=action.tolist(),reward=float(reward),
                     actual=actual,confirmed=bool(env.base_env.grasp_confirmed),match=bool(env.goal.matches()),
+                    material_holding=bool(env.goal.material_holding()),
                     tcp=env._grasp_center_position().tolist(),goal_xyz=env.data.xpos[env.base_env.cable_ids[target]].tolist(),
                     pregrasp={k:info[k] for k in ('pregrasp_material_index','pregrasp_material_error',
                         'pregrasp_distance','pregrasp_quality_baseline','pregrasp_quality_best',
-                        'pregrasp_quality_total','pregrasp_reward_closed') if k in info},
+                        'pregrasp_quality_total','pregrasp_reward_closed','pregrasp_potential',
+                        'pregrasp_discounted_total','pregrasp_transition_count',
+                        'grasp_position_quality_current') if k in info},
                     reward_parts={k:float(v) for k,v in info.items() if k.startswith('reward_') and isinstance(v,(float,int,np.floating))}))
                 for k,v in trace[-1]['reward_parts'].items():reward_sums[k]=reward_sums.get(k,0.)+v
                 if done or truncated:break
+            if getattr(env.goal, 'signed_reward', False):
+                credit=env.goal.pregrasp_credit
+                assert credit.closed and credit.steps==len(trace)
+                assert abs(credit.discounted_total+credit.baseline)<1e-8
+                assert abs(sum(f['reward_parts']['reward_grasp_position_quality'] for f in trace)
+                    -(env.goal.quality_credit.current or 0.))<1e-8
             row=dict(seed=seed,scene=scene,goal=target,initial_state_sha256=digest,
                 initial_action=initial_action,first_grasp=env.goal.first_grasp_index,
                 first_grasp_correct=bool(env.goal.first_grasp_correct),

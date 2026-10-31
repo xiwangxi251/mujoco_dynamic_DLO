@@ -1351,6 +1351,8 @@ def parse_args() -> argparse.Namespace:
     if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
             or args.replay_bank_dir is None):
         parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
+    if args.target_selection_course and rl_config_from_args(args).target_selection_signed_reward and args.gamma != .995:
+        parser.error('signed selection potential requires PPO gamma=0.995')
     try:
         configure_action_workspace_default(args)
     except (ValueError, OSError, TypeError) as error:
@@ -1991,7 +1993,8 @@ def main() -> None:
             from .target_selection import SelectionCurriculum
             callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family,
                 wide=args.target_selection_wide_reward,
-                pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward))
+                pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward,
+                signed=rl_config_from_args(args).target_selection_signed_reward))
         else:
             from .target_e7 import TargetAdaptationCurriculum
             callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
@@ -2343,8 +2346,9 @@ def main() -> None:
     if args.target_selection_course:
         from .target_selection import selection_protocol, selection_version
         pregrasp = rl_config_from_args(args).target_selection_pregrasp_reward
-        configuration.update(target_selection_protocol=selection_protocol(args.target_selection_wide_reward, pregrasp),
-            reward_accounting_version=('ordinary_e7_'+selection_version(True, True) if pregrasp else
+        signed = rl_config_from_args(args).target_selection_signed_reward
+        configuration.update(target_selection_protocol=selection_protocol(args.target_selection_wide_reward, pregrasp, signed),
+            reward_accounting_version=('ordinary_e7_'+selection_version(True, True, signed) if pregrasp else
                 'ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
             target_adaptation_protocol=None)
     (args.output / "training_config.json").write_text(

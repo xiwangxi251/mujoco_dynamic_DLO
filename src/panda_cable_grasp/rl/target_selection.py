@@ -53,16 +53,78 @@ PREGRASP_PROTOCOL['reward']['pregrasp_selection'] = dict(
     existing_reach_alignment='unchanged; no extra Euclidean distance reward')
 
 
-def selection_version(wide=False, pregrasp=False):
-    return PREGRASP_VERSION if pregrasp else WIDE_VERSION if wide else VERSION
+SIGNED_VERSION = 'target_selection_signed_wide_v1'
+SELECTION_GAMMA = .995
+SIGNED_PROTOCOL = deepcopy(PREGRASP_PROTOCOL)
+SIGNED_PROTOCOL['version'] = SIGNED_VERSION
+SIGNED_PROTOCOL['reward'].update(
+    position_quality='3 if error<=2 else -min(1,(error-2)/20)',
+    settlement='first confirmed quality then signed changes in latest quality; release preserves ledger; net [-1,3]',
+    pregrasp_selection=dict(
+        projection='nearest current cable segment, fractional material index; no new observation',
+        potential='max(0,old_wide_q(error))*max(0,1-cable_distance/capture_ready_distance)',
+        baseline='actual reset potential; far from cable is zero regardless of projected material index',
+        settlement='F=0.995*Phi_next-Phi_previous, both signs; potential zero at first confirmed grasp or actual episode end',
+        gamma=SELECTION_GAMMA, range=[0.,3.],
+        terminal='original success or original timeout; no new termination and no rollout-boundary settlement',
+        existing_reach_alignment='unchanged; no new Euclidean distance reward'))
 
 
-def selection_protocol(wide=False, pregrasp=False):
-    return PREGRASP_PROTOCOL if pregrasp else WIDE_PROTOCOL if wide else PROTOCOL
+def selection_version(wide=False, pregrasp=False, signed=False):
+    return SIGNED_VERSION if signed else PREGRASP_VERSION if pregrasp else WIDE_VERSION if wide else VERSION
+
+
+def selection_protocol(wide=False, pregrasp=False, signed=False):
+    return SIGNED_PROTOCOL if signed else PREGRASP_PROTOCOL if pregrasp else WIDE_PROTOCOL if wide else PROTOCOL
 
 
 def grasp_quality(error):
     return max(-1., 3.*(1.-max(float(error)-2.,0.)/20.))
+
+
+def signed_grasp_quality(error):
+    return 3. if float(error) <= 2. else -min(1., (float(error)-2.)/20.)
+
+
+class SignedGraspQuality:
+    """Latest valid grasp quality; worsening repays credit, release cannot farm it."""
+    def __init__(self):
+        self.current = self.best = None
+        self.total = 0.
+
+    def update(self, error):
+        if error is None:
+            return 0.
+        quality = signed_grasp_quality(error)
+        reward = quality-(self.current if self.current is not None else 0.)
+        self.current = quality
+        self.best = quality if self.best is None else max(self.best, quality)
+        self.total += reward
+        return reward
+
+
+def selection_potential(error, distance, radius):
+    return max(0., grasp_quality(error))*max(0., 1.-float(distance)/float(radius))
+
+
+class DiscountedSelectionPotential:
+    """Signed transition shaping with exact discounted terminal accounting."""
+    def __init__(self, initial):
+        self.baseline = self.current = self.best = float(initial)
+        self.total = self.discounted_total = 0.
+        self.closed = False
+        self.steps = 0
+
+    def update(self, potential, grasped=False, terminal=False):
+        self.closed |= bool(grasped or terminal)
+        following = 0. if self.closed else float(potential)
+        reward = SELECTION_GAMMA*following-self.current
+        self.discounted_total += SELECTION_GAMMA**self.steps*reward
+        self.steps += 1
+        self.total += reward
+        self.current = following
+        self.best = max(self.best, following)
+        return reward
 
 
 class BestGraspQuality:
@@ -125,14 +187,27 @@ class SelectionTarget(Enhanced7Target):
         self.quality_credit = BestGraspQuality()
         self.wide_reward = bool(getattr(self.wrapper.rl_config, "target_selection_wide_reward", False))
         self.pregrasp_reward = bool(getattr(self.wrapper.rl_config, "target_selection_pregrasp_reward", False))
+        self.signed_reward = bool(getattr(self.wrapper.rl_config, "target_selection_signed_reward", False))
+        if self.signed_reward:
+            self.quality_credit = SignedGraspQuality()
         if self.pregrasp_reward:
             self._pregrasp_geometry()
-            self.pregrasp_credit = PregraspQuality(self.pregrasp_error)
+            self.pregrasp_credit = (DiscountedSelectionPotential(self._selection_potential())
+                if self.signed_reward else PregraspQuality(self.pregrasp_error))
 
     def _pregrasp_geometry(self):
         self.pregrasp_material_index, self.pregrasp_distance = nearest_material(
             self.wrapper._grasp_center_position(), self.base.data.xpos[self.base.cable_ids])
         self.pregrasp_error = abs(self.pregrasp_material_index-self.index)
+
+    def _selection_potential(self):
+        return selection_potential(self.pregrasp_error, self.pregrasp_distance,
+                                   self.wrapper.rl_config.capture_ready_distance)
+
+    def settle_selection_potential(self, terminal=False):
+        return self.pregrasp_credit.update(self._selection_potential(),
+            grasped=self.first_grasp_index is not None or bool(self.base.grasp_confirmed),
+            terminal=terminal)
 
     def qualify(self, physical_qualification):
         result = super().qualify(physical_qualification)
@@ -145,10 +220,10 @@ class SelectionTarget(Enhanced7Target):
         super().finish_reward(components, status)
         if getattr(self, 'pregrasp_reward', False):
             self._pregrasp_geometry()
-            components['reward_pregrasp_selection_progress'] = self.pregrasp_credit.update(
-                self.pregrasp_error,
-                self.pregrasp_distance <= self.wrapper.rl_config.capture_ready_distance,
-                self.first_grasp_index is not None or bool(self.base.grasp_confirmed))
+            components['reward_pregrasp_selection_progress'] = (0. if getattr(self, 'signed_reward', False)
+                else self.pregrasp_credit.update(self.pregrasp_error,
+                    self.pregrasp_distance <= self.wrapper.rl_config.capture_ready_distance,
+                    self.first_grasp_index is not None or bool(self.base.grasp_confirmed)))
         wrong = self.material_holding() and not self.matches()
         # The parent updates its potentials every step. Zeroing the wrong-hold
         # delta cannot defer a positive proximity credit until release.
@@ -191,8 +266,13 @@ class SelectionTarget(Enhanced7Target):
             pregrasp_quality_baseline=self.pregrasp_credit.baseline,
             pregrasp_quality_best=self.pregrasp_credit.best, pregrasp_quality_total=self.pregrasp_credit.total,
             pregrasp_reward_closed=self.pregrasp_credit.closed) if getattr(self, 'pregrasp_reward', False) else {})
+        if getattr(self, 'signed_reward', False):
+            extra.update(pregrasp_potential=self.pregrasp_credit.current,
+                pregrasp_discounted_total=self.pregrasp_credit.discounted_total,
+                pregrasp_transition_count=self.pregrasp_credit.steps,
+                grasp_position_quality_current=self.quality_credit.current)
         return dict(super().info(), **extra,
-            target_selection_version=selection_version(self.wide_reward, getattr(self, 'pregrasp_reward', False)),
+            target_selection_version=selection_version(self.wide_reward, getattr(self, 'pregrasp_reward', False), getattr(self, 'signed_reward', False)),
             grasp_position_quality_best=self.quality_credit.best, grasp_position_quality_total=self.quality_credit.total,
             target_selection_phase=self.selection_phase, target_reached=self.reached,
             target_capture_success=self.capture_high_water + 1e-12 >= .1,
@@ -205,19 +285,20 @@ def selection_layout(family, phase, weights=None):
     return curriculum_layout(family, 0 if phase < 2 else phase-1, weights)
 
 
-def load_selection_state(checkpoint, wide=False, pregrasp=False):
+def load_selection_state(checkpoint, wide=False, pregrasp=False, signed=False):
     if checkpoint is None:
         return None
     with zipfile.ZipFile(checkpoint) as archive:
         state = json.loads(archive.read('data')).get('target_selection_state')
-    if not state or state.get('version') != selection_version(wide, pregrasp):
+    if not state or state.get('version') != selection_version(wide, pregrasp, signed):
         raise ValueError('Selection course resume requires its own compatible checkpoint')
     return state
 
 
 def configure_selection(env, checkpoint, family):
     state = load_selection_state(checkpoint, env.rl_config.target_selection_wide_reward,
-                                 env.rl_config.target_selection_pregrasp_reward)
+                                 env.rl_config.target_selection_pregrasp_reward,
+                                 env.rl_config.target_selection_signed_reward)
     phase = state['phase'] if state else 0
     mix, difficulty = selection_layout(family, phase, state.get('weights') if state else None)
     env.set_rollout_curriculum(phase, tuple(mix), tuple(mix.values()), difficulty)
@@ -278,10 +359,10 @@ class PairedTargetResets(gym.Wrapper):
 
 
 class SelectionCurriculum(BaseCallback):
-    def __init__(self, output, family, wide=False, pregrasp=False):
+    def __init__(self, output, family, wide=False, pregrasp=False, signed=False):
         super().__init__()
-        self.version = selection_version(wide, pregrasp)
-        self.protocol = selection_protocol(wide, pregrasp)
+        self.version = selection_version(wide, pregrasp, signed)
+        self.protocol = selection_protocol(wide, pregrasp, signed)
         self.accumulators = {}
         self.output, self.family = Path(output), family
 
