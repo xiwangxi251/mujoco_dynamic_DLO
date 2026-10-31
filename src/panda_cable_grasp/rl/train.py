@@ -1351,8 +1351,6 @@ def parse_args() -> argparse.Namespace:
     if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
             or args.replay_bank_dir is None):
         parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
-    if args.target_selection_course and rl_config_from_args(args).target_selection_signed_reward and args.gamma != .995:
-        parser.error('signed selection potential requires PPO gamma=0.995')
     try:
         configure_action_workspace_default(args)
     except (ValueError, OSError, TypeError) as error:
@@ -1875,6 +1873,9 @@ def main() -> None:
         model.learning_rate = learning_rate
         model.lr_schedule = learning_rate
 
+    if rl_config_from_args(args).target_selection_signed_reward and model.gamma != .995:
+        vector_env.close()
+        raise ValueError('signed selection potential requires actual PPO gamma=0.995')
     saved_global_schedule = getattr(model, 'training_global_schedule', None)
     from .future_geometry import PROTOCOL as FUTURE_PROTOCOL, resolve_future_mode
     resolve_future_mode(args.future_geometry, model=model)
