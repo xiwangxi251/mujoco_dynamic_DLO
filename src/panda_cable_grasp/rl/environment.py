@@ -58,6 +58,7 @@ class RLConfig:
     target_wrong_event_cap: float = 8.0
     target_selection_course: bool = False
     target_selection_wide_reward: bool = False
+    target_selection_pregrasp_reward: bool = False
     cable_position_scale: float = 0.50
     cable_velocity_scale: float = 1.0
     translation_delta_scale: float = 0.018
@@ -193,6 +194,8 @@ class RLConfig:
         session_target = self.target_reward_profile == "session_target_e7_v1"
         if self.target_selection_wide_reward and not self.target_selection_course:
             raise ValueError('wide reward requires target selection course')
+        if self.target_selection_pregrasp_reward and not self.target_selection_wide_reward:
+            raise ValueError('pregrasp reward requires target selection wide reward')
         if self.target_selection_course and not session_target:
             raise ValueError('target selection course requires session_target_e7_v1')
         if session_target and (not self.target_node_task or self.ordinary_reward_profile != "session_height_v1"

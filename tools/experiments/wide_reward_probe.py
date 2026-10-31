@@ -51,6 +51,8 @@ def make_probe_env(seed,scene):
     import numpy as np
     from panda_cable_grasp.rl.environment import make_rl_env,RLConfig
     cfg=read(INPUT/'training_config.json');rl=cfg['rl_config'].copy()
+    if (INPUT/'wide_rl_config.json').exists():
+        rl=read(INPUT/'wide_rl_config.json')
     rl['action_workspace_path']=str(SOURCE/'src'/rl['action_workspace_path'].split('/src/',1)[1])
     rl['target_selection_course']=True
     rl['target_selection_wide_reward']=True
@@ -144,6 +146,9 @@ def probe_group(job):
                 trace.append(dict(t=float(env.data.time),action=action.tolist(),reward=float(reward),
                     actual=actual,confirmed=bool(env.base_env.grasp_confirmed),match=bool(env.goal.matches()),
                     tcp=env._grasp_center_position().tolist(),goal_xyz=env.data.xpos[env.base_env.cable_ids[target]].tolist(),
+                    pregrasp={k:info[k] for k in ('pregrasp_material_index','pregrasp_material_error',
+                        'pregrasp_distance','pregrasp_quality_baseline','pregrasp_quality_best',
+                        'pregrasp_quality_total','pregrasp_reward_closed') if k in info},
                     reward_parts={k:float(v) for k,v in info.items() if k.startswith('reward_') and isinstance(v,(float,int,np.floating))}))
                 for k,v in trace[-1]['reward_parts'].items():reward_sums[k]=reward_sums.get(k,0.)+v
                 if done or truncated:break

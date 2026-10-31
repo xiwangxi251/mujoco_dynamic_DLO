@@ -41,6 +41,25 @@ WIDE_PROTOCOL.update(version=WIDE_VERSION, reward=dict(
     first_target_capture_once=2., capture_seconds=.1, phase0_reach_alignment_scale=2.,
     phase0_lift_hold_scale=.25, wrong_holding_reach_alignment=0.))
 
+PREGRASP_VERSION = 'target_selection_pregrasp_wide_v1'
+PREGRASP_PROTOCOL = deepcopy(WIDE_PROTOCOL)
+PREGRASP_PROTOCOL['version'] = PREGRASP_VERSION
+PREGRASP_PROTOCOL['reward']['pregrasp_selection'] = dict(
+    projection='nearest segment on entire current cable; fractional material index',
+    quality='same wide grasp_quality curve; unit gain',
+    settlement='positive historical-best quality increments from reset baseline; total <=4',
+    eligibility='within existing capture_ready_distance, before first confirmed grasp only',
+    reset='episode reset only; distance exit and release never reset ledger',
+    existing_reach_alignment='unchanged; no extra Euclidean distance reward')
+
+
+def selection_version(wide=False, pregrasp=False):
+    return PREGRASP_VERSION if pregrasp else WIDE_VERSION if wide else VERSION
+
+
+def selection_protocol(wide=False, pregrasp=False):
+    return PREGRASP_PROTOCOL if pregrasp else WIDE_PROTOCOL if wide else PROTOCOL
+
 
 def grasp_quality(error):
     return max(-1., 3.*(1.-max(float(error)-2.,0.)/20.))
@@ -61,6 +80,35 @@ class BestGraspQuality:
         return reward
 
 
+def nearest_material(point, positions):
+    """Read current geometry only, without modifying target, observation or actions."""
+    positions = np.asarray(positions, dtype=float)
+    starts, vectors = positions[:-1], np.diff(positions, axis=0)
+    alpha = np.clip(np.sum((point-starts)*vectors, axis=1)
+                    / np.maximum(np.sum(vectors*vectors, axis=1), 1e-12), 0., 1.)
+    distances = np.linalg.norm(starts+alpha[:, None]*vectors-point, axis=1)
+    chosen = int(np.argmin(distances))
+    return chosen+float(alpha[chosen]), float(distances[chosen])
+
+
+class PregraspQuality:
+    """Bounded selection progress, permanently closed by the first real grasp."""
+    def __init__(self, initial_error):
+        self.baseline = self.best = grasp_quality(initial_error)
+        self.total = 0.
+        self.closed = False
+
+    def update(self, error, eligible, grasped):
+        self.closed |= bool(grasped)
+        if self.closed or not eligible:
+            return 0.
+        quality = grasp_quality(error)
+        reward = max(0., quality-self.best)
+        self.best = max(self.best, quality)
+        self.total += reward
+        return reward
+
+
 class SelectionTarget(Enhanced7Target):
     def __init__(self, wrapper, seed):
         self.pending_selection_phase = 0
@@ -76,6 +124,15 @@ class SelectionTarget(Enhanced7Target):
         self.reached = False
         self.quality_credit = BestGraspQuality()
         self.wide_reward = bool(getattr(self.wrapper.rl_config, "target_selection_wide_reward", False))
+        self.pregrasp_reward = bool(getattr(self.wrapper.rl_config, "target_selection_pregrasp_reward", False))
+        if self.pregrasp_reward:
+            self._pregrasp_geometry()
+            self.pregrasp_credit = PregraspQuality(self.pregrasp_error)
+
+    def _pregrasp_geometry(self):
+        self.pregrasp_material_index, self.pregrasp_distance = nearest_material(
+            self.wrapper._grasp_center_position(), self.base.data.xpos[self.base.cable_ids])
+        self.pregrasp_error = abs(self.pregrasp_material_index-self.index)
 
     def qualify(self, physical_qualification):
         result = super().qualify(physical_qualification)
@@ -86,6 +143,12 @@ class SelectionTarget(Enhanced7Target):
 
     def finish_reward(self, components, status):
         super().finish_reward(components, status)
+        if getattr(self, 'pregrasp_reward', False):
+            self._pregrasp_geometry()
+            components['reward_pregrasp_selection_progress'] = self.pregrasp_credit.update(
+                self.pregrasp_error,
+                self.pregrasp_distance <= self.wrapper.rl_config.capture_ready_distance,
+                self.first_grasp_index is not None or bool(self.base.grasp_confirmed))
         wrong = self.material_holding() and not self.matches()
         # The parent updates its potentials every step. Zeroing the wrong-hold
         # delta cannot defer a positive proximity credit until release.
@@ -123,7 +186,13 @@ class SelectionTarget(Enhanced7Target):
         self.reached |= distance <= .04 and alignment >= .9
 
     def info(self):
-        return dict(super().info(), target_selection_version=(WIDE_VERSION if self.wide_reward else VERSION),
+        extra = (dict(pregrasp_material_index=self.pregrasp_material_index,
+            pregrasp_material_error=self.pregrasp_error, pregrasp_distance=self.pregrasp_distance,
+            pregrasp_quality_baseline=self.pregrasp_credit.baseline,
+            pregrasp_quality_best=self.pregrasp_credit.best, pregrasp_quality_total=self.pregrasp_credit.total,
+            pregrasp_reward_closed=self.pregrasp_credit.closed) if getattr(self, 'pregrasp_reward', False) else {})
+        return dict(super().info(), **extra,
+            target_selection_version=selection_version(self.wide_reward, getattr(self, 'pregrasp_reward', False)),
             grasp_position_quality_best=self.quality_credit.best, grasp_position_quality_total=self.quality_credit.total,
             target_selection_phase=self.selection_phase, target_reached=self.reached,
             target_capture_success=self.capture_high_water + 1e-12 >= .1,
@@ -136,18 +205,19 @@ def selection_layout(family, phase, weights=None):
     return curriculum_layout(family, 0 if phase < 2 else phase-1, weights)
 
 
-def load_selection_state(checkpoint, wide=False):
+def load_selection_state(checkpoint, wide=False, pregrasp=False):
     if checkpoint is None:
         return None
     with zipfile.ZipFile(checkpoint) as archive:
         state = json.loads(archive.read('data')).get('target_selection_state')
-    if not state or state.get('version') != (WIDE_VERSION if wide else VERSION):
+    if not state or state.get('version') != selection_version(wide, pregrasp):
         raise ValueError('Selection course resume requires its own compatible checkpoint')
     return state
 
 
 def configure_selection(env, checkpoint, family):
-    state = load_selection_state(checkpoint, env.rl_config.target_selection_wide_reward)
+    state = load_selection_state(checkpoint, env.rl_config.target_selection_wide_reward,
+                                 env.rl_config.target_selection_pregrasp_reward)
     phase = state['phase'] if state else 0
     mix, difficulty = selection_layout(family, phase, state.get('weights') if state else None)
     env.set_rollout_curriculum(phase, tuple(mix), tuple(mix.values()), difficulty)
@@ -208,10 +278,10 @@ class PairedTargetResets(gym.Wrapper):
 
 
 class SelectionCurriculum(BaseCallback):
-    def __init__(self, output, family, wide=False):
+    def __init__(self, output, family, wide=False, pregrasp=False):
         super().__init__()
-        self.version = WIDE_VERSION if wide else VERSION
-        self.protocol = WIDE_PROTOCOL if wide else PROTOCOL
+        self.version = selection_version(wide, pregrasp)
+        self.protocol = selection_protocol(wide, pregrasp)
         self.accumulators = {}
         self.output, self.family = Path(output), family
 

@@ -1989,7 +1989,9 @@ def main() -> None:
     if args.target_reward_profile == "session_target_e7_v1":
         if args.target_selection_course:
             from .target_selection import SelectionCurriculum
-            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family, wide=args.target_selection_wide_reward))
+            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family,
+                wide=args.target_selection_wide_reward,
+                pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward))
         else:
             from .target_e7 import TargetAdaptationCurriculum
             callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
@@ -2339,10 +2341,11 @@ def main() -> None:
             hold_reward_timer_version="target_qualified_public_geometry_hold_v1",
             continuous_approach_reward_version="continuous_geometric_potential_v1")
     if args.target_selection_course:
-        from .target_selection import PROTOCOL, WIDE_PROTOCOL
-        selection_protocol = WIDE_PROTOCOL if args.target_selection_wide_reward else PROTOCOL
-        configuration.update(target_selection_protocol=selection_protocol,
-            reward_accounting_version=('ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
+        from .target_selection import selection_protocol, selection_version
+        pregrasp = rl_config_from_args(args).target_selection_pregrasp_reward
+        configuration.update(target_selection_protocol=selection_protocol(args.target_selection_wide_reward, pregrasp),
+            reward_accounting_version=('ordinary_e7_'+selection_version(True, True) if pregrasp else
+                'ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
             target_adaptation_protocol=None)
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
