@@ -23,6 +23,13 @@ WORKERS=48
 
 def now():return dt.datetime.now(dt.timezone.utc).isoformat()
 def read(p):return json.loads(Path(p).read_text(encoding='utf8'))
+
+def checkpoint_rl_config(checkpoint):
+    """Read the stage config adjacent to its recovery_checkpoints directory."""
+    folder = Path(checkpoint).parent
+    if folder.name == 'recovery_checkpoints':
+        folder = folder.parent
+    return read(folder/'training_config.json')['rl_config']
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def save(p,x):
     p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
@@ -197,7 +204,7 @@ def supervise(failure_probe=False):
                     m=json.loads(z.read('data'));assert m['target_selection_state']['version']=='target_selection_restored_wide_v1'
                     assert m['training_global_schedule']['total_timesteps']==(4096 if name=='smoke' else HORIZON)
                     assert m['target_warm_start_exploration']['initial_action_std']==[1.]*5
-                checkpoint_cfg=read(Path(verified['checkpoint']).parent/'training_config.json')['rl_config']
+                checkpoint_cfg=checkpoint_rl_config(verified['checkpoint'])
                 assert all(checkpoint_cfg.get(k)==v for k,v in read(RUN/'inputs/wide_rl_config.json').items())
                 attempts+=1;status['recovery_attempts']+=1
                 status.update(last_recovery_action='Resume compatible completed PPO update',last_recovery_at=now())

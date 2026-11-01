@@ -397,7 +397,10 @@ class SelectionCurriculum(BaseCallback):
                 timesteps=self.num_timesteps, updated_at=time.time()))
 
     def _on_step(self):
-        for worker, (done, info) in enumerate(zip(self.locals['dones'], self.locals['infos'])):
+        # Async arrivals are a subset in readiness order, not workers 0..N.
+        workers = self.locals.get('worker_indices', range(len(self.locals['infos'])))
+        for worker, done, info in zip(workers, self.locals['dones'], self.locals['infos'], strict=True):
+            worker = int(worker)
             acc = self.accumulators.setdefault(worker, {})
             for key, value in info.items():
                 if key.startswith('reward_') and isinstance(value, (float, int, np.floating)):
@@ -410,7 +413,7 @@ class SelectionCurriculum(BaseCallback):
                 first_correct=int(bool(info['target_first_capture_correct'])))
             if info['target_selection_phase'] == self.phase:
                 self.queues.setdefault(info['scenario_name'], deque(maxlen=100)).append(row)
-            self.file.write(json.dumps(dict(timesteps=self.num_timesteps, phase=info['target_selection_phase'],
+            self.file.write(json.dumps(dict(timesteps=self.num_timesteps, worker_index=worker, phase=info['target_selection_phase'],
                 seed=info.get('episode_seed'), scene=info['scenario_name'], target=info['goal_node_index'],
                 wrong_debit=info['wrong_target_event_debit']+info['wrong_target_hold_debit'],
                 reward_sums=acc, quality_best=info.get('grasp_position_quality_best'), **row))+'\n')

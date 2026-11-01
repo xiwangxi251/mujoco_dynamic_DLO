@@ -180,7 +180,9 @@ class TargetAdaptationCurriculum(BaseCallback):
             timesteps=self.num_timesteps, updated_at=time.time(), protocol=PROTOCOL))
 
     def _on_step(self):
-        for i, (done, info) in enumerate(zip(self.locals['dones'], self.locals['infos'])):
+        workers = self.locals.get('worker_indices', range(len(self.locals['infos'])))
+        for i, done, info in zip(workers, self.locals['dones'], self.locals['infos'], strict=True):
+            i = int(i)
             acc = self.accumulators[i]
             for key, value in info.items():
                 if key.startswith('reward_') and isinstance(value, (float, int)):
@@ -196,7 +198,7 @@ class TargetAdaptationCurriculum(BaseCallback):
                 'ever_grasped', 'target_ever_pinched', 'any_node_success', 'any_qualified_success',
                 'wrong_target_grasp_count', 'target_candidate_count', 'target_goal_ever_inside',
                 'target_goal_first_entry_seconds', 'rollout_episode_phase')
-            record = dict(timesteps=self.num_timesteps, seed=info.get('episode_seed'),
+            record = dict(timesteps=self.num_timesteps, worker_index=i, seed=info.get('episode_seed'),
                 **{k: info.get(k) for k in fields}, reward_sums=acc, episode=info.get('episode'))
             self.file.write(json.dumps(record, default=lambda v: v.item() if isinstance(v, np.generic) else v.tolist())+'\n')
             self.accumulators[i] = {}
