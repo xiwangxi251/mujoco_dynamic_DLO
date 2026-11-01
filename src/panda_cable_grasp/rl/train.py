@@ -1056,6 +1056,8 @@ def parse_args() -> argparse.Namespace:
                         help='opt-in paired-state target selection course and bounded wrong-grasp feedback')
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
+    parser.add_argument('--target-scratch-init', action='store_true',
+                        help='record fresh target initialization; reject warm-start or incompatible resume')
     parser.add_argument("--timesteps", type=int, default=20_000_000,
                         help="additional training samples in this invocation; default: 20 million")
     parser.add_argument(
@@ -1351,6 +1353,8 @@ def parse_args() -> argparse.Namespace:
     if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
             or args.replay_bank_dir is None):
         parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
+    if args.target_scratch_init and (args.warm_start is not None or not args.target_selection_course):
+        parser.error('--target-scratch-init requires the target selection course and forbids --warm-start')
     try:
         configure_action_workspace_default(args)
     except (ValueError, OSError, TypeError) as error:
@@ -1892,6 +1896,12 @@ def main() -> None:
     if args.warm_start is not None:
         from .target_node import warm_start_policy
         warm_start_record = warm_start_policy(model, args.warm_start)
+    if args.target_scratch_init:
+        from .scratch_initialization import record_scratch_initialization, validate_scratch_resume
+        if args.resume is None:
+            record_scratch_initialization(model)
+        else:
+            validate_scratch_resume(model)
     from .penalty_ramp import resolve_schedule, apply_progress
     from .target_defaults import checkpoint_configuration
     if args.penalty_ramp_reference_workers is not None and args.penalty_ramp_reference_workers < 1:
@@ -2352,6 +2362,8 @@ def main() -> None:
             reward_accounting_version=('ordinary_e7_'+selection_version(True, True, signed) if pregrasp else
                 'ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
             target_adaptation_protocol=None)
+    if args.target_scratch_init:
+        configuration['target_scratch_initialization'] = model.target_scratch_initialization
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
     )
