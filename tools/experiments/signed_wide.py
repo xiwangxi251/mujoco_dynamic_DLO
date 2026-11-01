@@ -191,7 +191,7 @@ def supervise(failure_probe=False):
                 verified=verify_model(read(cp)['checkpoint'])
                 assert verified['sha256']==read(cp)['sha256'] and verified['timesteps']<target
                 with zipfile.ZipFile(verified['checkpoint']) as z:
-                    m=json.loads(z.read('data'));assert m['target_selection_state']['version']=='target_selection_signed_wide_v1'
+                    m=json.loads(z.read('data'));assert m['target_selection_state']['version']=='target_selection_restored_wide_v1'
                 attempts+=1;status['recovery_attempts']+=1
                 status.update(last_recovery_action='Resume compatible completed PPO update',last_recovery_at=now())
                 output=Path(str(output)+'_resume'+str(attempts))

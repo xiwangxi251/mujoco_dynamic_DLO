@@ -53,12 +53,12 @@ PREGRASP_PROTOCOL['reward']['pregrasp_selection'] = dict(
     existing_reach_alignment='unchanged; no extra Euclidean distance reward')
 
 
-SIGNED_VERSION = 'target_selection_signed_wide_v1'
+SIGNED_VERSION = 'target_selection_restored_wide_v1'
 SELECTION_GAMMA = .995
 SIGNED_PROTOCOL = deepcopy(PREGRASP_PROTOCOL)
 SIGNED_PROTOCOL['version'] = SIGNED_VERSION
 SIGNED_PROTOCOL['reward'].update(
-    position_quality='3 if error<=2 else -min(1,(error-2)/20)',
+    position_quality='max(-1, 3*(1-max(error-2,0)/20))',
     settlement='first confirmed quality then signed changes in latest quality; release preserves ledger; net [-1,3]',
     pregrasp_selection=dict(
         projection='nearest current cable segment, fractional material index; no new observation',
@@ -83,7 +83,8 @@ def grasp_quality(error):
 
 
 def signed_grasp_quality(error):
-    return 3. if float(error) <= 2. else -min(1., (float(error)-2.)/20.)
+    """Use the original wide curve; signed refers only to delta settlement."""
+    return grasp_quality(error)
 
 
 class SignedGraspQuality:
