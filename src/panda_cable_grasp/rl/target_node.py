@@ -204,7 +204,7 @@ class TargetNodeTask:
 
 
 def warm_start_policy(destination, checkpoint: Path):
-    """Expand the existing 99-D MLP, keeping a fresh optimizer and schedules."""
+    """Expand the 99-D MLP with fresh optimizer/schedules and unit action std."""
     from stable_baselines3 import PPO
     from .evaluate import checkpoint_action_mode, checkpoint_interface_version
     from .environment import action_interface_version
@@ -227,6 +227,9 @@ def warm_start_policy(destination, checkpoint: Path):
     old, new = source.policy.state_dict(), destination.policy.state_dict()
     if old.keys() != new.keys():
         raise ValueError('warm-start policy state keys differ')
+    if old['log_std'].shape != destination.action_space.shape:
+        raise ValueError('warm-start requires one Gaussian log_std per action')
+    source_std = old['log_std'].exp().detach().cpu().tolist()
     expanded = {'mlp_extractor.policy_net.0.weight', 'mlp_extractor.value_net.0.weight'}
     for key in new:
         if key in expanded:
@@ -234,12 +237,26 @@ def warm_start_policy(destination, checkpoint: Path):
                 raise ValueError('unexpected first-layer shape: ' + key)
             new[key].zero_()
             new[key][:, :99] = old[key]
+        elif key == 'log_std':
+            # Fresh exploration amplitude, independent of the learned source
+            # noise. Network weights still transfer; checkpoint resumes do not
+            # call this warm-start function.
+            new[key] = old[key].new_zeros(old[key].shape)
         elif old[key].shape == new[key].shape:
             new[key] = old[key].clone()
         else:
             raise ValueError('incompatible warm-start parameter: ' + key)
     destination.policy.load_state_dict(new, strict=True)
+    actual_log_std = destination.policy.log_std.detach().cpu().numpy()
+    if not np.array_equal(actual_log_std, np.zeros(destination.action_space.shape)):
+        raise RuntimeError('warm-start action log_std was not reset to zero')
+    exploration = dict(version='reset_unit_std_v1', source_action_std=source_std,
+        initial_log_std=actual_log_std.tolist(),
+        initial_action_std=destination.policy.log_std.exp().detach().cpu().tolist(),
+        action_std_trainable=bool(destination.policy.log_std.requires_grad))
+    destination.target_warm_start_exploration = exploration
     return {'source': str(checkpoint.resolve()),
             'source_sha256': hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
             'source_timesteps': int(source.num_timesteps),
-            'optimizer_transferred': False, 'new_goal_columns': 'zero initialized'}
+            'optimizer_transferred': False, 'new_goal_columns': 'zero initialized',
+            'exploration': exploration}

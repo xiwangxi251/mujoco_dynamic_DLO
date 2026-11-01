@@ -14,7 +14,7 @@ settlement remains: first valid holding pays q, later valid holdings pay the
 change from the previous valid q, including negative worsening; release does not
 reset the ledger. The pregrasp discounted potential, other reward components,
 physics, observations, actions, curriculum and all training parameters are
-unchanged. In particular this patch does not change action-noise initialization.
+unchanged by the curve correction.
 
 The corrected scoring uses checkpoint/course version
 `target_selection_restored_wide_v1`; checkpoints with the previous narrow
@@ -28,3 +28,19 @@ models, reports and video source remain at their original commits. The older
 `target_signed_wide_20261101.md` describes that historical run, not this fix.
 No training, rollout, video or scheduled monitor is launched by this code fix.
 No integration into dev is included.
+
+## Follow-up: reset warm-start exploration, explicitly requested by the user
+
+Target-task warm starts now preserve the source network weights, expand the new
+goal-input columns with zeros, and initialize all five Gaussian `log_std`
+parameters to zero (`std=1`). The new optimizer stays fresh; `log_std` stays
+trainable. No changes are made to the learning rate, entropy coefficient, rewards,
+physics, action interface or curriculum by this follow-up.
+
+This reset occurs only in the 99-D ordinary-policy to 109-D target-policy
+`warm_start_policy` path. Normal checkpoint resumes retain their learned std.
+The actual source std and actual reset log_std/std are included in the returned
+warm-start receipt and in saved model attribute `target_warm_start_exploration`
+with version `reset_unit_std_v1`. Launcher receipts describe deterministic action
+equality explicitly, since the stochastic distribution now deliberately differs.
+This is still a code correction only; no training is authorized or launched here.

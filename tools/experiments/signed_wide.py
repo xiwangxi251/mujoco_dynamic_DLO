@@ -80,7 +80,7 @@ def prepare():
     source=PPO.load(OLD/'ordinary_model.zip',device='cpu',custom_objects=dict(learning_rate=0.,lr_schedule=lambda _:0.,clip_range=.2))
     np.testing.assert_array_equal(model.predict(sample,deterministic=True)[0],source.predict(sample[:99],deterministic=True)[0])
     model.save(RUN/'inputs/initial_target_model.zip')
-    save(RUN/'inputs/warm_start_identity.json',dict(identity,initial_policy_exact_match=True,simulation_steps=0))
+    save(RUN/'inputs/warm_start_identity.json',dict(identity,initial_deterministic_action_exact_match=True,simulation_steps=0))
 
 def training_command(output,target,checkpoint=None,smoke=False):
     steps=0
