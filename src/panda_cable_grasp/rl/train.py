@@ -177,7 +177,18 @@ def resolve_global_schedule(args, saved, starting_timesteps):
             learning_rate_initial=args.learning_rate_initial, learning_rate_final=args.learning_rate_final,
             entropy_coef_initial=args.entropy_coef_initial, entropy_coef_final=args.entropy_coef_final)
     else:return None
-    if starting_timesteps + args.timesteps > result['total_timesteps']:
+    continuation_total = getattr(args, 'continuation_total_timesteps', 0)
+    if continuation_total:
+        if not saved or not getattr(args, 'resume', None):
+            raise ValueError('Continuation budget requires a resumed global schedule')
+        if continuation_total < max(starting_timesteps, result['total_timesteps']):
+            raise ValueError('Continuation budget cannot shorten the saved horizon or progress')
+        if result.get('continuation_total_timesteps', continuation_total) != continuation_total:
+            raise ValueError('Continuation budget differs from checkpoint')
+        result['continuation_total_timesteps'] = continuation_total
+    elif result.get('continuation_total_timesteps'):
+        raise ValueError('Resumed continuation requires its explicit total budget')
+    if starting_timesteps + args.timesteps > (continuation_total or result['total_timesteps']):
         raise ValueError('Requested sample budget exceeds global schedule horizon')
     return result
 
@@ -1313,6 +1324,8 @@ def parse_args() -> argparse.Namespace:
                         help='Per-scene promotion thresholds; fast uses 40/50/40%% and one complete window')
     parser.add_argument('--schedule-total-timesteps', type=int, default=0,
                         help='Global schedule horizon; preserved in checkpoint across continuations')
+    parser.add_argument('--continuation-total-timesteps', type=int, default=0,
+                        help='Explicit resumed cumulative budget beyond the unchanged schedule; hold final values after its horizon')
     action_workspace_group = parser.add_mutually_exclusive_group()
     action_workspace_group.add_argument(
         '--action-workspace', type=Path,
