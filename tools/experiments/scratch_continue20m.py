@@ -238,6 +238,5 @@ def supervise(failure_probe=False):
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--failure-probe',action='store_true')
     args=parser.parse_args();os.environ.update(environment());sys.path.insert(0,str(SOURCE/'src'))
-    if args.prepare:prepare()
-    else:supervise(args.failure_probe)
+    supervise(args.failure_probe)
 
