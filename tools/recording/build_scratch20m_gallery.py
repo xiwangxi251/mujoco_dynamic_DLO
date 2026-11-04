@@ -50,7 +50,7 @@ html = r'''<!doctype html>
 const E=window.E=__DATA__, $=id=>document.getElementById(id), vids=[$('global'),$('wrist')];let current=E[0],scrubbing=false,resumeAfterSeek=false,raf=0,seekGeneration=0;
 const outcome=e=>`${e.task_success?'成功':'失败'} · ${e.first_grasp===null?'未抓到':(e.first_correct?'首次抓对':'首次抓错')}`;
 E.forEach((e,i)=>{let o=document.createElement('option');o.value=i;o.textContent=`${e.scene.includes('midshape')?'复杂静态':'简单静态'} · ${e.seed} · ${outcome(e)} · 目标 ${e.goal_node}`;$('episode').append(o)});
-$('summary').innerHTML=`<span class="pill">检查点 ${E[0].checkpoint_steps.toLocaleString()} 步</span><span class="pill">课程阶段 ${E[0].stage}</span><span class="pill">简单静态9回合 / 复杂静态6回合</span><span class="pill">首次抓对 ${E.filter(e=>e.first_correct).length}/${E.length}</span><span class="pill">完整成功 ${E.filter(e=>e.task_success).length}/${E.length}</span><span class="pill">最长回合 ${Math.max(...E.map(e=>e.steps))} 步</span>`;
+$('summary').innerHTML=`<span class="pill">检查点 ${E[0].checkpoint_steps.toLocaleString()} 步</span><span class="pill">简单静态9回合 / 复杂静态6回合</span><span class="pill">首次抓对 ${E.filter(e=>e.first_correct).length}/${E.length}</span><span class="pill">完整成功 ${E.filter(e=>e.task_success).length}/${E.length}</span><span class="pill">最长回合 ${Math.max(...E.map(e=>e.steps))} 步</span>`;
 function active(){let v=$('view').value;return vids.filter(x=>v==='both'||x.id===v)}
 function showControls(){vids.forEach(v=>v.controls=!scrubbing&&(v.paused||v.ended))}
 function markerClass(ok){return ok?'success':'failure'}
