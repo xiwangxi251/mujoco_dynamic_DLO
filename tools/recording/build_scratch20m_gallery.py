@@ -45,7 +45,7 @@ html = r'''<!doctype html>
 <h2>所选回合的奖励曲线</h2><div class="bar"><label for="reward-mode">显示 <select id="reward-mode"><option value="cumulative" selected>累计奖励</option><option value="step">单步奖励</option></select></label><span id="reward-description" class="sub">当前回合内逐步累加的奖励</span><span class="sub">一次只显示一种奖励；竖线随视频播放</span></div><canvas id="plot" aria-label="当前回合累计奖励曲线"></canvas>
 <p id="detail" class="sub"></p></section>
 <div class="table-wrap"><table><thead><tr><th>seed</th><th>场景</th><th>目标节点</th><th>结果／首次抓取</th><th>承载抬升</th><th>曾抓住</th><th>确认夹持</th><th>episode return</th><th>步数</th><th>记录</th></tr></thead><tbody id="rows"></tbody></table></div>
-<p class="sub">原生 MuJoCo 命名相机，逐个实际物理状态渲染为 1280×960、50 fps，无插帧或拉伸；H.264 CRF16，12 帧 GOP、无 B 帧。逐步奖励取自这15个回合 的实际 env.step 返回值，累计曲线为其精确前缀和。<a href="recording_plan.json">检查点与场景来源</a> · <a href="episodes.json">回合详情</a> · <a href="gallery_data.json">曲线数据</a></p>
+<p class="sub">视频规格：1280×960、50 fps。逐步奖励来自当前回合，累计奖励为这些逐步奖励的前缀和。<a href="recording_plan.json">检查点与场景来源</a> · <a href="episodes.json">回合详情</a> · <a href="gallery_data.json">曲线数据</a></p>
 </main><script>
 const E=window.E=__DATA__, $=id=>document.getElementById(id), vids=[$('global'),$('wrist')];let current=E[0],scrubbing=false,resumeAfterSeek=false,raf=0,seekGeneration=0;
 const outcome=e=>`${e.task_success?'成功':'失败'} · ${e.first_grasp===null?'未抓到':(e.first_correct?'首次抓对':'首次抓错')}`;
