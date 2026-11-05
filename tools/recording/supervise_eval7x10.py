@@ -15,6 +15,7 @@ MODE = sys.argv[1] if len(sys.argv) > 1 else 'formal'
 OUT = BASE if MODE == 'formal' else BASE/MODE
 OUT.mkdir(parents=True, exist_ok=True)
 PLANNED = 2 if MODE == 'smoke' else 70
+RESUME_RENDER='--resume-render' in sys.argv
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -32,11 +33,19 @@ state=dict(run_id=BASE.name, mode=MODE, status='starting', stage='setup',
            started_at=now(), heartbeat_at=now(), source_updated_at=now(), last_progress_at=now(),
            completed=0, planned=PLANNED, heartbeat_timeout_seconds=120,
            progress_timeout_seconds=1200, recovery_attempts=0, recovery_limit=2,
-           error=None, exit_code=None, record_workers=2 if MODE=='smoke' else 6,
-           render_workers=2 if MODE=='smoke' else 4, render_gpus=[3,5])
+           error=None, exit_code=None, record_workers=2 if MODE=='smoke' else 10,
+           render_workers=2 if MODE=='smoke' else 6, render_gpus=[3,5])
 child=None
 try:
-    with (OUT/'launch.lock').open('x') as f:
+    if RESUME_RENDER:
+        old=json.loads((OUT/'supervisor_status.json').read_text());assert old['status']=='failed' and old['stage']=='render'
+        for key in ('supervisor','child'):
+            p=Path('/proc',str(old[key+'_pid']),'stat')
+            assert not p.exists() or p.read_text().rsplit(')',1)[1].split()[0]=='Z'
+        (OUT/'render_failure_preserved.json').write_text(json.dumps(old,indent=2))
+        state.update(recovery_attempts=old.get('recovery_attempts',0)+1,last_recovery_action='Repair spawn-time GPU selection and resume saved-state rendering',last_recovery_at=now())
+        assert state['recovery_attempts']<=state['recovery_limit']
+    with (OUT/('render_recovery1.lock' if RESUME_RENDER else 'launch.lock')).open('x') as f:
         f.write(str(os.getpid()))
     save(state)
     env=dict(os.environ, VIDEO_RUN_OUT=str(OUT), PYTHONPYCACHEPREFIX=str(OUT/'cache'),
@@ -48,6 +57,7 @@ try:
     stages=[('failure_probe',[sys.executable,'-c','raise RuntimeError("intentional eval-video failure probe")'])] if MODE=='failure_probe' else [
         ('evaluation',[sys.executable,str(SOURCE/'tools/recording/record_eval7x10.py')]),
         ('render',[sys.executable,str(SOURCE/'tools/recording/render_eval7x10.py')])]
+    if RESUME_RENDER:stages=stages[-1:]
     began=time.monotonic()
     for stage,command in stages:
         state.update(stage=stage,status='starting',completed=0,last_progress_at=now())
@@ -87,6 +97,7 @@ try:
             raise RuntimeError(stage+' exited '+str(child.returncode)+': '+
                                (OUT/(stage+'.stderr.log')).read_text()[-5000:])
         if stage=='evaluation':
+            state['evaluation_finished_at']=now()
             episodes=json.loads((OUT/'episodes.json').read_text())
             assert len(episodes)==PLANNED
             assert all(e['checkpoint_steps']==20000000 for e in episodes)
@@ -99,7 +110,7 @@ try:
     if MODE=='formal':
         assert len(scenes)==7 and all(len(v)==10 for v in scenes.values())
     report=dict(run_id=BASE.name,checkpoint_steps=20000000,episodes=len(episodes),videos=2*len(episodes),
-                finished_at=now(),scenes={n:dict(episodes=len(v),successes=sum(e['task_success'] for e in v),
+                finished_at=now(),evaluation_finished_at=state.get('evaluation_finished_at'),scenes={n:dict(episodes=len(v),successes=sum(e['task_success'] for e in v),
                 success_percent=100*sum(e['task_success'] for e in v)/len(v),
                 first_correct=sum(e['first_correct'] for e in v),missing=sum(e['first_grasp'] is None for e in v))
                 for n,v in scenes.items()})

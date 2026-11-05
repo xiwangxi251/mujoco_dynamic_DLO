@@ -3,8 +3,6 @@ import os
 os.environ.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',MUJOCO_GL='egl',PYOPENGL_PLATFORM='egl')
 import concurrent.futures
 import multiprocessing
-if multiprocessing.current_process().name!='MainProcess':
- os.environ['MUJOCO_EGL_DEVICE_ID']=str((3,5)[(multiprocessing.current_process()._identity[0]-1)%2])
 import hashlib
 import json
 import math
@@ -35,6 +33,8 @@ def boundary(model,table,workspace):
    for angle in (angles[0],angles[-1]):lines.append(np.array([[center[0]+radius*np.cos(angle),center[1]+radius*np.sin(angle),top+z0],[center[0]+radius*np.cos(angle),center[1]+radius*np.sin(angle),top+z1]]))
  return lines
 def render(meta):
+ identity=multiprocessing.current_process()._identity
+ os.environ['MUJOCO_EGL_DEVICE_ID']=str((3,5)[(identity[0]-1)%2 if identity else 0])
  folder=OUT/meta['directory']
  assert not (folder/'render_verification.json').exists(),'Do not re-render completed cases blindly'
  trace=read(folder/'trace.json');pack=np.load(folder/'trajectory.npz');states=pack['states'];times=pack['frame_times'];ids=pack['cable_ids'].astype(int);hand=int(pack['hand_id']);offset=pack['grasp_center_local'];spec=mujoco.mjtState(int(pack['state_spec']))
