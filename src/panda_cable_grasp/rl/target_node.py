@@ -31,6 +31,7 @@ class TargetNodeTask:
         self.wrong_penalty = 0.0
         self.fixed_index = None
         self.first_grasp_index = None
+        self.first_grasp_indices = ()
         self.first_grasp_correct = None
         self.first_position_reward_paid = False
         self.first_grasp_outside_reward_range = False
@@ -61,14 +62,27 @@ class TargetNodeTask:
         self.wrong_count = 0
         self.wrong_penalty = 0.0
         self.first_grasp_index = self.first_grasp_correct = None
+        self.first_grasp_indices = ()
         self.first_position_reward_paid = self.first_grasp_outside_reward_range = False
         self.previous_wrong = False
 
     def actual_index(self):
+        indices = self.actual_indices()
+        if indices:
+            return min(indices, key=lambda index: (abs(index - self.index), index))
+        if self.base._material_grasp_states is not None:
+            return None
         state = self.base.grasp_state
         return None if state is None else self.base.cable_index[state.body_id]
 
+    def actual_indices(self):
+        return tuple(sorted(self.base.cable_index[body]
+                            for body in self.base.confirmed_grasp_body_ids()))
+
     def matches(self):
+        if self.base._material_grasp_states is not None:
+            return any(abs(index - self.index) <= self.wrapper.rl_config.target_node_tolerance
+                       for index in self.actual_indices())
         actual = self.actual_index()
         return (actual is not None and
                 abs(actual - self.index) <= self.wrapper.rl_config.target_node_tolerance)
@@ -76,7 +90,10 @@ class TargetNodeTask:
     def qualify(self, physical_qualification):
         # Called once at each physics substep. Any-node success is measured in
         # parallel, while the base timer receives the continuous goal predicate.
-        if self.first_grasp_index is None and self.base.grasp_confirmed:
+        confirmed = (bool(self.actual_indices()) if getattr(self.base, '_material_grasp_states', None) is not None
+                     else self.base.grasp_confirmed)
+        if self.first_grasp_index is None and confirmed:
+            self.first_grasp_indices = self.actual_indices()
             self.first_grasp_index = self.actual_index()
             self.first_grasp_correct = bool(self.matches())
             if self.wrapper.rl_config.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
@@ -160,6 +177,7 @@ class TargetNodeTask:
         actual = self.actual_index()
         if self.first_grasp_index is None and pinched and actual is not None:
             # Also supports reward-sequence tests without a physics substep.
+            self.first_grasp_indices = self.actual_indices()
             self.first_grasp_index = actual
             self.first_grasp_correct = bool(self.matches())
         first_event = self.first_grasp_index is not None and not self.first_position_reward_paid
@@ -195,8 +213,11 @@ class TargetNodeTask:
             'goal_material_u': self.index / (len(self.base.cable_ids) - 1),
             'goal_node_tolerance': self.wrapper.rl_config.target_node_tolerance,
             'actual_grasp_node_index': actual,
+            'actual_grasp_node_indices': list(self.actual_indices()),
+            'first_grasp_node_indices': list(self.first_grasp_indices),
+            'target_grasp_scoring_version': 'any_confirmed_strand_v1',
             'goal_node_error': None if actual is None else abs(actual - self.index),
-            'goal_match': bool(self.base.grasp_confirmed and self.matches()),
+            'goal_match': bool(self.actual_indices() and self.matches()),
             'goal_success': bool(self.base.ever_success),
             'any_node_success': bool(self.any_success),
             'wrong_target_grasp_count': self.wrong_count,

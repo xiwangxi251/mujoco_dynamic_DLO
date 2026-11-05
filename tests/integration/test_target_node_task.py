@@ -99,6 +99,7 @@ class TargetNodeTests(unittest.TestCase):
         self.state(35)
         with patch.object(base, '_success_qualification', return_value=True), \
              patch.object(base, '_update_physical_grasp_state'), \
+             patch.object(base, '_update_material_grasp_states'), \
              patch.object(base, '_update_rigid_motion_suspension_state'):
             for _ in range(41):
                 base.step(base.ready_ctrl.copy())

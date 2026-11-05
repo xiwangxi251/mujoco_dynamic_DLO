@@ -16,7 +16,8 @@ from ..scenarios.registry import get_scenario, MotionType
 
 PROFILE = 'session_target_e7_v1'
 VERSION = 'target_e7_short_adaptation_v1'
-PROTOCOL = dict(version=VERSION, success='ordinary lift geometry AND confirmed target +/-2 for 0.8s',
+PROTOCOL = dict(version=VERSION, success='ordinary lift geometry AND any independently confirmed strand at target +/-2 for 0.8s',
+    target_grasp_scoring_version='any_confirmed_strand_v1',
     target_sampling='static initial XY sector uniform; dynamic all material uniform',
     hidden_reset_steps=0, minimum_static_steps=200_000, minimum_dynamic_steps=500_000,
     static_gate=dict(episodes=100, success=.4, loaded=.5, secured=.4),
@@ -69,10 +70,7 @@ class Enhanced7Target(TargetNodeTask):
         self.any_qualified_success = False
 
     def material_holding(self):
-        state = self.base.grasp_state
-        return bool(state is not None and self.base.grasp_confirmed
-            and np.linalg.norm(self.base.data.xpos[state.body_id]
-                               - self.wrapper._grasp_center_position()) <= self.base.config.max_pad_distance)
+        return bool(self.actual_indices())
 
     def reward_holding(self):
         return self.material_holding() and self.matches()
