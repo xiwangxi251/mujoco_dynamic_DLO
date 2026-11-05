@@ -26,7 +26,16 @@ for episode in episodes:
 
 data = json.dumps(gallery, ensure_ascii=False, separators=(',', ':'))
 plan=json.loads((OUT/'recording_input.json').read_text(encoding='utf8'))
-catalog=json.dumps(plan['scene_catalog'],ensure_ascii=False,separators=(',',':'))
+scene_labels = {
+    'dev_static_x075_fixed080_collision_v1': '静态',
+    'dev_static_midshape_v1_x075_fixed080_collision_v1': '复杂静态',
+    'dev_rigid_l1_nominal_x075_fixed080_collision_v1': '整体运动 L1',
+    'dev_rigid_l1_midshape_v1_x075_fixed080_collision_v1': '复杂形状整体运动 L1',
+    'dev_rigid_replay_shape_nominal_x075_fixed080_collision_v1': '普通形状整体回放',
+    'dev_shape_nominal_current_x075_fixed080_collision_v1': '持续形变',
+    'dev_combined_l1_nominal_x075_fixed080_collision_v1': '整体运动＋形变',
+}
+catalog=json.dumps([dict(s, label=scene_labels[s['name']]) for s in plan['scene_catalog']],ensure_ascii=False,separators=(',',':'))
 import datetime as dt
 report=json.loads((OUT/'summary.json').read_text(encoding='utf8'))
 finished=dt.datetime.fromisoformat((report.get('evaluation_finished_at') or report['finished_at'])).astimezone(dt.timezone(dt.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
@@ -42,7 +51,7 @@ html = r'''<!doctype html>
 <p>七个场景各测试10回合，共70回合、140段全局／腕部双视角视频。</p>
 <p>使用2000万步检查点；动态场景难度1.0，每回合最长15秒，目标材料节点在回合开始时抽取并固定。原生1280×960、50fps，青色为当前辅助动作工作区，橙色为指定材料节点，绿色为±2邻域，粉色为实际夹持节点。下方曲线来自本回合真实逐步奖励。</p>
 <p class="sub">测试完成时间：__FINISHED__（香港时间）。每场景固定种子20260820–20260829。</p><div class="meta" id="summary"></div>
-<div class="table-wrap"><table><thead><tr><th>初始形状</th><th>整体运动</th><th>自主形变</th><th>完整成功</th><th>首次抓对</th></tr></thead><tbody id="scene-results"></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>场景</th><th>完整成功</th><th>首次抓对</th></tr></thead><tbody id="scene-results"></tbody></table></div>
 <section id="viewer">
 <div class="bar"><label>场景 <select id="scene"></select></label><label>回合 <select id="episode"></select></label><label>视角 <select id="view"><option value="both">全局 + 腕部</option><option value="global">仅全局</option><option value="wrist">仅腕部</option></select></label><button id="expand">大画面</button></div>
 <div class="players"><div class="panel" id="global-panel"><div class="head"><b>全局相机</b><span id="global-outcome"></span></div><video id="global" class="video" controls preload="auto" playsinline></video></div><div class="panel" id="wrist-panel"><div class="head"><b>腕部相机</b><span id="wrist-outcome"></span></div><video id="wrist" class="video" controls preload="auto" playsinline></video></div></div>
@@ -61,7 +70,7 @@ function refreshEpisodes(){let scene=$('scene').value;$('episode').innerHTML='';
 refreshEpisodes();
 $('scene').onchange=()=>{refreshEpisodes();loadEpisode()};
 $('summary').innerHTML=`<span class="pill">检查点 ${E[0].checkpoint_steps.toLocaleString()} 步</span><span class="pill">7场景 × 10回合</span><span class="pill">首次抓对 ${E.filter(e=>e.first_correct).length}/${E.length}</span><span class="pill">完整成功 ${E.filter(e=>e.task_success).length}/${E.length}</span>`;
-$('scene-results').innerHTML=SCENES.map(s=>{let es=E.filter(e=>e.scene===s.name);return `<tr><td>${s.initial_shape}</td><td>${s.whole_motion}</td><td>${s.shape_change}</td><td>${es.filter(e=>e.task_success).length}/${es.length}（${(100*es.filter(e=>e.task_success).length/es.length).toFixed(0)}%）</td><td>${es.filter(e=>e.first_correct).length}/${es.length}</td></tr>`}).join('');
+$('scene-results').innerHTML=SCENES.map(s=>{let es=E.filter(e=>e.scene===s.name);return `<tr><td>${s.label}</td><td>${es.filter(e=>e.task_success).length}/${es.length}（${(100*es.filter(e=>e.task_success).length/es.length).toFixed(0)}%）</td><td>${es.filter(e=>e.first_correct).length}/${es.length}</td></tr>`}).join('');
 function active(){let v=$('view').value;return vids.filter(x=>v==='both'||x.id===v)}
 function showControls(){vids.forEach(v=>v.controls=!scrubbing&&(v.paused||v.ended))}
 function markerClass(ok){return ok?'success':'failure'}
@@ -69,7 +78,7 @@ function loadEpisode(){seekGeneration++;pendingSeek=null;seekActive=false;if(see
  vids.forEach(v=>{v.src=`${current.directory}/${v.id}_annotated.mp4`;v.poster=`${current.directory}/${v.id}_annotated_poster.png`;v.playbackRate=Number($('rate').value);v.load()});
  for(const id of ['global-outcome','wrist-outcome']){$(id).textContent=outcome(current);$(id).className=markerClass(current.task_success)}
  $('detail').textContent=`首次抓点 ${current.first_grasp===null?"未抓住":current.first_grasp}；首次节点误差 ${current.first_grasp_error??'—'}，本回合最佳节点误差 ${current.best_grasp_error??'—'}；目标 ${current.goal_node} ±${current.goal_tolerance}；实际抓取节点 ${current.actual_grasp_nodes.length?current.actual_grasp_nodes.join(', '):'无'}；TCP 到目标最近 ${Number(current.min_goal_distance*1000).toFixed(1)} mm；episode return ${Number(current.episode_return).toFixed(5)}。`;
- $('rows').innerHTML=E.filter(e=>e.scene===$('scene').value).map(e=>`<tr><td>${e.seed}</td><td>${e.scene}</td><td>${e.goal_node} ±${e.goal_tolerance}</td><td class="${markerClass(e.task_success)}">${outcome(e)}</td><td>${e.loaded_lift?'是':'否'}</td><td>${e.ever_grasped?'是':'否'}</td><td>${e.ever_confirmed?'是':'否'}</td><td>${Number(e.episode_return).toFixed(4)}</td><td>${e.steps}</td><td><a href="${e.directory}/result.json">结果</a> · <a href="${e.directory}/trace.json">时序</a></td></tr>`).join('');
+ $('rows').innerHTML=E.filter(e=>e.scene===$('scene').value).map(e=>`<tr><td>${e.seed}</td><td>${SCENES.find(s=>s.name===e.scene).label}</td><td>${e.goal_node} ±${e.goal_tolerance}</td><td class="${markerClass(e.task_success)}">${outcome(e)}</td><td>${e.loaded_lift?'是':'否'}</td><td>${e.ever_grasped?'是':'否'}</td><td>${e.ever_confirmed?'是':'否'}</td><td>${Number(e.episode_return).toFixed(4)}</td><td>${e.steps}</td><td><a href="${e.directory}/result.json">结果</a> · <a href="${e.directory}/trace.json">时序</a></td></tr>`).join('');
  $('seek').value=0;$('seek').max=current.duration+.02;$('clock').textContent='0.00 s';updateReference(0);showControls();drawChart(0)}
 function outcomeLabel(){return `${current.first_grasp===null?'未抓到':(current.first_correct?'首次抓对':'首次抓错')}`}
 function updateReference(t){$('reference').textContent=`targetnode_e7_scratch20m_eval7x10_20261105 | ${current.scene} | seed ${current.seed} | goal ${current.goal_node} | t=${Number(t).toFixed(2)}s`}
