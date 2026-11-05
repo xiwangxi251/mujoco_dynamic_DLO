@@ -18,7 +18,7 @@ scp=['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10','-P','60022']
 def write(name,value):
     path=root/name;tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf8');tmp.replace(path)
 def now():return dt.datetime.now(dt.timezone.utc).isoformat()
-state=dict(status='running',started_at=now(),pid=os.getpid(),error=None,source_status=None,url='http://127.0.0.1:8826/')
+state=dict(status='running',started_at=now(),pid=os.getpid(),error=None,source_status=None,url=os.environ.get('NIGHT_URL','http://127.0.0.1:8826/'))
 try:
     while True:
         state['heartbeat_at']=now()
