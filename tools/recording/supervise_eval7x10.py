@@ -35,6 +35,7 @@ state=dict(run_id=BASE.name, mode=MODE, status='starting', stage='setup',
            progress_timeout_seconds=1200, recovery_attempts=0, recovery_limit=2,
            error=None, exit_code=None, record_workers=2 if MODE=='smoke' else 10,
            render_workers=2 if MODE=='smoke' else 6, render_gpus=[3,5])
+state['overall_deadline_at']=(dt.datetime.fromisoformat(state['started_at'])+dt.timedelta(hours=4)).isoformat()
 child=None
 try:
     if RESUME_RENDER:
@@ -42,10 +43,11 @@ try:
         for key in ('supervisor','child'):
             p=Path('/proc',str(old[key+'_pid']),'stat')
             assert not p.exists() or p.read_text().rsplit(')',1)[1].split()[0]=='Z'
-        (OUT/'render_failure_preserved.json').write_text(json.dumps(old,indent=2))
-        state.update(evaluation_finished_at=old.get('evaluation_finished_at'),recovery_attempts=old.get('recovery_attempts',0)+1,last_recovery_action='Repair spawn-time GPU selection and resume saved-state rendering',last_recovery_at=now())
+        (OUT/('render_failure_attempt'+str(old.get('recovery_attempts',0))+'.json')).write_text(json.dumps(old,indent=2))
+        state['overall_deadline_at']=old.get('overall_deadline_at') or (dt.datetime.fromisoformat(old['started_at'])+dt.timedelta(hours=4)).isoformat()
+        state.update(evaluation_finished_at=old.get('evaluation_finished_at'),recovery_attempts=old.get('recovery_attempts',0)+1,last_recovery_action='Resume verified saved-state rendering using repaired renderer; preserve completed encodings',last_recovery_at=now())
         assert state['recovery_attempts']<=state['recovery_limit']
-    with (OUT/('render_recovery1.lock' if RESUME_RENDER else 'launch.lock')).open('x') as f:
+    with (OUT/(('render_recovery'+str(state['recovery_attempts'])+'.lock') if RESUME_RENDER else 'launch.lock')).open('x') as f:
         f.write(str(os.getpid()))
     save(state)
     env=dict(os.environ, VIDEO_RUN_OUT=str(OUT), PYTHONPYCACHEPREFIX=str(OUT/'cache'),
@@ -89,7 +91,7 @@ try:
                                                  '--format=csv,noheader'],capture_output=True,text=True).stdout
                     last_resource=time.monotonic()
                 save(state)
-                if time.monotonic()-began>14400 or time.monotonic()-last_progress>1200:
+                if dt.datetime.now(dt.timezone.utc)>=dt.datetime.fromisoformat(state['overall_deadline_at']) or time.monotonic()-last_progress>1200:
                     os.killpg(child.pid,signal.SIGTERM);child.wait(timeout=30)
                     raise RuntimeError('Own evaluation stage exceeded its wall/progress budget; partial outputs preserved')
                 time.sleep(5)
