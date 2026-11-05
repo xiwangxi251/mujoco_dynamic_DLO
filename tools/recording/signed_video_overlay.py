@@ -1,4 +1,5 @@
 import math
+import os
 import numpy as np
 import mujoco
 from PIL import Image,ImageDraw,ImageFont
@@ -8,7 +9,7 @@ def project(points,m,d,camera):
  return np.column_stack((640+f*a[:,0]/np.maximum(z,1e-9),480-f*a[:,1]/np.maximum(z,1e-9))),z
 
 def annotate(rgb,m,d,camera,row,meta,cable_ids,lines):
- im=Image.fromarray(rgb);draw=ImageDraw.Draw(im,'RGBA');f=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',18)
+ im=Image.fromarray(rgb);draw=ImageDraw.Draw(im,'RGBA');f=ImageFont.truetype(os.environ.get('VIDEO_FONT_FILE','C:/Windows/Fonts/msyh.ttc'),18)
  draw.rectangle((8,8,1272,99),fill=(8,19,31,225));draw.text((18,13),f"PPO {meta['checkpoint_steps']:,}步 | seed {meta['seed']} | t={row['t']:.2f}s | {camera}",font=f,fill='white')
  error='—' if row['grasp_node'] is None else str(abs(row['grasp_node']-meta['goal_node']))
  draw.text((18,43),f"目标 {meta['goal_node']} ±2 | 实际 {row['grasp_node']} | 节点差 {error} | 确认 {row['grasp_confirmed']} | 爪令 {'闭' if row['gripper_closed'] else '张'} | Σr {row['cumulative_reward']:.2f}",font=f,fill=(220,240,255,255))
