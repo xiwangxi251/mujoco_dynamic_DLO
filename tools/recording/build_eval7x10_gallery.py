@@ -22,7 +22,7 @@ for episode in episodes:
             'first_grasp', 'first_correct', 'first_grasp_error', 'best_grasp_error', 'checkpoint_steps', 'ever_confirmed', 'ever_goal_match', 'actual_grasp_nodes',
             'max_success_hold', 'min_goal_distance', 'projection_steps',
         )
-    } | {'directory':episode['directory'],'step_rewards': rewards, 'cumulative_rewards': cumulative})
+    } | {'directory':episode['directory'],'step_rewards': rewards, 'cumulative_rewards': cumulative, 'step_times':[float(row['t']) for row in rows]})
 
 data = json.dumps(gallery, ensure_ascii=False, separators=(',', ':'))
 plan=json.loads((OUT/'recording_input.json').read_text(encoding='utf8'))
@@ -96,7 +96,7 @@ function drawChart(time){
  x.strokeStyle=color;x.lineWidth=2;x.beginPath();if(cumulative)x.moveTo(xx(0),yy(0));
  series.forEach((v,i)=>{let px=xx(i+1),py=yy(v);if(i===0&&!cumulative)x.moveTo(px,py);else x.lineTo(px,py)});x.stroke();
  x.fillStyle=color;x.fillText(label,L,T-9);x.fillStyle='#aac0d8';x.fillText('0',L-2,h-13);x.fillText(String(n),R-22,h-13);x.fillText('环境步（50 Hz）',w/2-48,h-8);
- let step=Math.max(0,Math.min(n,Math.floor(time*50+1e-7))),value=step===0?0:series[step-1],px=xx(step);
+ let lowStep=0,highStep=current.step_times.length;while(lowStep<highStep){let mid=Math.floor((lowStep+highStep)/2);if(current.step_times[mid]<=time+1e-6)lowStep=mid+1;else highStep=mid;}let step=lowStep,value=step===0?0:series[step-1],px=xx(step);
  x.strokeStyle='#f0f6ff';x.lineWidth=1;x.setLineDash([5,4]);x.beginPath();x.moveTo(px,T);x.lineTo(px,B);x.stroke();x.setLineDash([]);x.fillStyle='#f0f6ff';x.fillText(`step ${step} · ${label}=${Number(value).toFixed(3)}`,Math.min(Math.max(px+8,L+4),R-235),T+14)
 }
 $('reward-mode').onchange=()=>drawChart(active()[0]?.currentTime||0);

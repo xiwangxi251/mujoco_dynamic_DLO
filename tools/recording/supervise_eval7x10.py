@@ -43,7 +43,7 @@ try:
             p=Path('/proc',str(old[key+'_pid']),'stat')
             assert not p.exists() or p.read_text().rsplit(')',1)[1].split()[0]=='Z'
         (OUT/'render_failure_preserved.json').write_text(json.dumps(old,indent=2))
-        state.update(recovery_attempts=old.get('recovery_attempts',0)+1,last_recovery_action='Repair spawn-time GPU selection and resume saved-state rendering',last_recovery_at=now())
+        state.update(evaluation_finished_at=old.get('evaluation_finished_at'),recovery_attempts=old.get('recovery_attempts',0)+1,last_recovery_action='Repair spawn-time GPU selection and resume saved-state rendering',last_recovery_at=now())
         assert state['recovery_attempts']<=state['recovery_limit']
     with (OUT/('render_recovery1.lock' if RESUME_RENDER else 'launch.lock')).open('x') as f:
         f.write(str(os.getpid()))

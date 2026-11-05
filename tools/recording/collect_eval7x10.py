@@ -17,6 +17,7 @@ OUT=ROOT/'outputs/targetnode_e7_scratch20m_eval7x10_20261105'
 TOOLS=ROOT/'worktrees/targetnode-scratch20m-eval7x10-20261105/tools/recording'
 REMOTE='/data1/hxai/mujoco/outputs/'+OUT.name
 FAIL='--fail-probe' in sys.argv
+RESUME='--resume' in sys.argv
 STATUS=OUT/('local_failure_status.json' if FAIL else 'local_pipeline_status.json')
 FLAGS=subprocess.CREATE_NO_WINDOW
 
@@ -67,7 +68,13 @@ def run_child(command,stage,timeout=1800):
             raise RuntimeError(stage+' exited '+str(child.returncode)+': '+(OUT/(stage+'.stderr.log')).read_text(errors='replace')[-4000:])
 
 try:
-    with (OUT/('local_failure.lock' if FAIL else 'local_delivery.lock')).open('x') as f:
+    if RESUME:
+        old=json.loads(STATUS.read_text(encoding='utf8'));assert old['status']=='failed'
+        try:assert psutil.Process(old['supervisor_pid']).create_time()!=old['supervisor_birth']
+        except psutil.NoSuchProcess:pass
+        write(OUT/'local_failure_preserved.json',old);state['recovery_attempts']=old.get('recovery_attempts',0)+1
+        assert state['recovery_attempts']<=state['recovery_limit']
+    with (OUT/('local_failure.lock' if FAIL else ('local_resume1.lock' if RESUME else 'local_delivery.lock'))).open('x') as f:
         f.write(str(os.getpid()))
     save()
     if FAIL:

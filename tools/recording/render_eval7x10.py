@@ -39,7 +39,13 @@ def render(meta):
  assert not (folder/'render_verification.json').exists(),'Do not re-render completed cases blindly'
  trace=read(folder/'trace.json');pack=np.load(folder/'trajectory.npz');states=pack['states'];times=pack['frame_times'];ids=pack['cable_ids'].astype(int);hand=int(pack['hand_id']);offset=pack['grasp_center_local'];spec=mujoco.mjtState(int(pack['state_spec']))
  assert len(states)==len(trace)==meta['frames'] and len(states)==meta['steps']+1
- assert np.max(np.abs(times-np.arange(len(states))*.02))<1e-8
+ assert np.max(np.abs(times[:-1]-np.arange(len(states)-1)*.02))<1e-8
+ assert 0.<times[-1]-times[-2]<=.02000001
+ terminal_partial=abs(times[-1]-(len(states)-1)*.02)>1e-8
+ timing=[]
+ if terminal_partial:
+  vf=f'settb=expr=1/500,setpts=if(eq(N\\,{len(states)-1})\\,{int(round(times[-1]*500))}\\,N*10)'
+  timing=['-vf',vf,'-enc_time_base','1:500','-fps_mode','passthrough']
  model=mujoco.MjModel.from_binary_path(str(folder/'model.mjb'));model.vis.global_.offwidth=1280;model.vis.global_.offheight=960
  data=mujoco.MjData(model);renderer=mujoco.Renderer(model,height=960,width=1280);option=mujoco.MjvOption();option.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT]=False
  lines=boundary(model,int(pack['table_geom_id']),meta['workspace']);views={'global':'dynamicvla_opst_camera','wrist':'dynamicvla_wrist_camera'};writers={};logs={};cached_error=state_error=fk_error=0.;started=time.time()
@@ -51,7 +57,7 @@ def render(meta):
    assert existing.resolve().is_relative_to(OUT.resolve())
    existing.rename(existing.with_name(existing.stem+f'.partial_{time.time_ns()}.mp4'))
   logs[view]=(folder/(view+'_encoder.log')).open('ab')
-  writers[view]=subprocess.Popen([str(FFMPEG),'-y','-loglevel','error','-f','rawvideo','-pix_fmt','rgb24','-s','1280x960','-r','50','-i','-','-an','-c:v','libx264','-threads','1','-preset','veryfast','-crf','16','-g','12','-keyint_min','12','-sc_threshold','0','-bf','0','-pix_fmt','yuv420p','-movflags','+faststart',str(folder/(view+'_annotated.mp4'))],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=logs[view],creationflags=FLAGS)
+  writers[view]=subprocess.Popen([str(FFMPEG),'-y','-loglevel','error','-f','rawvideo','-pix_fmt','rgb24','-s','1280x960','-r','50','-i','-']+timing+['-an','-c:v','libx264','-threads','1','-preset','veryfast','-crf','16','-g','12','-keyint_min','12','-sc_threshold','0','-bf','0','-pix_fmt','yuv420p','-movflags','+faststart',str(folder/(view+'_annotated.mp4'))],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=logs[view],creationflags=FLAGS)
  try:
   for j,state in enumerate(states):
    mujoco.mj_setState(model,data,state,spec);mujoco.mj_forward(model,data);before=np.empty_like(state);mujoco.mj_getState(model,data,before,spec);np.testing.assert_array_equal(before,state)
@@ -73,11 +79,11 @@ def render(meta):
   path=folder/(view+'_annotated.mp4')
   stream=json.loads(subprocess.check_output([str(FFPROBE),'-v','error','-show_entries','stream=width,height,r_frame_rate,nb_frames,has_b_frames','-of','json',str(path)],creationflags=FLAGS))['streams'][0]
   assert (stream['width'],stream['height'],stream['r_frame_rate'],int(stream['nb_frames']),stream['has_b_frames'])==(1280,960,'50/1',len(states),0)
-  frames=json.loads(subprocess.check_output([str(FFPROBE),'-v','error','-select_streams','v:0','-show_entries','frame=best_effort_timestamp_time,key_frame','-of','json',str(path)],creationflags=FLAGS))['frames'];pts=np.array([float(f['best_effort_timestamp_time']) for f in frames]);np.testing.assert_allclose(pts,np.arange(len(states))*.02,atol=1e-6)
+  frames=json.loads(subprocess.check_output([str(FFPROBE),'-v','error','-select_streams','v:0','-show_entries','frame=best_effort_timestamp_time,key_frame','-of','json',str(path)],creationflags=FLAGS))['frames'];pts=np.array([float(f['best_effort_timestamp_time']) for f in frames]);np.testing.assert_allclose(pts,times,rtol=0,atol=1e-6)
   keys=[float(f['best_effort_timestamp_time']) for f in frames if f['key_frame']];gap=max(np.diff(keys)) if len(keys)>1 else 0.;assert gap<=.240001
   streams[view]=dict(stream=stream,max_keyframe_gap_s=float(gap),frame_timestamps_verified=True,sha256=hashlib.sha256(path.read_bytes()).hexdigest())
  values=[a['reward'] for a in trace if a['reward'] is not None];assert math.isclose(sum(values),meta['episode_return'],abs_tol=1e-7)
- verification=dict(streams=streams,cameras=meta['cameras'],workspace=meta['workspace'],saved_integration_state_exact=True,render_state_max_difference=state_error,per_frame_tcp_fk_max_error=fk_error,cached_xpos_vs_integrated_state_max_delta=cached_error,render_seconds=time.time()-started,renderer_runtime=dict(python=sys.version,mujoco=mujoco.__version__),render_only_no_physics_steps=True)
+ verification=dict(streams=streams,cameras=meta['cameras'],workspace=meta['workspace'],saved_integration_state_exact=True,render_state_max_difference=state_error,per_frame_tcp_fk_max_error=fk_error,cached_xpos_vs_integrated_state_max_delta=cached_error,render_seconds=time.time()-started,renderer_runtime=dict(python=sys.version,mujoco=mujoco.__version__),render_only_no_physics_steps=True,nominal_control_fps=50,terminal_partial_interval_seconds=float(times[-1]-times[-2]),source_frame_times_matched=True)
  save(folder/'render_verification.json',verification);save(folder/'render_progress.json',dict(stage='complete',frames=len(states),updated_at=time.time()));return dict(scene=meta['scene'],seed=meta['seed'],goal=meta['goal_node'],frames=len(states))
 def main():
  episodes=read(OUT/'episodes.json');assert len(episodes) in (2,70)
