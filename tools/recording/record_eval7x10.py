@@ -12,7 +12,7 @@ import traceback
 
 SOURCE=Path(__file__).resolve().parents[2]
 ROOT=SOURCE.parent.parent
-TRAIN=ROOT/'outputs/targetnode_e7_scratch20m_eval7x10_20261105'
+TRAIN=Path(os.environ.get('VIDEO_INPUT_ROOT',str(ROOT/'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
 OUT=Path(os.environ.get('VIDEO_RUN_OUT',str(ROOT/'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
 os.environ.update(PYTHONPYCACHEPREFIX=str(OUT/'cache'),MUJOCO_MENAGERIE_PATH=str(ROOT/'mujoco_menagerie'))
 sys.path.insert(0,str(SOURCE/'src'))
@@ -24,7 +24,7 @@ from panda_cable_grasp.rl.environment import make_rl_env,RLConfig
 from panda_cable_grasp.rl.penalty_ramp import apply_progress
 
 INPUT=json.loads((OUT/'recording_input.json').read_text(encoding='utf8'))
-CHECKPOINT=TRAIN/'inputs/model.zip'
+CHECKPOINT=Path(os.environ.get('VIDEO_MODEL',str(TRAIN/'inputs/model.zip')))
 MODEL_SHA=INPUT['checkpoint_sha256']
 MODEL_STEPS=INPUT['checkpoint_steps']
 def native(x):
@@ -61,7 +61,7 @@ def record(job):
  def capture(info,reward=None):
   state=np.empty(mujoco.mj_stateSize(env.model,spec));mujoco.mj_getState(env.model,env.data,state,spec);states.append(state);poses.append(env.data.xpos[b.cable_ids].copy())
   mujoco.mj_copyData(probe,env.model,env.data);mujoco.mj_fwdPosition(env.model,probe);fk.append((probe.xpos[b.hand_id]+probe.xmat[b.hand_id].reshape(3,3)@b.GRASP_CENTER_LOCAL).copy())
-  rows.append(dict(t=float(env.data.time),action=(actions[-1].tolist() if actions else None),reward=reward,cumulative_reward=cum,grasp_node=env.goal.actual_index(),grasp_confirmed=bool(b.grasp_confirmed),material_holding=bool(env.goal.material_holding()),goal_match=bool(env.goal.matches()),gripper_closed=bool(env._gripper_closed),success_hold=float(info.get('success_hold',getattr(b,'success_hold',0.))),aperture_mm=float(b.finger_aperture*1000),goal_xyz=env.data.xpos[b.cable_ids[goal]].tolist(),hand_xyz=env._grasp_center_position().tolist(),reward_components={k:float(v) for k,v in info.items() if k.startswith('reward_') and isinstance(v,(int,float,np.number))},pregrasp={k:info[k] for k in ('pregrasp_material_index','pregrasp_material_error','pregrasp_distance','pregrasp_potential','pregrasp_discounted_total','pregrasp_reward_closed','grasp_position_quality_current') if k in info}))
+  rows.append(dict(t=float(env.data.time),action=(actions[-1].tolist() if actions else None),reward=reward,cumulative_reward=cum,grasp_node=env.goal.actual_index(),grasp_nodes=list(env.goal.actual_indices()),grasp_confirmed=bool(env.goal.actual_indices()),primary_grasp_confirmed=bool(b.grasp_confirmed),material_holding=bool(env.goal.material_holding()),goal_match=bool(env.goal.matches()),gripper_closed=bool(env._gripper_closed),success_hold=float(info.get('success_hold',getattr(b,'success_hold',0.))),aperture_mm=float(b.finger_aperture*1000),goal_xyz=env.data.xpos[b.cable_ids[goal]].tolist(),hand_xyz=env._grasp_center_position().tolist(),reward_components={k:float(v) for k,v in info.items() if k.startswith('reward_') and isinstance(v,(int,float,np.number))},pregrasp={k:info[k] for k in ('pregrasp_material_index','pregrasp_material_error','pregrasp_distance','pregrasp_potential','pregrasp_discounted_total','pregrasp_reward_closed','grasp_position_quality_current') if k in info}))
  capture(info);initial_hash=hashlib.sha256(states[0].tobytes()).hexdigest();assert initial_hash==reference
  previous_phi=env.goal.pregrasp_credit.current;last_quality=None;discounted=quality_total=0.
  try:
@@ -85,6 +85,7 @@ def record(job):
   assert abs(discounted+env.goal.pregrasp_credit.baseline)<1e-8 and previous_phi==0.
   meta=dict(seed=seed,scene=scene,goal_node=goal,goal_tolerance=2,frames=len(states),steps=len(rewards),duration=float(env.data.time),task_success=bool(info['success']),first_grasp=env.goal.first_grasp_index,first_correct=bool(env.goal.first_grasp_correct),loaded_lift=bool(info['loaded_lift']),ever_grasped=bool(info['ever_grasped']),ever_confirmed=any(a['grasp_confirmed'] for a in rows),ever_goal_match=any(a['goal_match'] for a in rows),actual_grasp_nodes=sorted({a['grasp_node'] for a in rows if a['grasp_node'] is not None}),max_success_hold=max(a['success_hold'] for a in rows),min_goal_distance=min(np.linalg.norm(np.asarray(a['hand_xyz'])-a['goal_xyz']) for a in rows),episode_return=cum,checkpoint_steps=MODEL_STEPS,checkpoint_sha256=MODEL_SHA,initial_state_sha256=initial_hash,stage=2,model_training_stage=int(policy.target_selection_state['phase']),recording='Fresh remote deterministic rollout from immutable completed-update snapshot; exact states rendered later without physics stepping',initial_reference=dict(path=str(OUT/'recording_input.json'),physical_state_matched=True),reward_ledgers_verified=True,model_observations_unchanged=True,directory=str(folder.relative_to(OUT)),motion_difficulty=float(info['motion_curriculum_difficulty']),target_candidate_count=len(env.goal.candidates),recorded_at=dt.datetime.now(dt.timezone.utc).isoformat())
   meta['first_grasp_error']=None if env.goal.first_grasp_index is None else abs(env.goal.first_grasp_index-goal)
+  meta.update(first_grasp_nodes=list(env.goal.first_grasp_indices),actual_grasp_nodes=sorted({node for row in rows for node in row['grasp_nodes']}),target_grasp_scoring_version='any_confirmed_strand_v1')
   valid_errors=[abs(a['grasp_node']-goal) for a in rows if a['material_holding'] and a['grasp_node'] is not None]
   meta['best_grasp_error']=min(valid_errors) if valid_errors else None
   cameras={}

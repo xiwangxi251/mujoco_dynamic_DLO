@@ -17,7 +17,7 @@ from signed_video_overlay import annotate
 
 ROOT=Path(__file__).resolve().parents[2].parent.parent
 OUT=Path(os.environ.get('VIDEO_RUN_OUT',str(ROOT/'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
-FFMPEG=Path('/usr/bin/ffmpeg');FFPROBE=Path('/usr/bin/ffprobe')
+FFMPEG=Path(os.environ.get('FFMPEG','/usr/bin/ffmpeg'));FFPROBE=Path(os.environ.get('FFPROBE','/usr/bin/ffprobe'))
 FLAGS=0
 def save(p,x):
  p=Path(p);t=p.with_suffix('.tmp');t.write_text(json.dumps(x,indent=2,ensure_ascii=False),encoding='utf8');t.replace(p)
@@ -34,7 +34,8 @@ def boundary(model,table,workspace):
  return lines
 def render(meta):
  identity=multiprocessing.current_process()._identity
- os.environ['MUJOCO_EGL_DEVICE_ID']=str((3,5)[(identity[0]-1)%2 if identity else 0])
+ devices=os.environ.get('VIDEO_RENDER_GPUS','3,5').split(',')
+ os.environ['MUJOCO_EGL_DEVICE_ID']=devices[(identity[0]-1)%len(devices) if identity else 0]
  folder=OUT/meta['directory']
  assert not (folder/'render_verification.json').exists(),'Do not re-render completed cases blindly'
  trace=read(folder/'trace.json');pack=np.load(folder/'trajectory.npz');states=pack['states'];times=pack['frame_times'];ids=pack['cable_ids'].astype(int);hand=int(pack['hand_id']);offset=pack['grasp_center_local'];spec=mujoco.mjtState(int(pack['state_spec']))

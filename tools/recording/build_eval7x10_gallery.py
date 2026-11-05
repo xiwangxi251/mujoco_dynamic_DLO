@@ -1,8 +1,9 @@
 import json
+import os
 from pathlib import Path
 
 ROOT = Path('C:/Users/27642/Desktop/mujoco')
-OUT = ROOT / 'outputs/targetnode_e7_scratch20m_eval7x10_20261105'
+OUT = Path(os.environ.get('VIDEO_RUN_OUT',str(ROOT / 'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
 episodes = json.loads((OUT / 'episodes.json').read_text(encoding='utf-8'))
 assert len(episodes)==70
 gallery = []
@@ -113,5 +114,8 @@ $('expand').onclick=()=>{let on=$('viewer').classList.toggle('focus');document.b
 $('copy').onclick=async()=>{let s=$('reference').textContent;try{await navigator.clipboard.writeText(s)}catch{let t=document.createElement('textarea');t.value=s;document.body.append(t);t.select();document.execCommand('copy');t.remove()}$('copy-status').textContent='已复制'};
 window.addEventListener('resize',()=>drawChart(vids[0].currentTime||0));loadEpisode();
 </script></body></html>'''.replace('__DATA__', data).replace('__SCENES__',catalog).replace('__FINISHED__',finished)
+steps=episodes[0]['checkpoint_steps']
+html=html.replace('2000万步',f'{steps//10000}万步').replace('targetnode_e7_scratch20m_eval7x10_20261105',OUT.parent.name+'/'+OUT.name)
+html=html.replace('下方曲线来自本回合真实逐步奖励。','多股夹持时，任一已确认股命中目标±2即满足抓对条件。下方曲线来自本回合真实逐步奖励。')
 (OUT / 'index.html').write_text(html, encoding='utf-8')
 print(OUT / 'index.html')

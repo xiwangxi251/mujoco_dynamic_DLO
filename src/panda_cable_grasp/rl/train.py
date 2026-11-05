@@ -183,7 +183,10 @@ def resolve_global_schedule(args, saved, starting_timesteps):
             raise ValueError('Continuation budget requires a resumed global schedule')
         if continuation_total < max(starting_timesteps, result['total_timesteps']):
             raise ValueError('Continuation budget cannot shorten the saved horizon or progress')
-        if result.get('continuation_total_timesteps', continuation_total) != continuation_total:
+        previous_total = result.get('continuation_total_timesteps', continuation_total)
+        if previous_total != continuation_total and not (
+            getattr(args, 'target_dynamic_course', False) and continuation_total > previous_total
+        ):
             raise ValueError('Continuation budget differs from checkpoint')
         result['continuation_total_timesteps'] = continuation_total
     elif result.get('continuation_total_timesteps'):
@@ -1065,6 +1068,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-node-tolerance", type=int, default=2)
     parser.add_argument('--target-selection-course', action=argparse.BooleanOptionalAction, default=None,
                         help='opt-in paired-state target selection course and bounded wrong-grasp feedback')
+    parser.add_argument('--target-dynamic-course', action='store_true',
+                        help='continue a target model with the fixed five-million-step dynamic course')
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
     parser.add_argument('--target-scratch-init', action='store_true',
@@ -2015,6 +2020,8 @@ def main() -> None:
     if args.target_reward_profile == "session_target_e7_v1":
         if args.target_selection_course:
             from .target_selection import SelectionCurriculum
+            if args.target_dynamic_course:
+                from .target_dynamic import DynamicTargetCurriculum as SelectionCurriculum
             callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family,
                 wide=args.target_selection_wide_reward,
                 pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward,

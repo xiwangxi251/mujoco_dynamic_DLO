@@ -5,7 +5,7 @@ from pathlib import Path
 import os
 import re
 
-ROOT = r'C:/Users/27642/Desktop/mujoco/outputs/targetnode_e7_scratch20m_eval7x10_20261105'
+ROOT = os.environ.get('VIDEO_RUN_OUT',r'C:/Users/27642/Desktop/mujoco/outputs/targetnode_e7_scratch20m_eval7x10_20261105')
 
 class RangeHandler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

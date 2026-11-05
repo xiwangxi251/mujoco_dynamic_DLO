@@ -10,9 +10,9 @@ import sys
 import numpy as np
 
 SOURCE = Path(__file__).resolve().parents[2]
-OUT = SOURCE.parent.parent/'outputs/targetnode_e7_scratch20m_eval7x10_20261105'
+OUT = Path(os.environ.get('VIDEO_RUN_OUT',str(SOURCE.parent.parent/'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
 os.environ.update(VIDEO_RUN_OUT=str(OUT), MUJOCO_GL='egl', PYOPENGL_PLATFORM='egl',
-                  MUJOCO_EGL_DEVICE_ID='3', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+                  MUJOCO_EGL_DEVICE_ID=os.environ.get('MUJOCO_EGL_DEVICE_ID','0'), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                   MKL_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
 sys.path.insert(0, str(Path(__file__).parent))
 import record_eval7x10 as recording
