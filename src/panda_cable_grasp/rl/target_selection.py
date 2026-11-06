@@ -314,6 +314,7 @@ class PairedTargetResets(gym.Wrapper):
         self.pair_rng = np.random.default_rng(int(seed) ^ 0x51EC7)
         self.remaining = []
         self.pair_phase = None
+        self.pair_configuration = None
         self.pair_id = 0
 
     def __getattr__(self, name):
@@ -324,10 +325,15 @@ class PairedTargetResets(gym.Wrapper):
         if (options or {}).get('goal_node_index') is not None:
             return self.env.reset(seed=seed, options=options)
         phase = self.env.goal.pending_selection_phase
+        configuration = (
+            phase, tuple(self.env._active_scenario_names),
+            tuple(self.env._active_scenario_probabilities),
+            tuple(sorted(getattr(self.env, '_rollout_difficulties', {}).items())),
+        )
         if seed is not None:
             self.pair_rng = np.random.default_rng(int(seed) ^ 0x51EC7)
             self.remaining = []
-        if phase != self.pair_phase:
+        if configuration != self.pair_configuration:
             self.remaining = []
         new = not self.remaining
         if new:
@@ -338,6 +344,7 @@ class PairedTargetResets(gym.Wrapper):
             targets = self.pair_rng.choice(candidates, min(3, len(candidates)), replace=False)
             self.remaining = [int(t) for t in targets]
             self.pair_phase = phase
+            self.pair_configuration = configuration
             self.pair_id += 1
             self.reference_state = self._state_hash()
             self.reference_scene = self.env.base_env.config.scenario_name
