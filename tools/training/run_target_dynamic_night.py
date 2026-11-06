@@ -52,20 +52,49 @@ def health():
 
 
 class Pipeline:
-    def __init__(self, root, mode):
+    def __init__(self, root, mode, resume=False):
         self.root, self.mode = root, mode
+        self.resume = resume
+        self.resume_checkpoint = root/'inputs/model.zip'
+        self.resume_steps = 20_000_000
         self.manifest = read(root/'run_manifest.json')
         self.out = root if mode == 'formal' else root/mode
         self.out.mkdir(parents=True, exist_ok=True)
         self.status = self.out/'pipeline_status.json'
+        old = read(self.status) if resume else {}
+        if resume:
+            assert mode=='formal' and old['status']=='failed'
+            assert old['run_id']==root.name and old.get('recovery_attempts',0)<old['recovery_limit']
+            for kind in ('supervisor','child'):
+                pid=old.get(kind+'_pid')
+                path=Path('/proc',str(pid),'stat')
+                if path.exists():
+                    assert birth(pid)!=old[kind+'_birth'] or path.read_text().rsplit(')',1)[1].split()[0]=='Z'
+            complete=read(root/'train/latest_complete_checkpoint.json')
+            checkpoint=Path(complete['checkpoint'])
+            assert complete['parameters_and_optimizer_finite'] and sha(checkpoint)==complete['sha256']
+            assert 20_000_000<=complete['timesteps']<25_000_000
+            archive=root/'archive'/('failed_attempt'+str(old.get('recovery_attempts',0)))
+            archive.mkdir(parents=True,exist_ok=False)
+            for name in ('pipeline_status.json','launch.lock','train','train.stdout.log','train.stderr.log'):
+                path=root/name
+                assert path.resolve().is_relative_to(root.resolve())
+                if path.exists():path.rename(archive/name)
+            self.resume_checkpoint=archive/checkpoint.relative_to(root)
+            self.resume_steps=complete['timesteps']
+            assert sha(self.resume_checkpoint)==complete['sha256']
         self.state = dict(run_id=root.name, mode=mode, status='starting', stage='setup',
                           supervisor_pid=os.getpid(), supervisor_birth=birth(os.getpid()),
                           started_at=now(), heartbeat_at=now(), last_progress_at=now(),
                           completed=0, planned=5_000_000 if mode=='formal' else 256,
                           heartbeat_timeout_seconds=180, progress_timeout_seconds=1800,
-                          progress_deadline_at=now(), recovery_attempts=0, recovery_limit=2,
+                          progress_deadline_at=now(), recovery_attempts=old.get('recovery_attempts',0)+int(resume), recovery_limit=2,
                           error=None, exit_code=None,
                           report=str(self.out/'index.html'), health=health())
+        if resume:
+            self.state.update(original_started_at=old.get('original_started_at',old['started_at']),
+                              last_recovery_at=now(),last_recovery_action='Resume verified completed-update checkpoint after paired curriculum reset fix',
+                              resumed_steps=self.resume_steps,baseline_preserved=True)
         self.deadline = time.time()+12*3600
         self.child = None
         self.save()
@@ -175,10 +204,10 @@ class Pipeline:
         setarg('--replay-bank-dir',self.root/'inputs/banks')
         setarg('--continuation-total-timesteps',25_000_000)
         setarg('--checkpoint-steps',1_000_000)
-        setarg('--timesteps',256 if smoke else 5_000_000)
+        setarg('--timesteps',256 if smoke else 25_000_000-self.resume_steps)
         setarg('--workers',4 if smoke else 48)
         setarg('--n-steps',64 if smoke else 1024)
-        setarg('--resume',self.root/'inputs/model.zip')
+        setarg('--resume',self.root/'inputs/model.zip' if smoke else self.resume_checkpoint)
         args += ['--target-dynamic-course']
         if smoke:
             args += ['--batch-size','128','--n-epochs','2']
@@ -203,7 +232,13 @@ class Pipeline:
         if self.mode=='formal':
             assert read(self.root/'failure_probe/pipeline_status.json')['status']=='failed'
             assert read(self.root/'smoke/startup_verified.json')['real_episodes']==2
-        baseline=self.evaluate('baseline',self.root/'inputs/model.zip',20_000_000,self.mode=='smoke')
+        if self.resume:
+            baseline=self.root/'baseline'
+            assert read(baseline/'summary.json')['episodes']==70
+            rows=read(baseline/'episodes.json')
+            assert len(rows)==70 and all(e['checkpoint_steps']==20_000_000 and e['target_grasp_scoring_version']=='any_confirmed_strand_v1' for e in rows)
+        else:
+            baseline=self.evaluate('baseline',self.root/'inputs/model.zip',20_000_000,self.mode=='smoke')
         self.run('train_smoke' if self.mode=='smoke' else 'train',self.training_command(self.mode=='smoke'),
                  self.out/('train_smoke' if self.mode=='smoke' else 'train'),9*3600)
         train=self.out/('train_smoke' if self.mode=='smoke' else 'train')
@@ -229,8 +264,11 @@ class Pipeline:
                 if path.is_file() and path.suffix in ('.json','.mp4','.png','.html'):
                     files[str(path.relative_to(self.root))]=sha(path)
             for path in self.root.glob('*'):
-                if path.is_file() and path.suffix in ('.json','.png','.html','.md'):
+                if path.is_file() and path.suffix in ('.json','.png','.html','.md') and path.name not in ('pipeline_status.json','delivery_files.json'):
                     files[str(path.relative_to(self.root))]=sha(path)
+            for name in ('baseline/episodes.json','baseline/summary.json','train/target_selection_episodes.jsonl',
+                         'train/dynamic_course_status.json','train/dynamic_course_transitions.jsonl','train/training_config.json'):
+                if (self.root/name).is_file():files[name]=sha(self.root/name)
             files['final_model.zip']=sha(self.root/'final_model.zip')
             write(self.root/'delivery_files.json',files)
             with tarfile.open(self.root/'delivery.tar.gz','w:gz') as tar:
@@ -246,8 +284,9 @@ if __name__=='__main__':
     parser.add_argument('root',type=Path)
     parser.add_argument('--mode',choices=('formal','smoke','failure_probe'),default='formal')
     parser.add_argument('--chain',action='store_true')
+    parser.add_argument('--resume',action='store_true')
     args=parser.parse_args()
-    pipeline=Pipeline(args.root,args.mode)
+    pipeline=Pipeline(args.root,args.mode,args.resume)
     try:
         pipeline.execute()
         if args.chain:
