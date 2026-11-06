@@ -47,6 +47,9 @@ def render(meta):
  if terminal_partial:
   vf=f'settb=expr=1/500,setpts=if(eq(N\\,{len(states)-1})\\,{int(round(times[-1]*500))}\\,N*10)'
   timing=['-vf',vf,'-enc_time_base','1:500','-fps_mode','passthrough']
+  # Keep the final sample visible in MP4 even when it ends a partial control step.
+  timing+=['-bsf:v',f'setts=duration=if(eq(N\\,{len(states)-1})\\,10\\,DURATION)',
+           '-use_editlist','0']
  model=mujoco.MjModel.from_binary_path(str(folder/'model.mjb'));model.vis.global_.offwidth=1280;model.vis.global_.offheight=960
  data=mujoco.MjData(model);renderer=mujoco.Renderer(model,height=960,width=1280);option=mujoco.MjvOption();option.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT]=False
  lines=boundary(model,int(pack['table_geom_id']),meta['workspace']);views={'global':'dynamicvla_opst_camera','wrist':'dynamicvla_wrist_camera'};writers={};logs={};cached_error=state_error=fk_error=0.;started=time.time()
