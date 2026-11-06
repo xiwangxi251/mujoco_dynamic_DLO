@@ -170,6 +170,8 @@ class Pipeline:
         folder.mkdir(exist_ok=True)
         plan = read(self.root/'reference_recording_input.json')
         plan.update(checkpoint_steps=steps,checkpoint_sha256=sha(model),
+                    source_commit=self.manifest['remote_snapshot_commit'],
+                    evaluation_source_parent_commit=self.manifest['source_commit'],
                     target_grasp_scoring_version='any_confirmed_strand_v1')
         if smoke:
             scenes = (plan['scene_catalog'][0]['name'],plan['scene_catalog'][-1]['name'])
