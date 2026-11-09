@@ -35,10 +35,10 @@ def save(path,value):
  path=Path(path);path.parent.mkdir(parents=True,exist_ok=True);p=path.with_suffix('.tmp');p.write_text(json.dumps(value,indent=2,ensure_ascii=False,default=native),encoding='utf8');p.replace(path)
 def read(p):return json.loads(Path(p).read_text(encoding='utf8'))
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-def create(seed,scene,cameras=True):
+def create(seed,scene,cameras=True,scenario_names=None):
  cfg=read(TRAIN/'inputs/training_config.json');rl=read(TRAIN/'inputs/wide_rl_config.json')
  rl['action_workspace_path']=str(SOURCE/'src'/rl['action_workspace_path'].split('/src/',1)[1])
- env=make_rl_env(robot='nero',action_mode=cfg['action_mode'],seed=seed,scenario_names=[scene],episode_seconds=15.,rl_config=RLConfig(**rl),controller_profile=cfg['controller_profile'],control_pipeline_config=cfg['control_pipeline_config'],table_execution_guard_enabled=cfg['table_execution_guard_enabled'],table_finger_collision_filter_enabled=False,dynamicvla_cameras_enabled=cameras,workspace_start_protocol='policy_from_initial_v2',workspace_entry_seconds=0.,workspace_reset_attempts=1,replay_bank_dir=TRAIN/'inputs/banks',replay_seed_fallback='error')
+ env=make_rl_env(robot='nero',action_mode=cfg['action_mode'],seed=seed,scenario_names=[scene] if scenario_names is None else scenario_names,episode_seconds=15.,rl_config=RLConfig(**rl),controller_profile=cfg['controller_profile'],control_pipeline_config=cfg['control_pipeline_config'],table_execution_guard_enabled=cfg['table_execution_guard_enabled'],table_finger_collision_filter_enabled=False,dynamicvla_cameras_enabled=cameras,workspace_start_protocol='policy_from_initial_v2',workspace_entry_seconds=0.,workspace_reset_attempts=1,replay_bank_dir=TRAIN/'inputs/banks',replay_seed_fallback='error')
  difficulty=0. if scene in ('dev_static_x075_fixed080_collision_v1','dev_static_midshape_v1_x075_fixed080_collision_v1') else 1.
  env.set_rollout_curriculum(2,(scene,),(1.,),{scene:difficulty});env.set_target_selection_phase(2);env.base_env.config.contact_read_cache_enabled=True
  expected=read(TRAIN/'inputs/worker_physics_identity.json');actual=env.execution_configuration()
