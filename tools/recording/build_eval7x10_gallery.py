@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path('C:/Users/27642/Desktop/mujoco')
 OUT = Path(os.environ.get('VIDEO_RUN_OUT',str(ROOT / 'outputs/targetnode_e7_scratch20m_eval7x10_20261105')))
 episodes = json.loads((OUT / 'episodes.json').read_text(encoding='utf-8'))
-assert len(episodes)==70
+assert len(episodes)==70 or os.environ.get('STATIC_POINT_SCAN_GALLERY') == '1'
 gallery = []
 for episode in episodes:
     trace = json.loads((OUT / episode['directory'] / 'trace.json').read_text(encoding='utf-8'))
@@ -116,6 +116,12 @@ window.addEventListener('resize',()=>drawChart(vids[0].currentTime||0));loadEpis
 </script></body></html>'''.replace('__DATA__', data).replace('__SCENES__',catalog).replace('__FINISHED__',finished)
 steps=episodes[0]['checkpoint_steps']
 html=html.replace('2000万步',f'{steps//10000}万步').replace('targetnode_e7_scratch20m_eval7x10_20261105',OUT.parent.name+'/'+OUT.name)
+if os.environ.get('STATIC_POINT_SCAN_GALLERY') == '1':
+    html=html.replace('七场景各10回合测试','静态逐点测试示例')
+    html=html.replace('七个场景各测试10回合，共70回合、140段全局／腕部双视角视频。',
+                      f'静态逐点测试选取{len(episodes)}回合，共{2*len(episodes)}段全局／腕部视频。')
+    html=html.replace('7场景 × 10回合','静态逐点示例')
+    html=html.replace('动态场景难度1.0，每回合最长15秒','静态场景难度0，每回合最长15秒')
 html=html.replace('下方曲线来自本回合真实逐步奖励。','多股夹持时，任一已确认股命中目标±2即满足抓对条件。下方曲线来自本回合真实逐步奖励。')
 (OUT / 'index.html').write_text(html, encoding='utf-8')
 print(OUT / 'index.html')

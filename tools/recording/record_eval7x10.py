@@ -86,6 +86,12 @@ def record(job):
   meta=dict(seed=seed,scene=scene,goal_node=goal,goal_tolerance=2,frames=len(states),steps=len(rewards),duration=float(env.data.time),task_success=bool(info['success']),first_grasp=env.goal.first_grasp_index,first_correct=bool(env.goal.first_grasp_correct),loaded_lift=bool(info['loaded_lift']),ever_grasped=bool(info['ever_grasped']),ever_confirmed=any(a['grasp_confirmed'] for a in rows),ever_goal_match=any(a['goal_match'] for a in rows),actual_grasp_nodes=sorted({a['grasp_node'] for a in rows if a['grasp_node'] is not None}),max_success_hold=max(a['success_hold'] for a in rows),min_goal_distance=min(np.linalg.norm(np.asarray(a['hand_xyz'])-a['goal_xyz']) for a in rows),episode_return=cum,checkpoint_steps=MODEL_STEPS,checkpoint_sha256=MODEL_SHA,initial_state_sha256=initial_hash,stage=2,model_training_stage=int(policy.target_selection_state['phase']),recording='Fresh remote deterministic rollout from immutable completed-update snapshot; exact states rendered later without physics stepping',initial_reference=dict(path=str(OUT/'recording_input.json'),physical_state_matched=True),reward_ledgers_verified=True,model_observations_unchanged=True,directory=str(folder.relative_to(OUT)),motion_difficulty=float(info['motion_curriculum_difficulty']),target_candidate_count=len(env.goal.candidates),recorded_at=dt.datetime.now(dt.timezone.utc).isoformat())
   meta['first_grasp_error']=None if env.goal.first_grasp_index is None else abs(env.goal.first_grasp_index-goal)
   meta.update(first_grasp_nodes=list(env.goal.first_grasp_indices),actual_grasp_nodes=sorted({node for row in rows for node in row['grasp_nodes']}),target_grasp_scoring_version='any_confirmed_strand_v1')
+  meta.update(ever_goal_match=bool(env.goal.target_ever_pinched),
+              target_capture_success=bool(info.get('target_capture_success', False)),
+              target_capture_hold_high_water=float(info.get('target_capture_hold_high_water', 0.)),
+              terminated=bool(done), truncated=bool(truncated),
+              termination_reason=info.get('termination_reason'),
+              failure_reason=info.get('failure_reason'))
   valid_errors=[abs(a['grasp_node']-goal) for a in rows if a['material_holding'] and a['grasp_node'] is not None]
   meta['best_grasp_error']=min(valid_errors) if valid_errors else None
   cameras={}
