@@ -152,7 +152,7 @@ class Episode:
             ledger.current = env.goal._selection_potential()
         self.obs = env._observation()
 
-    def advance(self, action, limit, collect_low, demo):
+    def advance(self, action, limit, collect_low, demo, deterministic=False, observer=None):
         teacher = self.teacher_action() if demo else None
         action = teacher if demo else action
         assert self.mask[action]
@@ -161,6 +161,8 @@ class Episode:
         if action:
             self.switches += int(not initial)
             self.change_target(action-1)
+            if observer is not None:
+                observer(None)
         upper_reward = -SWITCH_COST if action and not initial else 0.
         duration = self.window_remainder or MACRO
         ticks = min(limit,duration)
@@ -169,7 +171,7 @@ class Episode:
         for tick in range(ticks):
             obs = self.obs
             with torch.no_grad():
-                action_t,value,logp = self.low(torch.from_numpy(obs[None]),deterministic=demo)
+                action_t,value,logp = self.low(torch.from_numpy(obs[None]),deterministic=demo or deterministic)
             raw = action_t.numpy()[0]
             self.obs,reward,strict,timeout,_ = self.env.step(np.clip(raw,-1.,1.))
             self.steps += 1
@@ -187,6 +189,8 @@ class Episode:
             self.ever_held |= held
             if collect_low:
                 lower.append((obs,raw.copy(),float(value.item()),float(logp.item()),float(reward),done))
+            if observer is not None:
+                observer(float(reward))
             if done:
                 break
         used = tick+1
