@@ -32,7 +32,7 @@ from ..env.control import (
 )
 from ..env.kinematics import quat_error, rotation_to_quat
 from ..env.recovery import recovery_log
-from ..scenarios.registry import ScenarioConfig, get_scenario
+from ..scenarios.registry import MotionRegularity, ScenarioConfig, get_scenario
 
 
 READY_GRIPPER_VERSION = "open_during_arm_ready_wait_v1"
@@ -738,13 +738,14 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._final_disturbance_scale - 0.5
         ) * self._motion_difficulty
         frequency_scale = (2.0 + self._motion_difficulty) / 3.0
+        scale_motion = scenario.regularity is not MotionRegularity.TWO_WAVE_PERIOD2
         for name, value in overrides.items():
             if name.startswith("cable_"):
                 # 已在构造时验证并编译；重复赋值仅会掩盖意外的模型/配置差异。
                 continue
-            if name == "disturbance_strength":
+            if scale_motion and name == "disturbance_strength":
                 value = scenario.disturbance_strength * amplitude_scale
-            elif name == "motion_frequency_scale":
+            elif scale_motion and name == "motion_frequency_scale":
                 value = scenario.frequency_scale * frequency_scale
             setattr(self.base_env.config, name, value)
         if hasattr(self, '_range_specs'):
