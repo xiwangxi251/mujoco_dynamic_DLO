@@ -53,6 +53,7 @@ class MotionRegularity(str, Enum):
     # 位置伺服正弦驻波：PD 伺服直接把线缆形状驱动到解析正弦目标
     # 曲线，几何上严格周期，是"正弦规律形状运动"的最直接实现。
     SINE_SERVO = "sine_servo"
+    TWO_WAVE_PERIOD2 = "internal_bend_two_wave_period2_v1"
 
 
 class ScenarioSplit(str, Enum):
@@ -234,8 +235,19 @@ class ScenarioConfig:
                 raise ValueError("initial_cable_center_x must be finite")
             if self.n_objects != 1 or self.object_family != "cable":
                 raise ValueError("initial_cable_center_x requires a single cable")
-        if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3'}:
+        if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3', 'sector_center_yaw_v1'}:
             raise ValueError('Unsupported initial placement version')
+        if self.initial_placement_version == 'sector_center_yaw_v1' and self.regularity is not MotionRegularity.TWO_WAVE_PERIOD2:
+            raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        if self.regularity is MotionRegularity.TWO_WAVE_PERIOD2 and (
+                not self.uses_shape_motion or self.n_objects != 1 or self.object_family != 'cable'
+                or self.initial_shape_bank is not None
+                or self.initial_placement_version != 'sector_center_yaw_v1'
+                or self.initial_placement_min_fraction != .3 or self.initial_placement_fallback_fraction != .3
+                or (self.uses_rigid_motion and (
+                    self.motion_profile_version != 'rigid_level1_single_pass_v2'
+                    or self.rigid_drive_version != 'surface_velocity_v1'))):
+            raise ValueError('The period-2 two-wave drive requires centered cable placement and optional L1 surface motion')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
                 self.motion_type is not MotionType.RIGID
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
@@ -1460,6 +1472,26 @@ def _registered_scenarios() -> list[ScenarioConfig]:
             tags=source.tags + ("cable_x075_fixed080_collision_v1",),
             description="Fixed original 0.8m/40 segments; v3 motion and simple yaw; structural near-neighbor collision exclusions.",
         ))
+    two_wave = ScenarioConfig(
+        name="cable_two_wave_period2_v1",
+        split=ScenarioSplit.DEV,
+        motion_type=MotionType.SHAPE,
+        regularity=MotionRegularity.TWO_WAVE_PERIOD2,
+        initial_placement_version="sector_center_yaw_v1",
+        initial_placement_min_fraction=.3,
+        initial_placement_fallback_fraction=.3,
+        arm_motion_start_delay=.82,
+        description="Period-2, 100% internal bending drive with centered sector-B placement.",
+    )
+    scenarios.extend((two_wave, replace(
+        two_wave,
+        name="cable_two_wave_period2_combined_v1",
+        motion_type=MotionType.COMBINED,
+        motion_profile_version="rigid_level1_single_pass_v2",
+        rigid_drive_version="surface_velocity_v1",
+        rigid_motion_speed_range=SECTOR_SPEED_NOMINAL_RANGES["dev_combined_l1_nominal_x075_surface_v1"],
+        description="The period-2 internal bending drive with L1 table-supported translation and rotation.",
+    )))
     return scenarios
 
 

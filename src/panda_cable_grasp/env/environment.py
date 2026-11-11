@@ -18,6 +18,7 @@ from .control import (
 )
 from .contact_cache import cached_contact_reads
 from .recovery import RecoveryLog, recovery_log
+from . import two_wave_drive
 from .objects import (
     DeformableSpec,
     LaneDrive,
@@ -619,8 +620,22 @@ class EnvConfig:
             raise ValueError('Unsupported cable discretization')
         if self.cable_discretization != 'legacy_v1' and self._uses_object_scene:
             raise ValueError('Spacing discretization requires a single cable')
-        if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3'}:
+        if self.initial_placement_version not in {
+            'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2',
+            'simple_rigid_yaw_v3', two_wave_drive.PLACEMENT,
+        }:
             raise ValueError('Unsupported initial placement version')
+        if self.initial_placement_version == two_wave_drive.PLACEMENT and self.motion_regularity != two_wave_drive.REGULARITY:
+            raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        if self.motion_regularity == two_wave_drive.REGULARITY and (
+                self.motion_mode not in {'shape', 'combined'} or self._uses_object_scene
+                or self.initial_shape_bank is not None
+                or self.initial_placement_version != two_wave_drive.PLACEMENT
+                or self.initial_placement_min_fraction != .3 or self.initial_placement_fallback_fraction != .3
+                or (self.motion_mode == 'combined' and (
+                    self.motion_profile_version != 'rigid_level1_single_pass_v2'
+                    or self.rigid_drive_version != 'surface_velocity_v1'))):
+            raise ValueError('The period-2 two-wave drive requires centered cable placement and optional L1 surface motion')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
                 self.motion_mode != 'rigid'
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
@@ -643,7 +658,7 @@ class EnvConfig:
             raise ValueError(f"unsupported motion_mode: {self.motion_mode!r}")
         if self.motion_regularity not in {
             "regular", "quasiperiodic", "stochastic",
-            "traveling_wave", "standing_wave", "sine_servo",
+            "traveling_wave", "standing_wave", "sine_servo", two_wave_drive.REGULARITY,
         }:
             raise ValueError(
                 f"unsupported motion_regularity: {self.motion_regularity!r}"
@@ -1664,6 +1679,7 @@ class CableGraspEnv:
         ].copy()
         self.cable_mass = self.model.body_mass[self.cable_ids].copy()
         self.cable_s = np.linspace(0.0, 1.0, len(self.cable_ids))
+        self._joint_material_s = (self.cable_s[:-1] + self.cable_s[1:]) * .5
 
         # 每对象运行时结构与扁平索引映射（单对象时与 cable_* 字段一致）。
         self._objects = self._build_object_runtimes()
@@ -2230,6 +2246,22 @@ class CableGraspEnv:
                 obj.progress = 0.0
                 obj.exited = False
             self._update_target_object()
+        elif self.config.initial_placement_version == two_wave_drive.PLACEMENT:
+            self.initial_cable_translation[:] = 0.0
+            heading = math.atan2(*(base_cable_xy[-1] - base_cable_xy[0])[::-1])
+            self._set_curved_initial_shape(
+                desired_com_xy=base_cable_xy.mean(axis=0),
+                randomize=False,
+                check_rigid_motion_sweep=False,
+                tangents_override=np.full(len(self.cable_ids) - 1, heading),
+            )
+            self._rigid_initial_shape_family = "straight"
+            self._rigid_motion_rotation_sign = float(self.rng.choice((-1., 1.))) if randomize else 1.
+            # Match the experiment's one-second passive settling before placement.
+            for _ in range(round(1.0 / self.model.opt.timestep)):
+                mujoco.mj_step(self.model, self.data)
+            self.data.time = 0.0
+            self.data.qvel[:] = 0.0
         elif uses_curved_initial_shape:
             # 所有新实验场景共享随机弯曲初始分布；相同seed可配对比较。
             if self._uses_l12_motion:
@@ -2311,6 +2343,12 @@ class CableGraspEnv:
         ).encode("ascii")
         if self._initial_rigid_yaw_deg is not None:
             profile_header += f'|simple_rigid_yaw_v3|{self._initial_rigid_yaw_deg:.17g}'.encode('ascii')
+        self._two_wave_phases = None
+        if self.config.motion_regularity == two_wave_drive.REGULARITY:
+            # Keep phase draws paired even when the combined scene samples speed.
+            phase_rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3D])
+            self._two_wave_phases = phase_rng.uniform(0, 2 * np.pi, 2) if randomize else np.zeros(2)
+            profile_header += self._two_wave_phases.tobytes()
         self._invalidate_contact_cache()
         mujoco.mj_forward(self.model, self.data)
         self._rigid_reference_xy[:] = self.data.xpos[self.cable_ids, :2]
@@ -2332,13 +2370,17 @@ class CableGraspEnv:
             self._initial_sector_coverage = coverage
             self._initial_sector_fraction_used = fraction
             profile_header += f'|sector_fraction_v1|{coverage:.17g}|{fraction:.17g}'.encode('ascii')
-        elif self.config.initial_placement_version == 'sector_fraction_yaw_v2':
-            from .sector_placement import sample_rotated_translation
+        elif self.config.initial_placement_version in {'sector_fraction_yaw_v2', two_wave_drive.PLACEMENT}:
+            from .sector_placement import centerline_centroid, sample_rotated_translation
             placement_rng = self.rng if seed is None else np.random.default_rng(int(seed) ^ 0x5EC70)
             reference = self._rigid_reference_xy.copy()
+            centerline_xy = None
+            if self.config.initial_placement_version == two_wave_drive.PLACEMENT:
+                centerline_xy = centerline_centroid(self.data.xpos[self.cable_ids])[:2]
             yaw, shift, coverage, fraction = sample_rotated_translation(
                 reference, placement_rng, self.table_xy_min+self.cable_radius,
-                self.table_xy_max-self.cable_radius, self.config.initial_placement_min_fraction)
+                self.table_xy_max-self.cable_radius, self.config.initial_placement_min_fraction,
+                centerline_xy=centerline_xy)
             rotation = self._planar_rotation(yaw).T
             center = reference.mean(axis=0)
             root = self.data.qpos[self.cable_free_qadr:self.cable_free_qadr+2].copy()
@@ -2360,7 +2402,8 @@ class CableGraspEnv:
             self._initial_sector_coverage = coverage
             self._initial_sector_fraction_used = fraction
             self._initial_sector_yaw_deg = math.degrees(yaw)
-            profile_header += f'|sector_fraction_yaw_v2|{yaw:.17g}|{coverage:.17g}|{fraction:.17g}'.encode('ascii')
+            placement = self.config.initial_placement_version
+            profile_header += f'|{placement}|{yaw:.17g}|{coverage:.17g}|{fraction:.17g}'.encode('ascii')
         if self.config.rigid_motion_speed_range is not None:
             profile_header += f'|rigid_speed_range|{self.config.rigid_motion_nominal_speed:.17g}'.encode('ascii')
         self._rigid_reference_com_xy[:] = np.average(
@@ -3309,6 +3352,13 @@ class CableGraspEnv:
             "motion_mode": self.config.motion_mode,
             "motion_profile_version": self.config.motion_profile_version,
             "motion_regularity": self.config.motion_regularity,
+            **({"two_wave_drive": {
+                "wavenumbers": two_wave_drive.WAVENUMBERS,
+                "frequencies_hz": two_wave_drive.FREQUENCIES_HZ,
+                "directions": two_wave_drive.DIRECTIONS,
+                "torque_nm_per_wave": two_wave_drive.TORQUE_NM_PER_WAVE,
+                "phases_rad": self._two_wave_phases.tolist(),
+            }} if self._two_wave_phases is not None else {}),
             "motion_frequency_scale": self.config.motion_frequency_scale,
             "hidden_velocity_direction": self._hidden_velocity_direction,
             "disturbance_strength": self.config.disturbance_strength,
@@ -4336,6 +4386,10 @@ class CableGraspEnv:
     def _apply_cable_disturbance(self) -> None:
         """按场景组合静止、整体运动和局部形变三个可审计分量。"""
 
+        if self._two_wave_phases is not None:
+            self.data.xfrc_applied[self.cable_ids, 5] += two_wave_drive.body_torques_z(
+                self._joint_material_s, float(self.data.time), self._two_wave_phases,
+            )
         if self._uses_surface_drive:
             self._apply_surface_velocity_drive()
             return
@@ -4961,6 +5015,8 @@ class CableGraspEnv:
     def _shape_acceleration(self, t: float, p: float) -> np.ndarray:
         """返回去除净平动与净转动的局部形变加速度。"""
 
+        if self.config.motion_regularity == two_wave_drive.REGULARITY:
+            return np.zeros((len(self.cable_ids), 3))
         if self.config.motion_regularity == "regular":
             # 所有时间频率均为 1.2 rad/s 的整数倍，整段轨迹严格周期重复。
             lateral = (
