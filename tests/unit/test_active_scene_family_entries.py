@@ -3,7 +3,7 @@ from panda_cable_grasp.scenarios.registry import ACTIVE_SCENARIO_FAMILIES, HISTO
 from panda_cable_grasp.rl.workspace import scene_family_argument
 
 def test_daily_families_and_historical_resolution():
-    assert set(ACTIVE_SCENARIO_FAMILIES)=={'cable_x075_v1','cable_x075_sector_speed_v3'}
+    assert set(ACTIVE_SCENARIO_FAMILIES)=={'cable_x075_v1','cable_x075_sector_speed_v3','cable_x075_fixed080_collision_v1','cable_x075_two_wave_period2_v1'}
     assert set(HISTORICAL_SCENARIO_FAMILIES)=={'cable_x075_force_v1','cable_x075_surface_v1','cable_x075_sector_speed_v1','cable_x075_sector_speed_v2'}
     for name in SCENARIO_FAMILIES:
         assert scene_family_argument(name)==name

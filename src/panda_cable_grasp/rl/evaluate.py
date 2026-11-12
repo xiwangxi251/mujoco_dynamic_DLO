@@ -168,7 +168,8 @@ EPISODE_FIELDS = (
     "policy_inference_mean_ms",
     "policy_inference_p95_ms",
     "goal_node_index", "goal_material_u", "goal_node_tolerance",
-    "actual_grasp_node_index", "goal_node_error", "goal_match",
+    "actual_grasp_node_index", "actual_grasp_node_indices", "first_grasp_node_indices",
+    "target_grasp_scoring_version", "goal_node_error", "goal_match",
     "goal_success", "any_node_success", "wrong_target_grasp_count",
 )
 RL_INTERFACE_VERSION = "baseline_v4"
@@ -249,7 +250,7 @@ def configure_target_evaluation(env, args, model=None):
         args.resolved_evaluation_stage = dict(phase=int(model.ordinary_evaluation_phase),
                                              scenarios=names, motion_difficulty=difficulty,
                                              source='checkpoint')
-    if env.goal is not None and getattr(args, 'saved_stage_evaluation', False):
+    if env.goal is not None and env.rl_config.target_reward_profile != "session_target_e7_v1" and getattr(args, 'saved_stage_evaluation', False):
         if saved.get('workspace_curriculum'):
             from .target_defaults import saved_curriculum_stage
             from .workspace import workspace_stages
@@ -814,7 +815,8 @@ def _episode_row(
         "task_success": task_success,
         **{key: final_info.get(key) for key in (
             "goal_node_index", "goal_material_u", "goal_node_tolerance",
-            "actual_grasp_node_index", "goal_node_error", "goal_match",
+            "actual_grasp_node_index", "actual_grasp_node_indices", "first_grasp_node_indices",
+            "target_grasp_scoring_version", "goal_node_error", "goal_match",
             "goal_success", "any_node_success", "wrong_target_grasp_count",
         )},
         "task_failure_type": task_failure_type,

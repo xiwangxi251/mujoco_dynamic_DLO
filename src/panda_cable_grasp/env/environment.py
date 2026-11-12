@@ -1843,6 +1843,7 @@ class CableGraspEnv:
         self.target_body_id = self.cable_ids[len(self.cable_ids) // 2]
 
         self.grasp_state: GraspState | None = None
+        self._material_grasp_states: list[GraspState] | None = None
         self.success_hold = 0.0
         self._success_hold_object_index: int | None = None
         self.success_now = False
@@ -2474,6 +2475,7 @@ class CableGraspEnv:
             ).hexdigest()
 
         self.grasp_state = None
+        self._material_grasp_states = None
         self.success_hold = 0.0
         self._success_hold_object_index = None
         self.success_now = False
@@ -2663,6 +2665,7 @@ class CableGraspEnv:
             # Optional task predicate changes scoring only, never contact or motion.
             task_filter = getattr(self, "task_success_filter", None)
             if task_filter is not None:
+                self._update_material_grasp_states()
                 last_qualification = bool(task_filter(last_qualification))
             if self.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION:
                 if last_qualification:
@@ -3974,10 +3977,14 @@ class CableGraspEnv:
     def _physical_grasp_candidate(
         self,
     ) -> int | None:
+        candidates = self._physical_grasp_candidates()
+        return candidates[0] if candidates else None
+
+    def _physical_grasp_candidates(self) -> list[int]:
         """查找当前被两侧内指垫真实夹紧的局部线段。"""
         samples = self._pad_contact_samples()
         if not samples:
-            return None
+            return []
 
         contacted_bodies = {body_id for body_id, _, _ in samples}
         candidates: list[tuple[float, int]] = []
@@ -4017,10 +4024,59 @@ class CableGraspEnv:
             ))
             if distance <= self.config.max_pad_distance:
                 candidates.append((distance, center_body))
-        if not candidates:
-            return None
-        _, body_id = min(candidates)
-        return body_id
+        return [body for _, body in sorted(set(candidates))]
+
+    def _update_material_grasp_states(self) -> None:
+        """Track each held material strand independently for target scoring."""
+        now = float(self.data.time)
+        timestep = float(self.model.opt.timestep)
+        radius = self.config.grasp_contact_index_radius
+        pending = list(self._physical_grasp_candidates())
+        pairs = self._finger_body_contact_pairs()
+        states = []
+        for state in self._material_grasp_states or []:
+            index = self.cable_index[state.body_id]
+            object_index = self._node_object[index]
+            if np.linalg.norm(self.data.xpos[state.body_id] - self.pad_center_position) > 1.5 * self.config.max_pad_distance:
+                continue
+            neighbors = [body for body in pending
+                         if self._node_object[self.cable_index[body]] == object_index
+                         and abs(self.cable_index[body] - index) <= radius]
+            if neighbors:
+                body = min(neighbors, key=lambda b: (abs(self.cable_index[b] - index), b))
+                pending.remove(body)
+                state.body_id = body
+                state.last_bilateral_time = now
+                state.lost_contact_time = 0.0
+                if now - state.candidate_time + 1e-12 >= self.config.grasp_confirm_seconds:
+                    state.bilateral_confirmed = True
+            else:
+                fingers = {finger for body, finger in pairs
+                           if self._node_object[self.cable_index[body]] == object_index
+                           and abs(self.cable_index[body] - index) <= self.config.confirmed_grasp_contact_index_radius}
+                if state.bilateral_confirmed and {self.left_finger_id, self.right_finger_id} <= fingers:
+                    state.last_bilateral_time = now
+                    state.lost_contact_time = 0.0
+                else:
+                    state.lost_contact_time += timestep
+                    limit = (self.config.grasp_loss_seconds if state.bilateral_confirmed
+                             else self.config.grasp_candidate_gap_seconds)
+                    if state.lost_contact_time + 1e-12 >= limit:
+                        continue
+            states.append(state)
+        states.extend(GraspState(body, now, False, now, 0.0) for body in pending)
+        self._material_grasp_states = states
+
+    def confirmed_grasp_body_ids(self) -> tuple[int, ...]:
+        """All confirmed strands within the task's retention distance."""
+        if self._material_grasp_states is None:
+            return (self.grasp_state.body_id,) if self.grasp_confirmed else ()
+        now = float(self.data.time)
+        return tuple(sorted({state.body_id for state in self._material_grasp_states
+                             if state.bilateral_confirmed
+                             and now - state.last_bilateral_time <= self.config.grasp_loss_seconds
+                             and np.linalg.norm(self.data.xpos[state.body_id] - self.pad_center_position)
+                             <= self.config.max_pad_distance}))
 
     def _physical_grasp_geometry_valid(self) -> bool:
         if self.grasp_state is None:

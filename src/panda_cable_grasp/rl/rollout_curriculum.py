@@ -241,10 +241,10 @@ class RolloutMotionCurriculum(OrderedMotionCurriculum):
         p=self.output/'rollout_episodes.csv'
         self.extra_episode_fields = ('rigid_motion_nominal_speed', 'motion_frequency_scale',
             'initial_sector_coverage', 'initial_sector_fraction_used', 'initial_shape_source_seed',
-            'initial_cable_dx', 'initial_cable_dy', 'motion_profile_hash') if self.scene_family in {'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1'} else ()
-        if self.scene_family in {'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1'}:
+            'initial_cable_dx', 'initial_cable_dy', 'motion_profile_hash') if self.scene_family in {'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'} else ()
+        if self.scene_family in {'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'}:
             self.extra_episode_fields += ('initial_sector_yaw_deg',)
-        if self.scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1'}:
+        if self.scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'}:
             self.extra_episode_fields += ('initial_rigid_yaw_deg',)
         exists=p.exists()
         self.file=p.open('a',newline='');self.writer=csv.DictWriter(self.file,fieldnames=[

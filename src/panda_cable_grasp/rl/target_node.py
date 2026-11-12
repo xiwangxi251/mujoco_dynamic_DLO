@@ -31,6 +31,7 @@ class TargetNodeTask:
         self.wrong_penalty = 0.0
         self.fixed_index = None
         self.first_grasp_index = None
+        self.first_grasp_indices = ()
         self.first_grasp_correct = None
         self.first_position_reward_paid = False
         self.first_grasp_outside_reward_range = False
@@ -61,14 +62,27 @@ class TargetNodeTask:
         self.wrong_count = 0
         self.wrong_penalty = 0.0
         self.first_grasp_index = self.first_grasp_correct = None
+        self.first_grasp_indices = ()
         self.first_position_reward_paid = self.first_grasp_outside_reward_range = False
         self.previous_wrong = False
 
     def actual_index(self):
+        indices = self.actual_indices()
+        if indices:
+            return min(indices, key=lambda index: (abs(index - self.index), index))
+        if self.base._material_grasp_states is not None:
+            return None
         state = self.base.grasp_state
         return None if state is None else self.base.cable_index[state.body_id]
 
+    def actual_indices(self):
+        return tuple(sorted(self.base.cable_index[body]
+                            for body in self.base.confirmed_grasp_body_ids()))
+
     def matches(self):
+        if self.base._material_grasp_states is not None:
+            return any(abs(index - self.index) <= self.wrapper.rl_config.target_node_tolerance
+                       for index in self.actual_indices())
         actual = self.actual_index()
         return (actual is not None and
                 abs(actual - self.index) <= self.wrapper.rl_config.target_node_tolerance)
@@ -76,7 +90,10 @@ class TargetNodeTask:
     def qualify(self, physical_qualification):
         # Called once at each physics substep. Any-node success is measured in
         # parallel, while the base timer receives the continuous goal predicate.
-        if self.first_grasp_index is None and self.base.grasp_confirmed:
+        confirmed = (bool(self.actual_indices()) if getattr(self.base, '_material_grasp_states', None) is not None
+                     else self.base.grasp_confirmed)
+        if self.first_grasp_index is None and confirmed:
+            self.first_grasp_indices = self.actual_indices()
             self.first_grasp_index = self.actual_index()
             self.first_grasp_correct = bool(self.matches())
             if self.wrapper.rl_config.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
@@ -160,6 +177,7 @@ class TargetNodeTask:
         actual = self.actual_index()
         if self.first_grasp_index is None and pinched and actual is not None:
             # Also supports reward-sequence tests without a physics substep.
+            self.first_grasp_indices = self.actual_indices()
             self.first_grasp_index = actual
             self.first_grasp_correct = bool(self.matches())
         first_event = self.first_grasp_index is not None and not self.first_position_reward_paid
@@ -195,8 +213,11 @@ class TargetNodeTask:
             'goal_material_u': self.index / (len(self.base.cable_ids) - 1),
             'goal_node_tolerance': self.wrapper.rl_config.target_node_tolerance,
             'actual_grasp_node_index': actual,
+            'actual_grasp_node_indices': list(self.actual_indices()),
+            'first_grasp_node_indices': list(self.first_grasp_indices),
+            'target_grasp_scoring_version': 'any_confirmed_strand_v1',
             'goal_node_error': None if actual is None else abs(actual - self.index),
-            'goal_match': bool(self.base.grasp_confirmed and self.matches()),
+            'goal_match': bool(self.actual_indices() and self.matches()),
             'goal_success': bool(self.base.ever_success),
             'any_node_success': bool(self.any_success),
             'wrong_target_grasp_count': self.wrong_count,
@@ -204,7 +225,7 @@ class TargetNodeTask:
 
 
 def warm_start_policy(destination, checkpoint: Path):
-    """Expand the existing 99-D MLP, keeping a fresh optimizer and schedules."""
+    """Expand the 99-D MLP with fresh optimizer/schedules and unit action std."""
     from stable_baselines3 import PPO
     from .evaluate import checkpoint_action_mode, checkpoint_interface_version
     from .environment import action_interface_version
@@ -227,6 +248,9 @@ def warm_start_policy(destination, checkpoint: Path):
     old, new = source.policy.state_dict(), destination.policy.state_dict()
     if old.keys() != new.keys():
         raise ValueError('warm-start policy state keys differ')
+    if old['log_std'].shape != destination.action_space.shape:
+        raise ValueError('warm-start requires one Gaussian log_std per action')
+    source_std = old['log_std'].exp().detach().cpu().tolist()
     expanded = {'mlp_extractor.policy_net.0.weight', 'mlp_extractor.value_net.0.weight'}
     for key in new:
         if key in expanded:
@@ -234,12 +258,26 @@ def warm_start_policy(destination, checkpoint: Path):
                 raise ValueError('unexpected first-layer shape: ' + key)
             new[key].zero_()
             new[key][:, :99] = old[key]
+        elif key == 'log_std':
+            # Fresh exploration amplitude, independent of the learned source
+            # noise. Network weights still transfer; checkpoint resumes do not
+            # call this warm-start function.
+            new[key] = old[key].new_zeros(old[key].shape)
         elif old[key].shape == new[key].shape:
             new[key] = old[key].clone()
         else:
             raise ValueError('incompatible warm-start parameter: ' + key)
     destination.policy.load_state_dict(new, strict=True)
+    actual_log_std = destination.policy.log_std.detach().cpu().numpy()
+    if not np.array_equal(actual_log_std, np.zeros(destination.action_space.shape)):
+        raise RuntimeError('warm-start action log_std was not reset to zero')
+    exploration = dict(version='reset_unit_std_v1', source_action_std=source_std,
+        initial_log_std=actual_log_std.tolist(),
+        initial_action_std=destination.policy.log_std.exp().detach().cpu().tolist(),
+        action_std_trainable=bool(destination.policy.log_std.requires_grad))
+    destination.target_warm_start_exploration = exploration
     return {'source': str(checkpoint.resolve()),
             'source_sha256': hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
             'source_timesteps': int(source.num_timesteps),
-            'optimizer_transferred': False, 'new_goal_columns': 'zero initialized'}
+            'optimizer_transferred': False, 'new_goal_columns': 'zero initialized',
+            'exploration': exploration}

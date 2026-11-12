@@ -27,11 +27,13 @@ def test_torques_match_reference_drive():
         np.testing.assert_allclose(actual.sum(), 0., rtol=0., atol=1e-15)
 
 
-def test_scenes_are_standalone_and_serializable():
+def test_scenes_are_serializable_and_in_the_two_wave_family():
     for name in (SHAPE, COMBINED):
         scenario = get_scenario(name)
         assert ScenarioConfig.from_dict(scenario.asdict()) == scenario
-        assert all(name not in members for members in SCENARIO_FAMILIES.values())
+        assert name in SCENARIO_FAMILIES['cable_x075_two_wave_period2_v1']
+        assert all(name not in members for family, members in SCENARIO_FAMILIES.items()
+                   if family != 'cable_x075_two_wave_period2_v1')
 
 
 def test_scene_placements_and_matched_wave_forces():

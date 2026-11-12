@@ -70,6 +70,12 @@ def main():
                         status.update(status='complete', completed=manifest['budget'],
                                       final_model_sha256=hashlib.sha256(model_path.read_bytes()).hexdigest(),
                                       last_progress_at=utc(now))
+                        atomic(output/'training_summary.json', dict(
+                            run_id=manifest['run_id'], status='complete', timesteps=metadata['num_timesteps'],
+                            source_commit=manifest.get('source_commit'),
+                            configuration_sha256=manifest['configuration_sha256'],
+                            final_model_sha256=status['final_model_sha256'],
+                            normal_training=True, completed_at=utc(now)))
                     status['experiment_state'] = status['status']
                     atomic(status_path,status)
                     return

@@ -177,7 +177,21 @@ def resolve_global_schedule(args, saved, starting_timesteps):
             learning_rate_initial=args.learning_rate_initial, learning_rate_final=args.learning_rate_final,
             entropy_coef_initial=args.entropy_coef_initial, entropy_coef_final=args.entropy_coef_final)
     else:return None
-    if starting_timesteps + args.timesteps > result['total_timesteps']:
+    continuation_total = getattr(args, 'continuation_total_timesteps', 0)
+    if continuation_total:
+        if not saved or not getattr(args, 'resume', None):
+            raise ValueError('Continuation budget requires a resumed global schedule')
+        if continuation_total < max(starting_timesteps, result['total_timesteps']):
+            raise ValueError('Continuation budget cannot shorten the saved horizon or progress')
+        previous_total = result.get('continuation_total_timesteps', continuation_total)
+        if previous_total != continuation_total and not (
+            getattr(args, 'target_dynamic_course', False) and continuation_total > previous_total
+        ):
+            raise ValueError('Continuation budget differs from checkpoint')
+        result['continuation_total_timesteps'] = continuation_total
+    elif result.get('continuation_total_timesteps'):
+        raise ValueError('Resumed continuation requires its explicit total budget')
+    if starting_timesteps + args.timesteps > (continuation_total or result['total_timesteps']):
         raise ValueError('Requested sample budget exceeds global schedule horizon')
     return result
 
@@ -211,6 +225,12 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             if default is not None:
                 values.setdefault(field, default)
         values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
+        if getattr(args, 'target_selection_course', None) is not None:
+            values['target_selection_course'] = bool(args.target_selection_course)
+        if getattr(args, 'target_selection_wide_reward', None) is not None:
+            values['target_selection_wide_reward'] = bool(args.target_selection_wide_reward)
+        if values["target_reward_profile"] == "session_target_e7_v1":
+            values.update(target_node_task=True, target_node_tolerance=2, lift_only_mode_enabled=True)
         if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
                 and (inherited is None or getattr(args, 'resume_legacy_full6', False))):
             values.update(target_node_task=True, target_node_tolerance=2,
@@ -245,6 +265,8 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         action_workspace_path=str(args.action_workspace.resolve()) if getattr(args, 'action_workspace', None) else None,
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
         target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
+        target_selection_course=bool(getattr(args, 'target_selection_course', False)),
+        target_selection_wide_reward=bool(getattr(args, 'target_selection_wide_reward', False)),
         target_node_task=getattr(args, "target_node_task", False),
         target_u_min=getattr(args, "target_u_min", 1.0 / 6.0),
         target_u_max=getattr(args, "target_u_max", 5.0 / 6.0),
@@ -400,6 +422,16 @@ def make_configured_env(
     if getattr(args, 'future_geometry', False):
         from .future_geometry import FutureGeometryObservation
         return FutureGeometryObservation(env)
+    if getattr(args, "target_reward_profile", None) == "session_target_e7_v1":
+        if getattr(args, 'target_selection_course', False):
+            from .target_selection import configure_selection, PairedTargetResets
+            configure_selection(env, args.resume, args.workspace_scene_family)
+            with np.load(args.replay_bank_dir/'replay_src_shape_fixed080_collision_v1.npz') as bank:
+                seeds = bank['seeds'].copy()
+            env = PairedTargetResets(env, seeds, seed)
+        else:
+            from .target_e7 import configure_initial
+            configure_initial(env, args.resume, args.workspace_scene_family)
     return env
 
 
@@ -1010,7 +1042,7 @@ def parse_args() -> argparse.Namespace:
         metavar="{" + ",".join(ACTIVE_SCENARIO_FAMILIES) + "}",
         help="Active scene family; archived family names remain accepted for saved configurations")
     parser.add_argument("--target-node-task", action="store_true")
-    parser.add_argument("--target-reward-profile", choices=("legacy", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
+    parser.add_argument("--target-reward-profile", choices=("legacy", "session_target_e7_v1", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
     parser.add_argument("--rl-config-file", type=Path,
                         help="explicit reference RLConfig JSON; preserves its non-target reward/action values")
     parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
@@ -1034,8 +1066,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-u-min", type=float, default=1.0 / 6.0)
     parser.add_argument("--target-u-max", type=float, default=5.0 / 6.0)
     parser.add_argument("--target-node-tolerance", type=int, default=2)
+    parser.add_argument('--target-selection-course', action=argparse.BooleanOptionalAction, default=None,
+                        help='opt-in paired-state target selection course and bounded wrong-grasp feedback')
+    parser.add_argument('--target-dynamic-course', action='store_true',
+                        help='continue a target model with the fixed five-million-step dynamic course')
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
+    parser.add_argument('--target-scratch-init', action='store_true',
+                        help='record fresh target initialization; reject warm-start or incompatible resume')
     parser.add_argument("--timesteps", type=int, default=20_000_000,
                         help="additional training samples in this invocation; default: 20 million")
     parser.add_argument(
@@ -1291,6 +1329,8 @@ def parse_args() -> argparse.Namespace:
                         help='Per-scene promotion thresholds; fast uses 40/50/40%% and one complete window')
     parser.add_argument('--schedule-total-timesteps', type=int, default=0,
                         help='Global schedule horizon; preserved in checkpoint across continuations')
+    parser.add_argument('--continuation-total-timesteps', type=int, default=0,
+                        help='Explicit resumed cumulative budget beyond the unchanged schedule; hold final values after its horizon')
     action_workspace_group = parser.add_mutually_exclusive_group()
     action_workspace_group.add_argument(
         '--action-workspace', type=Path,
@@ -1302,6 +1342,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument('--ordinary-family-curriculum', action=argparse.BooleanOptionalAction, default=None,
                         help='Map ordinary L1 curriculum to the selected placement family; enabled by default rollout course')
+    parser.add_argument('--target-selection-wide-reward', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     from .target_defaults import configure_target_training_defaults
     try:
@@ -1310,11 +1351,28 @@ def parse_args() -> argparse.Namespace:
         from .resume_environment import configure_resume_environment
         configure_resume_environment(args, sys.argv[1:])
         configure_target_training_defaults(args, sys.argv[1:])
+        if args.target_selection_course is None:
+            inherited_selection = getattr(args, '_resume_rl_config', {}) or {}
+            if args.rl_config_file is not None:
+                from .resume_config import read_rl_values
+                inherited_selection = dict(inherited_selection, **read_rl_values(args.rl_config_file))
+            args.target_selection_course = bool(inherited_selection.get('target_selection_course', False))
+        if args.target_selection_wide_reward is None:
+            wide_values = getattr(args, '_resume_rl_config', {}) or {}
+            if args.rl_config_file is not None:
+                from .resume_config import read_rl_values
+                wide_values = dict(wide_values, **read_rl_values(args.rl_config_file))
+            args.target_selection_wide_reward = bool(wide_values.get('target_selection_wide_reward', False))
         configure_ordinary_reward_default(args)
         from .training_defaults import configure_training_defaults
         configure_training_defaults(args, sys.argv[1:])
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
+    if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
+            or args.replay_bank_dir is None):
+        parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
+    if args.target_scratch_init and (args.warm_start is not None or not args.target_selection_course):
+        parser.error('--target-scratch-init requires the target selection course and forbids --warm-start')
     try:
         configure_action_workspace_default(args)
     except (ValueError, OSError, TypeError) as error:
@@ -1348,14 +1406,14 @@ def parse_args() -> argparse.Namespace:
             parser.error("Workspace scene family cannot be combined with an explicit training scenario list")
         args.training_scenarios = ",".join(WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family])
     if args.action_workspace is not None:
-        if args.target_node_task or args.action_mode != 'task_space_vertical_down':
+        if (args.target_node_task and args.target_reward_profile != 'session_target_e7_v1') or args.action_mode != 'task_space_vertical_down':
             parser.error('Action workspace requires ordinary vertical-down task space')
         from .action_workspace import ActionWorkspace
         try:
             ActionWorkspace(args.action_workspace)
         except (ValueError, KeyError, OSError) as error:
             parser.error(str(error))
-    if args.ordinary_family_curriculum and (args.target_node_task or args.workspace_scene_family not in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1', 'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1')):
+    if args.ordinary_family_curriculum and (args.target_node_task or args.workspace_scene_family not in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1', 'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1')):
         parser.error('Ordinary family curriculum requires an explicit cable x075 scene family')
     if args.target_workspace is not None:
         if not args.target_node_task or args.observation_mode != "state":
@@ -1544,7 +1602,7 @@ def parse_args() -> argparse.Namespace:
     if args.ordinary_family_curriculum:
         suffix = {'cable_x075_force_v1': '_x075_force_v1', 'cable_x075_surface_v1': '_x075_surface_v1', 'cable_x075_sector_speed_v1': '_x075_sector_speed_v1', 'cable_x075_sector_speed_v2': '_x075_sector_speed_v2'}.get(args.workspace_scene_family, '_x075_v1')
         variant = lambda name: 'dev_' + name.removeprefix('id_') + suffix
-        if args.workspace_scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1'}:
+        if args.workspace_scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'}:
             from ..scenarios.registry import CABLE_X075_SOURCE_NAMES
             variants = dict(zip(CABLE_X075_SOURCE_NAMES, WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family]))
             variant = variants.__getitem__
@@ -1837,6 +1895,9 @@ def main() -> None:
         model.learning_rate = learning_rate
         model.lr_schedule = learning_rate
 
+    if rl_config_from_args(args).target_selection_signed_reward and model.gamma != .995:
+        vector_env.close()
+        raise ValueError('signed selection potential requires actual PPO gamma=0.995')
     saved_global_schedule = getattr(model, 'training_global_schedule', None)
     from .future_geometry import PROTOCOL as FUTURE_PROTOCOL, resolve_future_mode
     resolve_future_mode(args.future_geometry, model=model)
@@ -1853,6 +1914,12 @@ def main() -> None:
     if args.warm_start is not None:
         from .target_node import warm_start_policy
         warm_start_record = warm_start_policy(model, args.warm_start)
+    if args.target_scratch_init:
+        from .scratch_initialization import record_scratch_initialization, validate_scratch_resume
+        if args.resume is None:
+            record_scratch_initialization(model)
+        else:
+            validate_scratch_resume(model)
     from .penalty_ramp import resolve_schedule, apply_progress
     from .target_defaults import checkpoint_configuration
     if args.penalty_ramp_reference_workers is not None and args.penalty_ramp_reference_workers < 1:
@@ -1950,6 +2017,21 @@ def main() -> None:
             curriculum=curriculum_callback,
             seed_pool_size=args.eval_seed_pool_size,
         ))
+    if args.target_reward_profile == "session_target_e7_v1":
+        if args.target_selection_course:
+            from .target_selection import SelectionCurriculum
+            if args.target_dynamic_course:
+                from .target_dynamic import DynamicTargetCurriculum as SelectionCurriculum
+            callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family,
+                wide=args.target_selection_wide_reward,
+                pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward,
+                signed=rl_config_from_args(args).target_selection_signed_reward))
+        else:
+            from .target_e7 import TargetAdaptationCurriculum
+            callback_items.insert(0, TargetAdaptationCurriculum(args.output, args.workspace_scene_family))
+    if args.target_selection_course:
+        from .selection_checkpoint import SelectionRecoveryCheckpoint
+        callback_items.append(SelectionRecoveryCheckpoint(args.output))
     callbacks = CallbackList(callback_items)
     from .workspace import WorkspaceMask, workspace_stages
     resolved_workspace_stages = workspace_stages(args.training_scenario_names) if args.workspace_curriculum else None
@@ -2282,6 +2364,26 @@ def main() -> None:
     if not args.target_node_task and args.ordinary_reward_profile in {'legacy', 'session_height_v1'}:
         from .cable_fraction_credit import CableFractionCredit
         configuration['cable_lift_reward_version'] = CableFractionCredit.version
+    if args.target_reward_profile == "session_target_e7_v1":
+        from .target_e7 import PROTOCOL
+        configuration.update(target_adaptation_protocol=PROTOCOL,
+            workspace_goal_sampling="static_initial_xy_dynamic_all_material_v1",
+            reward_accounting_version="ordinary_e7_target_qualified_v1",
+            lift_reward_holding_version="ordinary_peak_geometry_with_target_holding_v1",
+            cable_lift_reward_qualification_version="ordinary_fraction_with_target_holding_v1",
+            rl_success_definition="ordinary lift geometry AND confirmed assigned material grasp, continuous 0.8s at 500Hz",
+            hold_reward_timer_version="target_qualified_public_geometry_hold_v1",
+            continuous_approach_reward_version="continuous_geometric_potential_v1")
+    if args.target_selection_course:
+        from .target_selection import selection_protocol, selection_version
+        pregrasp = rl_config_from_args(args).target_selection_pregrasp_reward
+        signed = rl_config_from_args(args).target_selection_signed_reward
+        configuration.update(target_selection_protocol=selection_protocol(args.target_selection_wide_reward, pregrasp, signed),
+            reward_accounting_version=('ordinary_e7_'+selection_version(True, True, signed) if pregrasp else
+                'ordinary_e7_target_selection_wide_v1' if args.target_selection_wide_reward else 'ordinary_e7_target_selection_v2'),
+            target_adaptation_protocol=None)
+    if args.target_scratch_init:
+        configuration['target_scratch_initialization'] = model.target_scratch_initialization
     (args.output / "training_config.json").write_text(
         json.dumps(configuration, ensure_ascii=False, indent=2), encoding="utf-8"
     )
