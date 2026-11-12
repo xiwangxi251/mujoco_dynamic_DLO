@@ -52,6 +52,9 @@ class RLConfig:
     lift_only_mode_enabled: bool = False
     action_workspace_path: str | None = None
     action_workspace_sha256: str | None = None
+    contact_boundary_reward_per_m: float = 0.
+    contact_boundary_memory_seconds: float = .3
+    contact_boundary_scene_names: tuple[str, ...] = ()
     target_reward_profile: str = "legacy"
     target_position_reward_radius: int = 4
     target_wrong_event_penalty: float = 2.0
@@ -232,6 +235,16 @@ class RLConfig:
             for value in (self.target_wrong_event_penalty, self.target_wrong_event_cap):
                 if not np.isfinite(value) or value < 0:
                     raise ValueError("target wrong-event penalties must be finite and nonnegative")
+        if (not np.isfinite(self.contact_boundary_reward_per_m)
+                or self.contact_boundary_reward_per_m < 0
+                or not np.isfinite(self.contact_boundary_memory_seconds)
+                or self.contact_boundary_memory_seconds < 0):
+            raise ValueError('Invalid contact boundary reward coefficient or time window')
+        if self.contact_boundary_reward_per_m > 0 and not self.contact_boundary_scene_names:
+            raise ValueError('Contact boundary reward requires explicit scene names')
+        for name in self.contact_boundary_scene_names:
+            if get_scenario(name).motion_type.value != 'shape':
+                raise ValueError('Contact boundary reward is scoped to pure deformation scenes')
         if self.cable_sample_count != 14:
             raise ValueError("cable_sample_count must be 14 for the 99-D baseline")
         for name in (
@@ -2475,6 +2488,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             _,
         ) = self._capture_corridor_terms(nearest_point)
         self._previous_alignment_potential = self._alignment_potential
+        if not hasattr(self, '_contact_boundary_reward'):
+            self._contact_boundary_reward = None
+            if self.rl_config.contact_boundary_reward_per_m > 0:
+                from .contact_boundary_reward import ContactBoundaryReward
+                self._contact_boundary_reward = ContactBoundaryReward(
+                    self.base_env, self._action_workspace, self.rl_config)
+                self.base_env.physics_step_observer = self._contact_boundary_reward.observe_physics
+        if self._contact_boundary_reward is not None:
+            self._contact_boundary_reward.reset()
         return self._observation(), self._augment_info(info)
 
     @cached_contact_reads
@@ -2493,6 +2515,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             mujoco_action = self._recover_ik_failure(error, normalized_action)
         command = self._ik_execution_command
         self._ik_execution_command = None
+        if self._contact_boundary_reward is not None:
+            self._contact_boundary_reward.begin_step()
         if command is None:
             _, _, base_success, truncated, info = self.base_env.step(mujoco_action)
         else:
@@ -2529,6 +2553,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 terminal=bool(task_success or truncated))
             reward = float(sum(reward_components.values()))
 
+        if self._contact_boundary_reward is not None:
+            boundary_reward, boundary_info = self._contact_boundary_reward.update()
+            reward_components['reward_contact_boundary'] = boundary_reward
+            info.update(boundary_info)
+            reward = float(sum(reward_components.values()))
         self._episode_return += reward
         self._episode_steps += 1
         if self._workspace is not None:

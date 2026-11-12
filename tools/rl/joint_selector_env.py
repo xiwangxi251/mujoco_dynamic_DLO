@@ -83,6 +83,8 @@ class Episode:
         self.window_remainder = 0
         self.ever_held = self.lost_grasp = self.regrasped = False
         self.low_return = self.upper_return = 0.
+        self.boundary_return = 0.
+        self.all_outside = False
         return self.high_observation()
 
     def observe_lift(self, lift):
@@ -183,7 +185,9 @@ class Episode:
             with torch.no_grad():
                 action_t,value,logp = self.low(torch.from_numpy(obs[None]),deterministic=demo or deterministic)
             raw = action_t.numpy()[0]
-            self.obs,reward,strict,timeout,_ = self.env.step(np.clip(raw,-1.,1.))
+            self.obs,reward,strict,timeout,info = self.env.step(np.clip(raw,-1.,1.))
+            self.boundary_return += float(info.get('reward_contact_boundary', 0.))
+            self.all_outside |= not bool(np.any(self.env.goal.inside_xy()))
             self.steps += 1
             done = bool(self.lifted or strict or timeout)
             if strict and not self.lifted:
@@ -217,6 +221,7 @@ class Episode:
                            steps=self.steps,switches=self.switches,choices=self.choices,
                            lost=int(self.lost_grasp),regrasp=int(self.regrasped),
                            regrasp_success=int(self.regrasped and self.lifted),
+                           boundary_return=self.boundary_return,all_outside=int(self.all_outside),
                            upper_return=self.upper_return,lower_return=self.low_return)
         return used, upper_reward, done, metrics, lower, next_value, teacher
 
