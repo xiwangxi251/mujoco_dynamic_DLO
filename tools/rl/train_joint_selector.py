@@ -183,7 +183,10 @@ class Trainer:
             scene_family=recording.INPUT.get('scene_family'),scene_names=list(SCENES),
             scene_weights=dict(zip(SCENES,self.weights)),
             recent_training={n:dict(episodes=len(rows),successes=sum(x['success'] for x in rows),
-                regrasp_successes=sum(x['regrasp_success'] for x in rows)) for n,rows in self.recent.items()},
+                regrasp_successes=sum(x['regrasp_success'] for x in rows),
+                all_outside_episodes=sum(x.get('all_outside',0) for x in rows),
+                boundary_return_mean=float(np.mean([x.get('boundary_return',0.) for x in rows])) if rows else 0.)
+                for n,rows in self.recent.items()},
             last_update=self.last_stats)
         recording.save(OUT/'training_status.json',record | details)
 
