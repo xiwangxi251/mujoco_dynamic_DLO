@@ -4,6 +4,7 @@ from argparse import Namespace
 import hashlib
 import json
 from pathlib import Path
+import sys
 import time
 
 import gymnasium as gym
@@ -13,6 +14,7 @@ from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
 
 import train_joint_selector as training
 from train_joint_selector import Trainer, Learner, HIGH_GAMMA, LOW_GAMMA, recording
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'evaluation'))
 from supervise_static_point_scan import resources
 
 
