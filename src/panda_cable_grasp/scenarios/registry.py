@@ -1540,6 +1540,13 @@ CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES = tuple(
     name.rsplit("_sector_speed_", 1)[0] + "_fixed080_collision_v1"
     for name in CABLE_X075_SECTOR_SPEED_V3_SCENARIO_NAMES
 )
+CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES = tuple(
+    {
+        'dev_shape_nominal_current_x075_fixed080_collision_v1': 'cable_two_wave_period2_v1',
+        'dev_combined_l1_nominal_x075_fixed080_collision_v1': 'cable_two_wave_period2_combined_v1',
+    }.get(name, name)
+    for name in CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES
+)
 SCENARIO_FAMILIES = {
     "cable_x075_v1": CABLE_X075_SCENARIO_NAMES,
     "cable_x075_force_v1": CABLE_X075_FORCE_SCENARIO_NAMES,
@@ -1548,12 +1555,13 @@ SCENARIO_FAMILIES = {
     "cable_x075_sector_speed_v2": CABLE_X075_SECTOR_SPEED_V2_SCENARIO_NAMES,
     "cable_x075_sector_speed_v3": CABLE_X075_SECTOR_SPEED_V3_SCENARIO_NAMES,
     "cable_x075_fixed080_collision_v1": CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES,
+    "cable_x075_two_wave_period2_v1": CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES,
 }
 # Daily entry points. Keep the complete historical map above for saved configs
 # and existing tools; do not remove v2 members reused by the active v3 family.
 ACTIVE_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
-    if name in {'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_length_half_one_v1'}
+    if name in {'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1', 'cable_x075_length_half_one_v1'}
 }
 HISTORICAL_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
@@ -1735,6 +1743,7 @@ __all__ = [
     "CABLE_X075_FORCE_SCENARIO_NAMES",
     "CABLE_X075_SURFACE_SCENARIO_NAMES",
     "CABLE_X075_REPLAY_SCENARIO_NAMES",
+    "CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES",
     "LEGACY_PPO_SIX_SOURCE_NAMES",
     "SCENARIO_FAMILIES",
     "ACTIVE_SCENARIO_FAMILIES",

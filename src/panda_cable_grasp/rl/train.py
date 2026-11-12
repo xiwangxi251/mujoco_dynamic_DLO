@@ -1413,7 +1413,7 @@ def parse_args() -> argparse.Namespace:
             ActionWorkspace(args.action_workspace)
         except (ValueError, KeyError, OSError) as error:
             parser.error(str(error))
-    if args.ordinary_family_curriculum and (args.target_node_task or args.workspace_scene_family not in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1', 'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1')):
+    if args.ordinary_family_curriculum and (args.target_node_task or args.workspace_scene_family not in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1', 'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1')):
         parser.error('Ordinary family curriculum requires an explicit cable x075 scene family')
     if args.target_workspace is not None:
         if not args.target_node_task or args.observation_mode != "state":
@@ -1602,7 +1602,7 @@ def parse_args() -> argparse.Namespace:
     if args.ordinary_family_curriculum:
         suffix = {'cable_x075_force_v1': '_x075_force_v1', 'cable_x075_surface_v1': '_x075_surface_v1', 'cable_x075_sector_speed_v1': '_x075_sector_speed_v1', 'cable_x075_sector_speed_v2': '_x075_sector_speed_v2'}.get(args.workspace_scene_family, '_x075_v1')
         variant = lambda name: 'dev_' + name.removeprefix('id_') + suffix
-        if args.workspace_scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1'}:
+        if args.workspace_scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'}:
             from ..scenarios.registry import CABLE_X075_SOURCE_NAMES
             variants = dict(zip(CABLE_X075_SOURCE_NAMES, WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family]))
             variant = variants.__getitem__

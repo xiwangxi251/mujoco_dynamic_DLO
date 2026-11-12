@@ -180,6 +180,7 @@ class Trainer:
             started_at=self.started_at,heartbeat_at=stamp(),lower_steps=self.steps,
             budget=self.args.steps,freeze_until=self.args.freeze,upper_steps=self.upper_steps,
             completed_training_episodes=self.episodes,demo_steps=self.demo_steps,workers=self.args.workers,
+            scene_family=recording.INPUT.get('scene_family'),scene_names=list(SCENES),
             scene_weights=dict(zip(SCENES,self.weights)),
             recent_training={n:dict(episodes=len(rows),successes=sum(x['success'] for x in rows),
                 regrasp_successes=sum(x['regrasp_success'] for x in rows)) for n,rows in self.recent.items()},
@@ -192,6 +193,7 @@ class Trainer:
             episodes=self.episodes,demo_steps=self.demo_steps,weights=self.weights,
             rates=self.rates,recent={n:list(rows) for n,rows in self.recent.items()},next_mix=self.next_mix,
             torch_rng=torch.get_rng_state(),config=vars(self.args)|{'resume':False})
+        state.update(scene_names=list(SCENES),scene_family=recording.INPUT.get('scene_family'))
         torch.save(state,temporary)
         temporary.replace(self.ckpt)
         self.last_save = self.steps
@@ -199,6 +201,9 @@ class Trainer:
     def restore(self,state):
         expected = vars(self.args)|{'resume':False}
         assert state['config']==expected
+        saved_scenes = tuple(state.get('scene_names',state['recent']))
+        if saved_scenes != SCENES:
+            raise ValueError('Checkpoint scenes differ. Migrate with migrate_joint_scene_family.py before resuming.')
         for name in ('steps','upper_steps','episodes','demo_steps','weights','rates','next_mix'):
             setattr(self,name,state[name])
         for name,rows in state['recent'].items():

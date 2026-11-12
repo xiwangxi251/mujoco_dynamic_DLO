@@ -1,5 +1,6 @@
 """Simulation workers for joint node selection and target-conditioned grasping."""
 from pathlib import Path
+import os
 import sys
 import traceback
 
@@ -8,9 +9,18 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'recording'))
 import record_eval7x10 as recording
+from panda_cable_grasp.scenarios.registry import MotionType, SCENARIO_FAMILIES, get_scenario
+
+SCENE_FAMILY = os.environ.get('VIDEO_SCENE_FAMILY', recording.INPUT.get('scene_family'))
+if SCENE_FAMILY:
+    source_family = recording.INPUT.get('scene_family', 'cable_x075_fixed080_collision_v1')
+    scene_mapping = dict(zip(SCENARIO_FAMILIES[source_family], SCENARIO_FAMILIES[SCENE_FAMILY], strict=True))
+    recording.INPUT = dict(recording.INPUT, scene_family=SCENE_FAMILY, scene_catalog=[
+        dict(item, name=scene_mapping[item['name']]) for item in recording.INPUT['scene_catalog']
+    ])
 
 SCENES = tuple(item['name'] for item in recording.INPUT['scene_catalog'])
-STATIC = set(SCENES[:2])
+STATIC = {name for name in SCENES if get_scenario(name).motion_type is MotionType.STATIC}
 MACRO = 25
 SWITCH_COST = .003
 LOW_GAMMA = .995
