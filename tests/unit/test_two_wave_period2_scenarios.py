@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig
+from panda_cable_grasp.env.environment import CableGraspEnv, EnvConfig, RIGID_MOTION_START_Y
 from panda_cable_grasp.env.sector_placement import STATIC_SECTOR, centerline_centroid
 from panda_cable_grasp.env.two_wave_drive import body_torques_z
 from panda_cable_grasp.scenarios.registry import SCENARIO_FAMILIES, ScenarioConfig, get_scenario
@@ -34,23 +34,28 @@ def test_scenes_are_standalone_and_serializable():
         assert all(name not in members for members in SCENARIO_FAMILIES.values())
 
 
-def test_paired_reset_and_combined_forces():
+def test_scene_placements_and_matched_wave_forces():
     envs = [
         CableGraspEnv(EnvConfig(robot="nero", **get_scenario(name).to_env_overrides()))
         for name in (SHAPE, COMBINED)
     ]
     try:
-        poses, phases, torques = [], [], []
+        phases, torques = [], []
         # Trial 02 was among the reference episodes re-placed for the center rule.
         for env in envs:
             _, info = env.reset(seed=202611031)
             nodes = env.data.xpos[env.cable_ids].copy()
-            assert STATIC_SECTOR.contains_xy(centerline_centroid(nodes)[:2])
-            assert STATIC_SECTOR.contains_xy(nodes[:, :2]).mean() >= .3
+            center_in_sector = STATIC_SECTOR.contains_xy(centerline_centroid(nodes)[:2])
+            if env.config.motion_mode == "shape":
+                assert center_in_sector
+                assert STATIC_SECTOR.contains_xy(nodes[:, :2]).mean() >= .3
+            else:
+                assert not center_in_sector
+                np.testing.assert_allclose(env.rigid_motion_com_y, RIGID_MOTION_START_Y, atol=1e-12)
+                np.testing.assert_allclose(env._rigid_reference_com_xy[1], RIGID_MOTION_START_Y, atol=1e-12)
             assert np.all(nodes[:, :2] >= env.table_xy_min + env.cable_radius - 1e-10)
             assert np.all(nodes[:, :2] <= env.table_xy_max - env.cable_radius + 1e-10)
             np.testing.assert_array_equal(env.model.body_parentid[env.cable_ids[1:]], env.cable_ids[:-1])
-            poses.append(nodes)
             phases.append(info["two_wave_drive"]["phases_rad"])
 
             env.data.time = 1.
@@ -64,7 +69,6 @@ def test_paired_reset_and_combined_forces():
                 np.testing.assert_array_equal(wrench[:, :3], 0.)
             else:
                 assert wrench[:, 1].sum() > 0.
-        np.testing.assert_array_equal(poses[0], poses[1])
         np.testing.assert_array_equal(phases[0], phases[1])
         np.testing.assert_array_equal(torques[0], torques[1])
         _, repeated = envs[0].reset(seed=202611031)

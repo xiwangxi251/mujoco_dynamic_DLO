@@ -627,21 +627,27 @@ class EnvConfig:
             raise ValueError('Unsupported initial placement version')
         if self.initial_placement_version == two_wave_drive.PLACEMENT and self.motion_regularity != two_wave_drive.REGULARITY:
             raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        two_wave_combined = (
+            self.motion_regularity == two_wave_drive.REGULARITY and self.motion_mode == 'combined'
+        )
         if self.motion_regularity == two_wave_drive.REGULARITY and (
                 self.motion_mode not in {'shape', 'combined'} or self._uses_object_scene
                 or self.initial_shape_bank is not None
-                or self.initial_placement_version != two_wave_drive.PLACEMENT
-                or self.initial_placement_min_fraction != .3 or self.initial_placement_fallback_fraction != .3
-                or (self.motion_mode == 'combined' and (
-                    self.motion_profile_version != 'rigid_level1_single_pass_v2'
+                or (not two_wave_combined and (
+                    self.initial_placement_version != two_wave_drive.PLACEMENT
+                    or self.initial_placement_min_fraction != .3
+                    or self.initial_placement_fallback_fraction != .3))
+                or (two_wave_combined and (
+                    self.initial_placement_version != 'simple_rigid_yaw_v3'
+                    or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                     or self.rigid_drive_version != 'surface_velocity_v1'))):
-            raise ValueError('The period-2 two-wave drive requires centered cable placement and optional L1 surface motion')
+            raise ValueError('The period-2 two-wave drive requires centered shape placement or L1 surface-motion placement')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
-                self.motion_mode != 'rigid'
+                (self.motion_mode != 'rigid' and not two_wave_combined)
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                 or self.initial_shape_bank is not None
                 or self.n_objects != 1 or self.object_family != 'cable'):
-            raise ValueError('Simple rigid yaw requires a single simple-initial L1 rigid cable')
+            raise ValueError('Simple rigid yaw requires a single simple-initial L1 cable')
         if self.initial_placement_version in {'sector_fraction_v1', 'sector_fraction_yaw_v2'} and (
                 self.motion_mode != 'static' or self.n_objects != 1 or self.object_family != 'cable'):
             raise ValueError('Sector placement requires a single static cable')
@@ -2245,11 +2251,17 @@ class CableGraspEnv:
                 obj.progress = 0.0
                 obj.exited = False
             self._update_target_object()
-        elif self.config.initial_placement_version == two_wave_drive.PLACEMENT:
+        elif self.config.motion_regularity == two_wave_drive.REGULARITY:
+            combined = self.config.motion_mode == "combined"
             self.initial_cable_translation[:] = 0.0
             heading = math.atan2(*(base_cable_xy[-1] - base_cable_xy[0])[::-1])
+            desired_com = base_cable_xy.mean(axis=0)
+            if combined:
+                heading += math.radians(self._initial_rigid_yaw_deg)
+                desired_com = np.array([base_com_xy[0] + dx, RIGID_MOTION_START_Y])
+                self.initial_cable_translation[:] = desired_com - base_com_xy
             self._set_curved_initial_shape(
-                desired_com_xy=base_cable_xy.mean(axis=0),
+                desired_com_xy=desired_com,
                 randomize=False,
                 check_rigid_motion_sweep=False,
                 tangents_override=np.full(len(self.cable_ids) - 1, heading),
@@ -2261,6 +2273,16 @@ class CableGraspEnv:
                 mujoco.mj_step(self.model, self.data)
             self.data.time = 0.0
             self.data.qvel[:] = 0.0
+            if combined:
+                # Passive settling may move the COM slightly. Anchor the L1
+                # path at its canonical start using the actual settled shape.
+                mujoco.mj_forward(self.model, self.data)
+                settled_com = np.average(
+                    self.data.xpos[self.cable_ids, :2], axis=0, weights=self.cable_mass,
+                )
+                shift = desired_com - settled_com
+                self.data.qpos[self.cable_free_qadr:self.cable_free_qadr + 2] += shift
+                self.initial_cable_translation[:] += shift
         elif uses_curved_initial_shape:
             # 所有新实验场景共享随机弯曲初始分布；相同seed可配对比较。
             if self._uses_l12_motion:

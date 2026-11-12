@@ -239,21 +239,28 @@ class ScenarioConfig:
             raise ValueError('Unsupported initial placement version')
         if self.initial_placement_version == 'sector_center_yaw_v1' and self.regularity is not MotionRegularity.TWO_WAVE_PERIOD2:
             raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        two_wave_combined = (
+            self.regularity is MotionRegularity.TWO_WAVE_PERIOD2
+            and self.motion_type is MotionType.COMBINED
+        )
         if self.regularity is MotionRegularity.TWO_WAVE_PERIOD2 and (
                 not self.uses_shape_motion or self.n_objects != 1 or self.object_family != 'cable'
                 or self.initial_shape_bank is not None
-                or self.initial_placement_version != 'sector_center_yaw_v1'
-                or self.initial_placement_min_fraction != .3 or self.initial_placement_fallback_fraction != .3
-                or (self.uses_rigid_motion and (
-                    self.motion_profile_version != 'rigid_level1_single_pass_v2'
+                or (not two_wave_combined and (
+                    self.initial_placement_version != 'sector_center_yaw_v1'
+                    or self.initial_placement_min_fraction != .3
+                    or self.initial_placement_fallback_fraction != .3))
+                or (two_wave_combined and (
+                    self.initial_placement_version != 'simple_rigid_yaw_v3'
+                    or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                     or self.rigid_drive_version != 'surface_velocity_v1'))):
-            raise ValueError('The period-2 two-wave drive requires centered cable placement and optional L1 surface motion')
+            raise ValueError('The period-2 two-wave drive requires centered shape placement or L1 surface-motion placement')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
-                self.motion_type is not MotionType.RIGID
+                (self.motion_type is not MotionType.RIGID and not two_wave_combined)
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                 or self.initial_shape_bank is not None
                 or self.n_objects != 1 or self.object_family != 'cable'):
-            raise ValueError('Simple rigid yaw requires a single simple-initial L1 rigid cable')
+            raise ValueError('Simple rigid yaw requires a single simple-initial L1 cable')
         if self.initial_placement_version in {'sector_fraction_v1', 'sector_fraction_yaw_v2'} and self.motion_type is not MotionType.STATIC:
             raise ValueError('Sector placement requires static motion')
         if not 0 < self.initial_placement_fallback_fraction <= self.initial_placement_min_fraction <= 1:
@@ -1490,7 +1497,11 @@ def _registered_scenarios() -> list[ScenarioConfig]:
         motion_profile_version="rigid_level1_single_pass_v2",
         rigid_drive_version="surface_velocity_v1",
         rigid_motion_speed_range=SECTOR_SPEED_NOMINAL_RANGES["dev_combined_l1_nominal_x075_surface_v1"],
-        description="The period-2 internal bending drive with L1 table-supported translation and rotation.",
+        initial_cable_center_x=.75,
+        initial_placement_version="simple_rigid_yaw_v3",
+        initial_placement_min_fraction=.5,
+        initial_placement_fallback_fraction=.4,
+        description="The period-2 internal bending drive with a left-side L1 start and table-supported translation and rotation.",
     )))
     return scenarios
 
