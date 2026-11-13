@@ -158,6 +158,10 @@ class Trainer:
             heartbeat_at=stamp(), completed_updates=self.completed_updates,
             planned_updates=self.args.updates, control_steps=self.steps))
         self.spawn()
+        recording.save(self.output / 'training_status.json', dict(status='worker_ready',
+            heartbeat_at=stamp(), completed_updates=self.completed_updates,
+            planned_updates=self.args.updates, control_steps=self.steps,
+            workers_ready=len(self.states)))
         log_path = self.output / f'episodes_from_update_{self.completed_updates:08d}.jsonl'
         with log_path.open('a', encoding='utf-8') as log:
             while self.completed_updates < self.args.updates:
