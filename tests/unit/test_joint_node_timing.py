@@ -125,13 +125,14 @@ def test_retries_keep_reward_on_the_successful_start(runtime):
     assert state.attempts[1]['start_step'] == 100
 
 
-def test_recovery_opens_before_raising_and_preserves_height_band(runtime):
+@pytest.mark.parametrize('initial_height', (.04, .15), ids=('below_band', 'inside_band'))
+def test_recovery_opens_before_raising_and_preserves_height_band(runtime, initial_height):
     state = episode(runtime)
     del state.recover
     state.phase = 'recover'
     state.low_return = 0.
     state.height_band = (.1, .2)
-    height = .04
+    height = initial_height
     commands = []
     bands = []
     state.env._gripper_closed = True
@@ -156,8 +157,12 @@ def test_recovery_opens_before_raising_and_preserves_height_band(runtime):
     transitions = [Transition(np.zeros(1), 0, 0., 0., 0., False)]
     assert state.recover(transitions) == (False, None)
     assert commands[0][2] == 0. and all(action[4] == 1. for action in commands)
-    assert commands[1][2] > 0.
+    if initial_height < state.height_band[0]:
+        assert commands[1][2] > 0.
+    else:
+        assert len(commands) == 1
     assert state.height_band == (.1, .2) and state.phase == 'prepare'
+    assert bands[0] is None and bands[-1] == state.height_band
     assert transitions[-1].duration == 1 + len(commands)
 
 

@@ -123,7 +123,6 @@ class TimingEpisode(Episode):
     def recover(self, transitions):
         """Open, release, then return the actual hand to its original height band."""
         env = self.env
-        env.set_preparation_height_band(self.height_band)
         lower, upper = self.height_band
         midpoint = (lower + upper) / 2
         self.phase = 'recover'
@@ -132,6 +131,7 @@ class TimingEpisode(Episode):
             opened = (not env._gripper_closed and not env.goal.material_holding()
                       and env.base_env.finger_aperture >= self.open_aperture)
             if opened and lower <= height <= upper:
+                env.set_preparation_height_band(self.height_band)
                 self.phase = 'prepare'
                 self.prepare_phi = self.potential()
                 if transitions:
