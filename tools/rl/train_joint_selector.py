@@ -44,6 +44,7 @@ class Transition:
     reward: float
     done: bool
     mask: np.ndarray | None = None
+    duration: float = 1.
 
 
 def make_batch(trajectories, bootstrap, gamma):
@@ -53,8 +54,9 @@ def make_batch(trajectories, bootstrap, gamma):
         advantages_one = []
         for step in reversed(sequence):
             ongoing = not step.done
-            delta = step.reward+gamma*next_value*ongoing-step.value
-            gae = delta+gamma*GAE*ongoing*gae
+            discount = gamma ** step.duration
+            delta = step.reward+discount*next_value*ongoing-step.value
+            gae = delta+discount*GAE**step.duration*ongoing*gae
             advantages_one.append(gae)
             next_value = step.value
         samples.extend(sequence)
