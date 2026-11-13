@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import datetime as dt
 import json
 import multiprocessing as mp
+from multiprocessing.connection import wait
 from pathlib import Path
 import time
 
@@ -29,6 +30,8 @@ def stamp():
 
 
 def receive(pipe):
+    if not pipe.poll(600):
+        raise TimeoutError('Joint PPO worker missed its response deadline')
     state,result = pipe.recv()
     if state!='ok':
         raise RuntimeError(result)
@@ -170,6 +173,11 @@ class Trainer:
         self.last_save = 0
         self.procs,self.pipes = [],[]
         self.ckpt = OUT/'joint_checkpoint.pt'
+        self.resumed_steps = 0
+        self.session_started = time.monotonic()
+        self.last_collection = {}
+        self.action_rng = [torch.Generator().manual_seed(args.seed+1_000_003*(i+1)).get_state()
+                           for i in range(args.workers)]
 
     def status(self,stage,force=False,**details):
         now = time.monotonic()
@@ -180,6 +188,9 @@ class Trainer:
             started_at=self.started_at,heartbeat_at=stamp(),lower_steps=self.steps,
             budget=self.args.steps,freeze_until=self.args.freeze,upper_steps=self.upper_steps,
             completed_training_episodes=self.episodes,demo_steps=self.demo_steps,workers=self.args.workers,
+            sampler=self.args.sampler,last_collection=self.last_collection,
+            resumed_lower_steps=self.resumed_steps,session_lower_steps=self.steps-self.resumed_steps,
+            session_fps=(self.steps-self.resumed_steps)/max(1.,time.monotonic()-self.session_started),
             scene_family=recording.INPUT.get('scene_family'),scene_names=list(SCENES),
             scene_weights=dict(zip(SCENES,self.weights)),
             recent_training={n:dict(episodes=len(rows),successes=sum(x['success'] for x in rows),
@@ -197,13 +208,17 @@ class Trainer:
             rates=self.rates,recent={n:list(rows) for n,rows in self.recent.items()},next_mix=self.next_mix,
             torch_rng=torch.get_rng_state(),config=vars(self.args)|{'resume':False})
         state.update(scene_names=list(SCENES),scene_family=recording.INPUT.get('scene_family'))
+        state['action_rng'] = self.action_rng
         torch.save(state,temporary)
         temporary.replace(self.ckpt)
         self.last_save = self.steps
 
     def restore(self,state):
         expected = vars(self.args)|{'resume':False}
-        assert state['config']==expected
+        saved_config = dict(state['config'])
+        saved_config.pop('sampler',None)
+        expected.pop('sampler',None)
+        assert saved_config==expected
         saved_scenes = tuple(state.get('scene_names',state['recent']))
         if saved_scenes != SCENES:
             raise ValueError('Checkpoint scenes differ. Migrate with migrate_joint_scene_family.py before resuming.')
@@ -215,6 +230,13 @@ class Trainer:
         self.low.restore(state['lower'])
         torch.set_rng_state(state['torch_rng'])
         self.last_save = self.steps
+        self.resumed_steps = self.steps
+        self.session_started = time.monotonic()
+        self.action_rng = state.get('action_rng',[
+            torch.Generator().manual_seed(self.args.seed+self.steps+1_000_003*(i+1)).get_state()
+            for i in range(self.args.workers)])
+        if len(self.action_rng)!=len(self.pipes):
+            raise ValueError('Checkpoint action RNG count differs from worker count')
 
     def spawn(self, low_policy, assignments, offset):
         context = mp.get_context('spawn')
@@ -269,7 +291,15 @@ class Trainer:
         with (OUT/'sampling_updates.jsonl').open('a',encoding='utf-8') as log:
             log.write(json.dumps(dict(lower_steps=self.steps,upper_steps=self.upper_steps,previous=before,weights=after,success_ema=self.rates))+'\n')
 
-    def collect(self,boundary,lower_updates,episode_log):
+    def high_action(self, worker_id):
+        observation,mask = self.obs[worker_id]
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
+            torch.set_rng_state(self.action_rng[worker_id])
+            action,value,logp = self.high.policy(torch.from_numpy(observation[None]),action_masks=mask[None])
+            self.action_rng[worker_id] = torch.get_rng_state()
+        return int(action.item()),float(value.item()),float(logp.item())
+
+    def collect_sync(self,boundary,lower_updates,episode_log):
         high_data = [[] for _ in self.pipes]
         low_data = [[] for _ in self.pipes]
         low_last = np.zeros(len(self.pipes))
@@ -280,16 +310,16 @@ class Trainer:
                 break
             limits = [min(MACRO,budget-i*MACRO) for i in range(len(self.pipes)) if i*MACRO<budget]
             obs,mask = zip(*self.obs[:len(limits)])
-            with torch.no_grad():
-                a,value,logp = net(torch.from_numpy(np.stack(obs)),action_masks=np.stack(mask))
+            choices = [self.high_action(i) for i in range(len(limits))]
             for i,limit in enumerate(limits):
-                self.pipes[i].send(('step',(int(a[i]),limit,lower_updates,self.weights,None)))
+                self.pipes[i].send(('step',(choices[i][0],limit,lower_updates,self.weights,None)))
             for i in range(len(limits)):
                 result,following = receive(self.pipes[i])
                 used,reward,done,row,lower,next_low,_ = result
                 self.steps += used
                 self.upper_steps += 1
-                high_data[i].append(Transition(obs[i],int(a[i]),value[i].item(),logp[i].item(),reward,done,mask[i]))
+                action,value,logp = choices[i]
+                high_data[i].append(Transition(obs[i],action,value,logp,reward,done,mask[i]))
                 if lower_updates:
                     assert len(lower)==used
                     low_data[i].extend(Transition(*item) for item in lower)
@@ -305,6 +335,82 @@ class Trainer:
         with torch.no_grad():
             last_high = net.predict_values(torch.from_numpy(np.stack([o for o,_ in self.obs]))).flatten().numpy()
         return high_data,last_high,low_data,low_last
+
+    def collect_async(self,boundary,lower_updates,episode_log):
+        count = len(self.pipes)
+        target = min(MACRO*self.args.rollout_windows*count,boundary-self.steps)
+        quotas = np.full(count,target//count,dtype=np.int64)
+        quotas[:target%count] += 1
+        completed = np.zeros(count,dtype=np.int64)
+        high_data = [[] for _ in self.pipes]
+        low_data = [[] for _ in self.pipes]
+        low_last = np.zeros(count)
+        pending = {}
+        maximum_lead = 0
+        last_progress = time.monotonic()
+
+        def dispatch(worker_id):
+            limit = min(MACRO,int(quotas[worker_id]-completed[worker_id]))
+            if limit:
+                observation,mask = self.obs[worker_id]
+                action,value,logp = self.high_action(worker_id)
+                pipe = self.pipes[worker_id]
+                pending[pipe] = worker_id,limit,observation,mask,action,value,logp
+                pipe.send(('step',(action,limit,lower_updates,self.weights,None)))
+
+        for worker_id in range(count):
+            dispatch(worker_id)
+        while pending:
+            ready = wait(list(pending),timeout=1.)
+            if not ready:
+                if any(not process.is_alive() for process in self.procs):
+                    raise RuntimeError('An asynchronous joint PPO worker exited')
+                if time.monotonic()-last_progress>600:
+                    raise TimeoutError('Asynchronous joint PPO made no progress')
+            for pipe in ready:
+                worker_id,limit,observation,mask,action,value,logp = pending.pop(pipe)
+                result,following = receive(pipe)
+                used,reward,done,row,lower,next_low,_ = result
+                if not 1<=used<=limit or (lower_updates and len(lower)!=used):
+                    raise ValueError('Joint PPO worker returned an invalid sample count')
+                completed[worker_id] += used
+                self.steps += used
+                self.upper_steps += 1
+                high_data[worker_id].append(Transition(observation,action,value,logp,reward,done,mask))
+                if lower_updates:
+                    low_data[worker_id].extend(Transition(*item) for item in lower)
+                    low_last[worker_id] = next_low
+                self.obs[worker_id] = following
+                if done:
+                    self.episodes += 1
+                    self.recent[row['scene']].append(row)
+                    episode_log.write(json.dumps(row|dict(lower_steps=self.steps,upper_steps=self.upper_steps,
+                        worker_id=worker_id,phase='joint' if lower_updates else 'upper_only'))+'\n')
+                last_progress = time.monotonic()
+                maximum_lead = max(maximum_lead,int(completed.max()-completed.min()))
+                dispatch(worker_id)
+            self.status('joint' if lower_updates else 'upper_only')
+        if not np.array_equal(completed,quotas):
+            raise AssertionError('Joint PPO fixed worker quotas were not fulfilled')
+        episode_log.flush()
+        with torch.no_grad():
+            last_high = self.high.policy.predict_values(torch.from_numpy(np.stack([o for o,_ in self.obs]))).flatten().numpy()
+        self.last_collection = dict(worker_quotas=quotas.tolist(),worker_samples=completed.tolist(),
+                                    maximum_worker_lead_steps=maximum_lead)
+        return high_data,last_high,low_data,low_last
+
+    def collect(self,boundary,lower_updates,episode_log):
+        started = time.monotonic()
+        previous = self.steps
+        self.last_collection = {}
+        collect = self.collect_async if self.args.sampler=='async_fixed_quota' else self.collect_sync
+        result = collect(boundary,lower_updates,episode_log)
+        elapsed = time.monotonic()-started
+        self.last_collection.update(sampler=self.args.sampler,physical_steps=self.steps-previous,
+                                    sampling_seconds=elapsed,sampling_fps=(self.steps-previous)/elapsed,
+                                    worker_samples=[len(sequence) for sequence in result[2]] if lower_updates
+                                    else self.last_collection.get('worker_samples',[]))
+        return result
 
     def run(self):
         assert len(SCENES)==7 and len(available_seeds())>0
@@ -349,7 +455,7 @@ class Trainer:
                 self.last_stats = dict(upper=self.high.update(high,last_h,HIGH_GAMMA),
                                        lower=self.low.update(low,last_l,LOW_GAMMA) if joint else None)
                 self.update_weights()
-                if self.last_save==0 or self.steps-self.last_save>=250_000 or self.steps==boundary or self.low.updates==1:
+                if self.last_save==self.resumed_steps or self.steps-self.last_save>=250_000 or self.steps==boundary or self.low.updates==1:
                     self.save()
                 self.status('joint' if joint else 'upper_only',force=True)
                 print(json.dumps(dict(lower_steps=self.steps,upper_steps=self.upper_steps,phase='joint' if joint else 'upper_only',
@@ -386,6 +492,7 @@ def main():
     parser.add_argument('--demo-per-scene',type=int,default=15)
     parser.add_argument('--seed',type=int,default=20261110)
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--sampler',choices=['sync','async_fixed_quota'],default='async_fixed_quota')
     args = parser.parse_args()
     runner = Trainer(args)
     try:
