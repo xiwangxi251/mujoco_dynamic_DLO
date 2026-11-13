@@ -15,6 +15,7 @@ def main():
     parser.add_argument('--warmup-updates', type=int, default=5)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--rollout-decisions', type=int, default=16)
+    parser.add_argument('--sampler', choices=('async_fixed_quota', 'sync'), default='async_fixed_quota')
     parser.add_argument('--seed', type=int, default=20261113)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
