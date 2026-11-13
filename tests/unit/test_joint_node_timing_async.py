@@ -178,3 +178,74 @@ def test_scene_sampling_inherits_success_ema_and_waits_for_complete_windows(runt
     assert trainer.next_mix == 200_000 and trainer.rates[difficult] == pytest.approx(.6)
     assert trainer.weights[-1] == pytest.approx(1 / 7 + .03)
     assert sum(trainer.weights) == pytest.approx(1.)
+
+
+def test_shared_models_preserve_lower_optimizer_and_export_full_ppo(runtime, tmp_path):
+    from copy import deepcopy
+    import gymnasium as gym
+    from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
+    from stable_baselines3 import PPO
+
+    class TestEnv(gym.Env):
+        observation_space = gym.spaces.Box(-10., 10., shape=(109,), dtype=np.float32)
+        action_space = gym.spaces.Box(-1., 1., shape=(5,), dtype=np.float32)
+
+    original = PPO('MlpPolicy', TestEnv(), n_steps=4, batch_size=4,
+                   learning_rate=1e-5, policy_kwargs=dict(net_arch=dict(pi=[8], vf=[8])),
+                   device='cpu')
+    loss = sum(parameter.square().sum() for parameter in original.policy.parameters())
+    loss.backward()
+    original.policy.optimizer.step()
+    saved = dict(policy=deepcopy(original.policy.state_dict()),
+                 optimizer=deepcopy(original.policy.optimizer.state_dict()),
+                 lr=1e-5, kl_streak=1, updates=290)
+    original.save(tmp_path / 'original.zip')
+    model, adapted = runtime.initialize_lower(tmp_path / 'original.zip', saved)
+    model.policy.optimizer.load_state_dict(adapted['optimizer'])
+    assert adapted['lr'] == 1e-5 and adapted['updates'] == 290
+    for name, parameter in model.policy.state_dict().items():
+        old = saved['policy'][name]
+        if parameter.shape != old.shape:
+            assert parameter.shape == (old.shape[0], 110)
+            assert torch.equal(parameter[:, :109], old)
+            assert torch.count_nonzero(parameter[:, 109]) == 0
+        else:
+            assert torch.equal(parameter, old)
+    for identifier, fields in saved['optimizer']['state'].items():
+        for name, value in fields.items():
+            new = adapted['optimizer']['state'][identifier][name]
+            if value.shape == new.shape:
+                assert torch.equal(value, new)
+            else:
+                assert torch.equal(value, new[:, :109])
+                assert torch.count_nonzero(new[:, 109]) == 0
+
+    reference = MaskableActorCriticPolicy(
+        gym.spaces.Box(-10., 10., shape=(660,), dtype=np.float32),
+        gym.spaces.Discrete(41), lambda _: 1e-4, net_arch=dict(pi=[8], vf=[8]))
+    reference.save(tmp_path / 'reference.pt')
+    upper = runtime.initialize_upper(tmp_path / 'reference.pt')
+    assert upper.observation_space.shape == (110,) and upper.action_space.n == 82
+    with torch.no_grad():
+        probability = upper.get_distribution(torch.zeros((1, 110))).distribution.probs
+        assert probability[0, 41:].sum().item() == pytest.approx(.25)
+
+    trainer = runtime.Trainer.__new__(runtime.Trainer)
+    trainer.output = tmp_path
+    trainer.upper = SimpleNamespace(policy=upper)
+    trainer.lower = SimpleNamespace(policy=model.policy, lr=adapted['lr'])
+    trainer.lower_model = model
+    trainer.steps, trainer.frozen_control_steps = 1200, 400
+    trainer.initial_lower_timesteps = 10000
+    trainer.status = lambda status: {}
+    trainer.export()
+    restored = PPO.load(tmp_path / 'lower_policy.zip', device='cpu')
+    assert restored.observation_space.shape == (110,) and restored.num_timesteps == 10800
+    assert restored.joint_node_timing['modes'] == ['prepare', 'execute']
+    observation = np.zeros(110, dtype=np.float32)
+    np.testing.assert_array_equal(model.predict(observation, deterministic=True)[0],
+                                  restored.predict(observation, deterministic=True)[0])
+    # A joint update must also accept the padded Adam tensors.
+    model.policy.optimizer.zero_grad()
+    model.policy(torch.zeros((2, 110)))[1].sum().backward()
+    model.policy.optimizer.step()

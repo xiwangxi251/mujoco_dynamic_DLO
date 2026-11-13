@@ -45,6 +45,7 @@ class Transition:
     done: bool
     mask: np.ndarray | None = None
     duration: float = 1.
+    policy_active: bool = True
 
 
 def make_batch(trajectories, bootstrap, gamma):
@@ -66,7 +67,8 @@ def make_batch(trajectories, bootstrap, gamma):
         actions=torch.as_tensor(np.stack([x.action for x in samples])),
         old_logp=torch.tensor([x.logp for x in samples],dtype=torch.float32),
         returns=adv+torch.tensor([x.value for x in samples],dtype=torch.float32),
-        adv=adv, masks=None if samples[0].mask is None else np.stack([x.mask for x in samples]))
+        adv=adv, masks=None if samples[0].mask is None else np.stack([x.mask for x in samples]),
+        policy_active=torch.tensor([step.policy_active for step in samples], dtype=torch.bool))
 
 
 class Learner:
@@ -106,21 +108,28 @@ class Learner:
                     args['action_masks'] = data['masks'][ids.numpy()]
                 value,logp,entropy = net.evaluate_actions(data['obs'][ids],data['actions'][ids],**args)
                 delta = logp-data['old_logp'][ids]
-                if optimizer_steps==0 and delta.detach().abs().max().item()>1e-4:
+                active = data['policy_active'][ids]
+                actor_delta = delta[active]
+                if optimizer_steps==0 and active.any() and actor_delta.detach().abs().max().item()>1e-4:
                     raise ValueError('Sample log probabilities do not match the rollout policy')
-                ratio = delta.exp()
+                ratio = actor_delta.exp()
                 with torch.no_grad():
-                    kl = ((ratio-1)-delta).mean().item()
+                    kl = ((ratio-1)-actor_delta).mean().item() if active.any() else 0.
                 if not np.isfinite(kl):
                     raise ValueError('Non-finite PPO KL')
                 max_kl = max(kl,max_kl)
                 if kl>1.5*TARGET_KL:
                     stopped = True
                     break
-                advantage = data['adv'][ids]
-                advantage = (advantage-advantage.mean())/(advantage.std()+1e-8)
-                policy_loss = -torch.minimum(advantage*ratio,advantage*ratio.clamp(.8,1.2)).mean()
-                loss = policy_loss+.5*F.mse_loss(value.flatten(),data['returns'][ids])-self.entropy*entropy.mean()
+                policy_loss = torch.zeros((), device=value.device)
+                entropy_bonus = torch.zeros((), device=value.device)
+                if active.any():
+                    advantage = data['adv'][ids][active]
+                    if len(advantage)>1:
+                        advantage = (advantage-advantage.mean())/(advantage.std()+1e-8)
+                    policy_loss = -torch.minimum(advantage*ratio,advantage*ratio.clamp(.8,1.2)).mean()
+                    entropy_bonus = entropy[active].mean()
+                loss = policy_loss+.5*F.mse_loss(value.flatten(),data['returns'][ids])-self.entropy*entropy_bonus
                 net.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(),.5,error_if_nonfinite=True)

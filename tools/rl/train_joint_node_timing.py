@@ -6,7 +6,8 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upper', type=Path, required=True, help='Existing joint selector upper policy')
+    parser.add_argument('--upper', type=Path, required=True,
+                        help='Reference upper architecture and candidate count; upper weights train afresh')
     parser.add_argument('--lower', type=Path, required=True, help='Existing joint selector PPO ZIP')
     parser.add_argument('--input-root', type=Path, required=True, help='Frozen target-PPO inputs and train configs')
     parser.add_argument('--recording-input', type=Path, required=True, help='Original scene catalog and held-out seeds')

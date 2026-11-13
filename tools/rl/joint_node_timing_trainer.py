@@ -1,5 +1,6 @@
 """Warm-start and train one joint node/timing PPO above one grasp PPO."""
 from collections import deque
+from copy import deepcopy
 import hashlib
 import json
 import multiprocessing as mp
@@ -24,41 +25,56 @@ from train_joint_selector import Learner, Transition, WEIGHT_INTERVAL, receive, 
 def initialize_upper(path):
     original = MaskableActorCriticPolicy.load(path, device='cpu')
     nodes = original.action_space.n
-    size = original.observation_space.shape[0] + 2
     policy = MaskableActorCriticPolicy(
-        gym.spaces.Box(-10., 10., shape=(size,), dtype=np.float32),
+        gym.spaces.Box(-10., 10., shape=(110,), dtype=np.float32),
         gym.spaces.Discrete(2 * nodes), lambda _: 1e-4,
         net_arch=original.net_arch, activation_fn=original.activation_fn)
-    state = original.state_dict()
-    for name, parameter in policy.state_dict().items():
-        old = state[name]
-        if old.ndim == 2 and old.shape[1] + 2 == size and parameter.shape[1:] == (size,):
-            state[name] = torch.nn.functional.pad(old, (0, 2))
-    state['action_net.weight'] = state['action_net.weight'].repeat(2, 1)
-    bias = state['action_net.bias']
-    state['action_net.bias'] = torch.cat((bias, bias + np.log(.25 / .75)))
-    policy.load_state_dict(state)
+    # Train the new 110-input upper policy from scratch. Keep the existing
+    # timing experiment's 25% initial execution prior.
+    with torch.no_grad():
+        policy.action_net.weight[nodes:].copy_(policy.action_net.weight[:nodes])
+        policy.action_net.bias[nodes:].copy_(policy.action_net.bias[:nodes] + np.log(.25 / .75))
     return policy
 
 
-def initialize_lower(path):
+def initialize_lower(path, saved):
     model = PPO.load(path, device='cpu', custom_objects={'sampler_progress_path': None})
     original = model.policy
     if original.observation_space.shape != (109,) or original.action_space.shape != (5,):
         raise ValueError('Expected the 109-observation, five-action target PPO')
     policy = ActorCriticPolicy(
-        gym.spaces.Box(-10., 10., shape=(114,), dtype=np.float32),
-        original.action_space, lambda _: 3e-5,
+        gym.spaces.Box(-10., 10., shape=(110,), dtype=np.float32),
+        original.action_space, lambda _: saved['lr'],
         net_arch=original.net_arch, activation_fn=original.activation_fn)
     state = original.state_dict()
+    if state.keys() != saved['policy'].keys() or any(
+            not torch.equal(value, saved['policy'][name]) for name, value in state.items()):
+        raise ValueError('Lower PPO and joint checkpoint policy weights differ')
     for name, parameter in policy.state_dict().items():
         old = state[name]
         if parameter.shape != old.shape:
-            if old.ndim != 2 or old.shape[1] != 109 or parameter.shape != (old.shape[0], 114):
+            if old.ndim != 2 or old.shape[1] != 109 or parameter.shape != (old.shape[0], 110):
                 raise ValueError(f'Cannot extend pretrained parameter {name}')
-            state[name] = torch.nn.functional.pad(old, (0, 5))
+            state[name] = torch.nn.functional.pad(old, (0, 1))
     policy.load_state_dict(state)
-    return policy
+    optimizer = deepcopy(saved['optimizer'])
+    identifiers = [key for group in optimizer['param_groups'] for key in group['params']]
+    old_parameters = list(original.named_parameters())
+    parameters = dict(policy.named_parameters())
+    if len(identifiers) != len(old_parameters):
+        raise ValueError('Optimizer parameter count differs from the lower policy')
+    for identifier, (name, old) in zip(identifiers, old_parameters):
+        parameter = parameters[name]
+        if parameter.shape == old.shape:
+            continue
+        for field, value in optimizer['state'].get(identifier, {}).items():
+            if isinstance(value, torch.Tensor) and value.shape == old.shape:
+                optimizer['state'][identifier][field] = torch.nn.functional.pad(value, (0, 1))
+    for group in optimizer['param_groups']:
+        group['lr'] = saved['lr']
+    model.observation_space = policy.observation_space
+    model.policy = policy
+    return model, dict(saved, policy=policy.state_dict(), optimizer=optimizer)
 
 
 class Trainer:
@@ -85,7 +101,10 @@ class Trainer:
                            for i in range(args.workers)]
         self.last_collection = {}
         self.upper = Learner(initialize_upper(args.upper), 1e-4, 256, .01)
-        self.lower = Learner(initialize_lower(args.lower), 3e-5, 512, .001)
+        self.lower_model, lower_state = initialize_lower(args.lower, sampler['lower'])
+        self.initial_lower_timesteps = self.lower_model.num_timesteps
+        self.lower = Learner(self.lower_model.policy, lower_state['lr'], 512, .001)
+        self.lower.restore(lower_state)
         self.upper.policy.set_training_mode(False)
         self.lower.policy.set_training_mode(False)
         self.lower.policy.share_memory()
@@ -238,6 +257,7 @@ class Trainer:
                       scene_sampler_sha256=recording.sha(self.args.scene_sampler_checkpoint),
                       rollout_steps=self.args.rollout_steps,
                       held_out_seeds=recording.INPUT['seeds'], preparation_height_fraction=.5,
+                      observation_version='shared_state_110_binary_mode_v1',
                       input_hashes={str(path.relative_to(self.args.input_root)): recording.sha(path)
                           for path in (self.args.input_root / 'inputs').rglob('*') if path.is_file()},
                       schedule_sha256=recording.sha(self.args.input_root / 'train/training_config.json'),
@@ -309,7 +329,18 @@ class Trainer:
 
     def export(self, status=None):
         self.upper.policy.save(self.output / 'upper_policy.pt')
-        self.lower.policy.save(self.output / 'lower_policy.pt')
+        self.lower_model.policy = self.lower.policy
+        self.lower_model.learning_rate = self.lower.lr
+        learning_rate = self.lower.lr
+        self.lower_model.lr_schedule = lambda _: learning_rate
+        self.lower_model.num_timesteps = (
+            self.initial_lower_timesteps + self.steps - self.frozen_control_steps)
+        self.lower_model.joint_node_timing = dict(
+            observation_version='shared_state_110_binary_mode_v1',
+            modes=['prepare', 'execute'], upper_control_seconds=.5,
+            initial_execution_seconds=2., execution_continuation_seconds=.5,
+            control_steps=self.steps, frozen_control_steps=self.frozen_control_steps)
+        self.lower_model.save(self.output / 'lower_policy.zip')
         recording.save(self.output / 'training_status.json', (status or self.status('complete')) | {'status': 'complete'})
 
     def close(self):
