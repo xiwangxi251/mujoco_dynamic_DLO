@@ -1,5 +1,6 @@
 """Completion order cannot change worker quotas, trajectories or action RNG."""
 from dataclasses import dataclass
+from collections import deque
 import importlib.util
 from io import StringIO
 import multiprocessing as mp
@@ -38,7 +39,7 @@ def runtime(monkeypatch):
         return result
 
     monkeypatch.setitem(sys.modules, 'train_joint_selector', SimpleNamespace(
-        Learner=None, Transition=Transition, receive=receive, stamp=lambda: 'test'))
+        Learner=None, Transition=Transition, WEIGHT_INTERVAL=100_000, receive=receive, stamp=lambda: 'test'))
     path = Path(__file__).resolve().parents[2] / 'tools/rl/joint_node_timing_trainer.py'
     spec = importlib.util.spec_from_file_location('_timing_async_test', path)
     module = importlib.util.module_from_spec(spec)
@@ -50,9 +51,11 @@ def runtime(monkeypatch):
 @pytest.mark.parametrize('quota', (100, 125))
 def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train_lower, quota):
     trainer = runtime.Trainer.__new__(runtime.Trainer)
-    trainer.args = SimpleNamespace(rollout_decisions=5, rollout_steps=quota, updates=2)
+    trainer.args = SimpleNamespace(rollout_steps=quota, steps=3000, freeze=500)
     trainer.output = Path('.')
     trainer.completed_updates = trainer.steps = trainer.episodes = 0
+    trainer.committed_steps = trainer.upper_steps = trainer.frozen_control_steps = 0
+    trainer.recent = {'test': deque(maxlen=100)}
     trainer.weights = np.ones(1)
     trainer.high_action = lambda index: (0, 0., 0.)
     value_policy = SimpleNamespace(predict_values=lambda obs: obs[:, :1])
@@ -79,7 +82,7 @@ def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train
                 used = 25 if index == 0 else 100
                 done = count % 3 == 0
                 transition = Transition(np.array([count-1]), 0, 0., 0., 0., done, duration=used)
-                metrics = dict(scene='test', success=False) if done else None
+                metrics = dict(scene='test', success=False, pure_lift_success=True) if done else None
                 result = used, 0., done, metrics, [transition] if train_lower else []
                 obs = np.array([count], dtype=np.float32)
                 pipe.send(('ok', (result, (obs, np.ones(1, dtype=bool)), obs)))
@@ -96,7 +99,7 @@ def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train
         trainer.processes.append(SimpleNamespace(is_alive=thread.is_alive))
         threads.append(thread)
     try:
-        upper, upper_last, lower, lower_last = trainer.collect_async(train_lower, StringIO())
+        upper, upper_last, lower, lower_last = trainer.collect_async(train_lower, StringIO(), 2 * quota)
         counts = [(quota + 24) // 25, (quota + 99) // 100]
         physical_steps = [25 * counts[0], 100 * counts[1]]
         assert trainer.last_collection['worker_decisions'] == counts
@@ -106,6 +109,7 @@ def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train
         assert trainer.last_collection['worker_overshoot_steps'] == [value - quota for value in physical_steps]
         assert trainer.last_collection['maximum_worker_lead_steps'] >= 50
         assert trainer.steps == sum(physical_steps) and trainer.episodes == sum(n // 3 for n in counts)
+        assert list(trainer.recent['test']) == [True] * trainer.episodes
         assert [step.obs[0] for step in upper[0]] == list(range(counts[0]))
         assert [step.obs[0] for step in upper[1]] == list(range(counts[1]))
         assert [step.duration for step in upper[0]] == [1.] * counts[0]
@@ -152,3 +156,25 @@ def test_action_rng_is_independent_of_arrival_order_and_resumes(runtime):
     restored.action_rng = [state.clone() for state in second.action_rng]
     for worker in (0, 1, 1, 0):
         assert restored.high_action(worker) == second.high_action(worker)
+
+
+def test_scene_sampling_inherits_success_ema_and_waits_for_complete_windows(runtime, monkeypatch, tmp_path):
+    scenes = tuple(f'scene_{i}' for i in range(7))
+    monkeypatch.setattr(runtime, 'SCENES', scenes)
+    trainer = runtime.Trainer.__new__(runtime.Trainer)
+    trainer.output = tmp_path
+    trainer.weights = np.full(7, 1 / 7)
+    trainer.rates = dict.fromkeys(scenes, .8)
+    trainer.recent = {name: deque([True] * 100, maxlen=100) for name in scenes}
+    difficult = scenes[-1]
+    trainer.recent[difficult] = deque([False] * 99, maxlen=100)
+    trainer.steps, trainer.upper_steps, trainer.next_mix = 2_500_000, 99_999, 100_000
+    trainer.update_weights()
+    trainer.upper_steps += 1
+    trainer.update_weights()
+    assert not (tmp_path / 'sampling_updates.jsonl').exists()
+    trainer.recent[difficult].append(False)
+    trainer.update_weights()
+    assert trainer.next_mix == 200_000 and trainer.rates[difficult] == pytest.approx(.6)
+    assert trainer.weights[-1] == pytest.approx(1 / 7 + .03)
+    assert sum(trainer.weights) == pytest.approx(1.)

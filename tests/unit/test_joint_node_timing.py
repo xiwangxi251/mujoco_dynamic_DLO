@@ -42,6 +42,7 @@ def episode(runtime, capture_at=None, lose_at=None, success_at=None):
     instance.attempts = []
     instance.active_attempt = None
     instance.target_lost = False
+    instance.lifted = False
     instance.phase = 'prepare'
     instance.n = 2
     instance.height_band = (.1, .2)
@@ -53,7 +54,7 @@ def episode(runtime, capture_at=None, lose_at=None, success_at=None):
         set_preparation_height_band=lambda band: None)
     env.goal = SimpleNamespace(index=1, material_holding=lambda: held, matches=lambda: held)
     instance.env = env
-    instance.filter = lambda qualification: qualification
+    instance.observe_lift = lambda qualification: qualification
     instance.decision_state = lambda: (np.zeros(1), np.ones(6, dtype=bool))
     instance.change_target = lambda node: setattr(env.goal, 'index', node)
 

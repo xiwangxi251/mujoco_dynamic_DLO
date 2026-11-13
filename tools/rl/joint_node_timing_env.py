@@ -70,7 +70,7 @@ class TimingEpisode(Episode):
 
     def qualify_attempt(self, physical_qualification):
         """Attribute success to one continuous target hold within an attempt."""
-        qualified = self.filter(physical_qualification)
+        qualified = self.observe_lift(physical_qualification)
         attempt = self.active_attempt
         if attempt is None or self.target_lost:
             return False
@@ -226,7 +226,8 @@ class TimingEpisode(Episode):
         if done:
             metrics = dict(scene=self.scene, seed=self.seed, steps=self.steps,
                            switches=self.switches, success=bool(self.attempts and
-                           self.attempts[-1]['outcome'] == 'success'), attempts=self.attempts,
+                           self.attempts[-1]['outcome'] == 'success'),
+                           pure_lift_success=bool(self.lifted), attempts=self.attempts,
                            upper_return=self.upper_return, lower_return=self.low_return,
                            height_band=self.height_band,
                            max_height_reference_violation=self.max_height_reference_violation,

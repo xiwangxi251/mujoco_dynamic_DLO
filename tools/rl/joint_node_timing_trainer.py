@@ -1,4 +1,5 @@
 """Warm-start and train one joint node/timing PPO above one grasp PPO."""
+from collections import deque
 import hashlib
 import json
 import multiprocessing as mp
@@ -16,7 +17,8 @@ import torch
 
 from joint_selector_env import LOW_GAMMA, MACRO, SCENES, recording
 from joint_node_timing_env import CAPTURE_STEPS, HIGH_GAMMA, worker
-from train_joint_selector import Learner, Transition, receive, stamp
+from panda_cable_grasp.rl.adaptive_scene_sampling import adaptive_scene_weight_target, cap_scene_weight_changes
+from train_joint_selector import Learner, Transition, WEIGHT_INTERVAL, receive, stamp
 
 
 def initialize_upper(path):
@@ -63,10 +65,22 @@ class Trainer:
     def __init__(self, args):
         self.args = args
         self.output = args.output
-        self.weights = np.full(len(SCENES), 1. / len(SCENES))
+        sampler = torch.load(args.scene_sampler_checkpoint, weights_only=False, map_location='cpu')
+        if tuple(sampler.get('scene_names', sampler['rates'])) != SCENES:
+            raise ValueError('Original joint checkpoint scene order does not match training scenes')
+        self.weights = np.asarray(sampler['weights'], dtype=float).copy()
+        self.rates = dict(sampler['rates'])
+        if (self.weights.shape != (len(SCENES),) or not np.isfinite(self.weights).all()
+                or np.any(self.weights < 0.) or not np.isclose(self.weights.sum(), 1.)
+                or set(self.rates) != set(SCENES)
+                or not all(0. <= rate <= 1. for rate in self.rates.values())):
+            raise ValueError('Invalid original joint sampler state')
+        self.recent = {name: deque(maxlen=100) for name in SCENES}
+        self.next_mix = WEIGHT_INTERVAL
         self.pipes = []
         self.processes = []
         self.steps = self.episodes = self.completed_updates = 0
+        self.committed_steps = self.upper_steps = self.frozen_control_steps = 0
         self.action_rng = [torch.Generator().manual_seed(args.seed + 1_000_003 * (i + 1)).get_state()
                            for i in range(args.workers)]
         self.last_collection = {}
@@ -102,30 +116,27 @@ class Trainer:
             self.action_rng[index] = torch.get_rng_state()
         return int(action.item()), value.item(), logp.item()
 
-    def collect_sync(self, train_lower, log):
-        upper_data = [[] for _ in self.pipes]
-        lower_data = [[] for _ in self.pipes]
-        for _ in range(self.args.rollout_decisions):
-            obs, masks = zip(*(decision for decision, _ in self.states))
-            masks = np.stack(masks)
-            actions = [self.high_action(index) for index in range(len(self.pipes))]
-            for pipe, (action, _, _) in zip(self.pipes, actions):
-                pipe.send((action, train_lower, self.weights))
-            for index, pipe in enumerate(self.pipes):
-                result, decision, lower_obs = receive(pipe)
-                used, reward, done, metrics, transitions = result
-                self.steps += used
-                action, value, logp = actions[index]
-                upper_data[index].append(Transition(obs[index], action,
-                    value, logp, reward, done, masks[index], used / MACRO))
-                lower_data[index].extend(transitions)
-                self.states[index] = decision, lower_obs
-                if metrics is not None:
-                    self.episodes += 1
-                    log.write(json.dumps(metrics | {'update': self.completed_updates + 1}) + '\n')
-        self.last_collection = dict(sampler='sync', worker_quotas=[self.args.rollout_decisions] * len(self.pipes),
-                                    worker_decisions=[len(sequence) for sequence in upper_data])
-        return self.finish_collection(upper_data, lower_data, log)
+    def update_weights(self):
+        if self.upper_steps < self.next_mix or min(map(len, self.recent.values())) < 100:
+            return
+        before = self.weights.tolist()
+        self.rates = {name: .75 * self.rates[name] + .25 * sum(rows) / len(rows)
+                      for name, rows in self.recent.items()}
+        target = adaptive_scene_weight_target(SCENES, self.rates)
+        after = cap_scene_weight_changes(dict(zip(SCENES, self.weights)), target, .03)
+        self.weights = np.array([after[name] for name in SCENES])
+        self.next_mix = (self.upper_steps // WEIGHT_INTERVAL + 1) * WEIGHT_INTERVAL
+        with (self.output / 'sampling_updates.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps(dict(control_steps=self.steps, upper_steps=self.upper_steps,
+                previous=before, weights=self.weights.tolist(), success_ema=self.rates)) + '\n')
+
+    def status(self, state, **details):
+        return dict(status=state, heartbeat_at=stamp(), completed_updates=self.completed_updates,
+                    control_steps=self.steps, committed_control_steps=self.committed_steps,
+                    planned_control_steps=self.args.steps, freeze_control_steps=self.args.freeze,
+                    frozen_control_steps=self.frozen_control_steps, upper_steps=self.upper_steps,
+                    episodes=self.episodes, scene_weights=dict(zip(SCENES, self.weights)),
+                    sampler='async_fixed_quota', quota_unit='control_steps', **details)
 
     def finish_collection(self, upper_data, lower_data, log):
         log.flush()
@@ -136,9 +147,13 @@ class Trainer:
                 np.stack([obs for _, obs in self.states]))).flatten().numpy()
         return upper_data, upper_last, lower_data, lower_last
 
-    def collect_async(self, train_lower, log):
+    def collect_async(self, train_lower, log, boundary):
         count = len(self.pipes)
-        quotas = np.full(count, self.args.rollout_steps, dtype=np.int64)
+        target = min(count * self.args.rollout_steps, boundary - self.steps)
+        # A very small tail still needs at least two upper samples for PPO.
+        target = max(2, target)
+        quotas = np.full(count, target // count, dtype=np.int64)
+        quotas[:target % count] += 1
         completed = np.zeros(count, dtype=np.int64)
         decisions = np.zeros(count, dtype=np.int64)
         finished_at = np.zeros(count)
@@ -178,12 +193,14 @@ class Trainer:
                 completed[index] += used
                 decisions[index] += 1
                 self.steps += used
+                self.upper_steps += 1
                 upper_data[index].append(Transition(obs, action, value, logp,
                     reward, done, mask, used / MACRO))
                 lower_data[index].extend(transitions)
                 self.states[index] = decision, lower_obs
                 if metrics is not None:
                     self.episodes += 1
+                    self.recent[metrics['scene']].append(metrics['pure_lift_success'])
                     log.write(json.dumps(metrics | {'update': self.completed_updates + 1,
                                                   'worker_id': index}) + '\n')
                 last_progress = time.monotonic()
@@ -192,18 +209,16 @@ class Trainer:
                     finished_at[index] = time.monotonic()
                 dispatch(index)
             if time.monotonic() - last_status >= 10.:
-                recording.save(self.output / 'training_status.json', dict(status='running',
-                    heartbeat_at=stamp(), control_steps=self.steps, episodes=self.episodes,
-                    completed_updates=self.completed_updates, planned_updates=self.args.updates,
-                    phase='joint' if train_lower else 'upper_only', sampler='async_fixed_quota',
-                    quota_unit='control_steps', workers_ready=count, worker_decisions=decisions.tolist(),
+                recording.save(self.output / 'training_status.json', self.status('running',
+                    phase='joint' if train_lower else 'upper_only', workers_ready=count,
+                    worker_decisions=decisions.tolist(),
                     worker_control_steps=completed.tolist(), worker_quotas=quotas.tolist()))
                 last_status = time.monotonic()
         if np.any(completed < quotas):
             raise AssertionError('Per-worker timing PPO quotas were not fulfilled')
         ended = time.monotonic()
         elapsed_seconds = max(ended - started, 1e-9)
-        tail_wait = ended - finished_at
+        tail_wait = ended - finished_at[quotas > 0]
         self.last_collection = dict(sampler='async_fixed_quota', worker_quotas=quotas.tolist(),
             quota_unit='control_steps', worker_control_steps=completed.tolist(),
             worker_decisions=decisions.tolist(), worker_overshoot_steps=(completed-quotas).tolist(),
@@ -211,21 +226,16 @@ class Trainer:
             collection_seconds=elapsed_seconds,
             sampling_fps=float(completed.sum()) / elapsed_seconds,
             worker_tail_wait_seconds=tail_wait.tolist(),
-            tail_wait_worker_time_fraction=float(tail_wait.sum() / (count * elapsed_seconds)))
+            tail_wait_worker_time_fraction=float(tail_wait.mean() / elapsed_seconds))
         return self.finish_collection(upper_data, lower_data, log)
-
-    def collect(self, train_lower, log):
-        collector = self.collect_async if self.args.sampler == 'async_fixed_quota' else self.collect_sync
-        return collector(train_lower, log)
 
     def run(self):
         checkpoint = self.output / 'checkpoint.pt'
         config = dict(upper_sha256=recording.sha(self.args.upper),
                       lower_sha256=recording.sha(self.args.lower), seed=self.args.seed,
-                      scenes=SCENES, workers=self.args.workers, warmup_updates=self.args.warmup_updates,
-                      rollout_decisions=self.args.rollout_decisions, capture_steps=CAPTURE_STEPS,
-                      sampler=self.args.sampler,
-                      quota_unit='control_steps' if self.args.sampler == 'async_fixed_quota' else 'decisions',
+                      scenes=SCENES, workers=self.args.workers, steps=self.args.steps, freeze=self.args.freeze,
+                      capture_steps=CAPTURE_STEPS, sampler='async_fixed_quota', quota_unit='control_steps',
+                      scene_sampler_sha256=recording.sha(self.args.scene_sampler_checkpoint),
                       rollout_steps=self.args.rollout_steps,
                       held_out_seeds=recording.INPUT['seeds'], preparation_height_fraction=.5,
                       input_hashes={str(path.relative_to(self.args.input_root)): recording.sha(path)
@@ -234,41 +244,25 @@ class Trainer:
                       scene_catalog_sha256=recording.sha(self.args.recording_input))
         if self.args.resume:
             state = torch.load(checkpoint, weights_only=False, map_location='cpu')
-            previous_config = dict(state['config'])
-            previous_sampler = previous_config.pop('sampler', 'sync')
-            previous_quota_unit = previous_config.pop('quota_unit', 'decisions')
-            previous_rollout_steps = previous_config.pop('rollout_steps', None)
-            expected_config = dict(config)
-            expected_config.pop('sampler')
-            expected_config.pop('quota_unit')
-            expected_config.pop('rollout_steps')
-            if previous_config != expected_config:
+            if state['config'] != config:
                 raise ValueError('Resume configuration differs from checkpoint')
             self.upper.restore(state['upper'])
             self.lower.restore(state['lower'])
-            for name in ('steps', 'episodes', 'completed_updates'):
+            for name in ('steps', 'episodes', 'completed_updates', 'upper_steps', 'frozen_control_steps',
+                         'weights', 'rates', 'next_mix'):
                 setattr(self, name, state[name])
+            self.committed_steps = self.steps
+            for name, rows in state['recent'].items():
+                self.recent[name].extend(rows)
             torch.set_rng_state(state['rng'])
-            self.action_rng = state.get('action_rng', [torch.Generator().manual_seed(
-                self.args.seed + self.steps + 1_000_003 * (i + 1)).get_state()
-                for i in range(self.args.workers)])
+            self.action_rng = state['action_rng']
             if len(self.action_rng) != self.args.workers:
                 raise ValueError('Checkpoint action RNG count differs from worker count')
-            if (previous_sampler != self.args.sampler or previous_quota_unit != config['quota_unit']
-                    or previous_rollout_steps != self.args.rollout_steps):
-                recording.save(self.output / f'sampler_change_from_update_{self.completed_updates:08d}.json',
-                    dict(at=stamp(), previous=previous_sampler, current=self.args.sampler,
-                         previous_quota_unit=previous_quota_unit, current_quota_unit=config['quota_unit'],
-                         previous_rollout_steps=previous_rollout_steps, rollout_steps=self.args.rollout_steps,
-                         checkpoint_sha256=recording.sha(checkpoint),
-                         completed_updates=self.completed_updates, control_steps=self.steps,
-                         previous_decision_quota=self.args.rollout_decisions,
-                         other_training_config_unchanged=True,
-                         quota_tail='finish complete decision; report physical-step overshoot'))
         elif checkpoint.exists() or any(self.output.glob('episodes*.jsonl')):
             raise FileExistsError(f'Training artifacts already exist in {self.output}')
-        if self.completed_updates >= self.args.updates:
-            raise ValueError('Requested total updates must exceed completed updates')
+        if self.steps >= self.args.steps and self.lower.updates:
+            self.export()
+            return
         recording.save(self.output / 'training_config.json', config)
         source = Path(__file__).resolve().parents[2]
         def git(*arguments):
@@ -280,41 +274,43 @@ class Trainer:
         recording.save(self.output / f'source_from_update_{self.completed_updates:08d}.json',
                        dict(source=str(source), branch=git('branch', '--show-current'),
                             commit=git('rev-parse', 'HEAD'), diff=git('diff', 'HEAD'), hashes=hashes))
-        recording.save(self.output / 'training_status.json', dict(status='starting',
-            heartbeat_at=stamp(), completed_updates=self.completed_updates,
-            planned_updates=self.args.updates, control_steps=self.steps))
+        recording.save(self.output / 'training_status.json', self.status('starting'))
         self.spawn()
-        recording.save(self.output / 'training_status.json', dict(status='worker_ready',
-            heartbeat_at=stamp(), completed_updates=self.completed_updates,
-            planned_updates=self.args.updates, control_steps=self.steps,
-            workers_ready=len(self.states), sampler=self.args.sampler,
-            quota_unit=config['quota_unit'], rollout_steps=self.args.rollout_steps))
-        log_path = self.output / f'episodes_from_update_{self.completed_updates:08d}.jsonl'
-        with log_path.open('a', encoding='utf-8') as log:
-            while self.completed_updates < self.args.updates:
-                joint = self.completed_updates >= self.args.warmup_updates
-                upper, upper_last, lower, lower_last = self.collect(joint, log)
+        recording.save(self.output / 'training_status.json', self.status('worker_ready',
+            workers_ready=len(self.states), rollout_steps=self.args.rollout_steps))
+        log_path = self.output / f'episodes_from_update_{self.completed_updates:08d}_{time.time_ns()}.jsonl'
+        with log_path.open('x', encoding='utf-8') as log:
+            while self.steps < self.args.steps or self.lower.updates == 0:
+                joint = self.steps >= self.args.freeze
+                boundary = self.args.steps if joint else self.args.freeze
+                upper, upper_last, lower, lower_last = self.collect_async(joint, log, boundary)
                 stats = dict(upper=self.upper.update(upper, upper_last, HIGH_GAMMA))
                 if joint:
                     stats['lower'] = self.lower.update(lower, lower_last, LOW_GAMMA)
+                else:
+                    self.frozen_control_steps = self.steps
+                self.update_weights()
                 self.completed_updates += 1
                 state = dict(config=config, steps=self.steps, episodes=self.episodes,
                     completed_updates=self.completed_updates, rng=torch.get_rng_state(),
-                    action_rng=self.action_rng,
+                    action_rng=self.action_rng, upper_steps=self.upper_steps,
+                    frozen_control_steps=self.frozen_control_steps, weights=self.weights, rates=self.rates,
+                    recent={name: list(rows) for name, rows in self.recent.items()}, next_mix=self.next_mix,
                     upper=self.upper.state(), lower=self.lower.state())
                 temporary = checkpoint.with_suffix('.tmp')
                 torch.save(state, temporary)
                 temporary.replace(checkpoint)
-                status = dict(status='running', heartbeat_at=stamp(), control_steps=self.steps,
-                    completed_updates=self.completed_updates, planned_updates=self.args.updates,
-                    episodes=self.episodes, phase='joint' if joint else 'upper_only', stats=stats,
-                    sampler=self.args.sampler, last_collection=self.last_collection)
-                status['quota_unit'] = config['quota_unit']
+                self.committed_steps = self.steps
+                status = self.status('running', phase='joint' if joint else 'upper_only',
+                                     stats=stats, last_collection=self.last_collection)
                 recording.save(self.output / 'training_status.json', status)
                 print(json.dumps(status), flush=True)
+        self.export(status)
+
+    def export(self, status=None):
         self.upper.policy.save(self.output / 'upper_policy.pt')
         self.lower.policy.save(self.output / 'lower_policy.pt')
-        recording.save(self.output / 'training_status.json', status | {'status': 'complete'})
+        recording.save(self.output / 'training_status.json', (status or self.status('complete')) | {'status': 'complete'})
 
     def close(self):
         for pipe in self.pipes:
