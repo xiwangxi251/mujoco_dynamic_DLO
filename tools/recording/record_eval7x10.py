@@ -23,7 +23,7 @@ from stable_baselines3 import PPO
 from panda_cable_grasp.rl.environment import make_rl_env,RLConfig
 from panda_cable_grasp.rl.penalty_ramp import apply_progress
 
-INPUT=json.loads((OUT/'recording_input.json').read_text(encoding='utf8'))
+INPUT=json.loads(Path(os.environ.get('VIDEO_RECORDING_INPUT',str(OUT/'recording_input.json'))).read_text(encoding='utf8'))
 CHECKPOINT=Path(os.environ.get('VIDEO_MODEL',str(TRAIN/'inputs/model.zip')))
 MODEL_SHA=INPUT['checkpoint_sha256']
 MODEL_STEPS=INPUT['checkpoint_steps']

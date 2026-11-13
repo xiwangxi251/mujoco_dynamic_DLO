@@ -1248,6 +1248,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self.rl_config.gripper_closed_ctrl if self._gripper_closed
             else self.base_env.gripper_open_ctrl, limits[0], limits[1]))
 
+    def set_preparation_height_band(self, band: tuple[float, float] | None) -> None:
+        """Set world-Z limits for the preparation stage's task-space request."""
+        if band is not None and (not np.isfinite(band).all() or band[0] > band[1]):
+            raise ValueError("Invalid preparation height band")
+        self._preparation_height_band = band
+
     def _convert_action(self, action: np.ndarray) -> np.ndarray:
         """Map a 5-D base-frame delta action to a velocity-safe joint target."""
         self._ik_execution_command = None
@@ -1277,6 +1283,21 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             correction = float(np.linalg.norm(world_translation - self._last_workspace_request))
             self._workspace_projection_count += int(correction > 1e-10)
             self._workspace_projection_distance += correction
+        band = getattr(self, "_preparation_height_band", None)
+        if band is not None and not self._ready_action_wait():
+            height = self._grasp_center_position()[2]
+            # Brake before reaching the boundary while the real hand is moving.
+            # Include one IK reference horizon and one execution horizon.
+            velocity_z = self._hand_velocity()[0][2]
+            drift = velocity_z * 2. * self._full6_control_profile.target_horizon
+            target_z = np.clip(height + world_translation[2] + drift, *band) - drift
+            vertical_delta = np.clip(target_z, *band) - height
+            scale = self.rl_config.translation_delta_scale
+            world_translation[2] = np.clip(vertical_delta, -scale, scale)
+            xy_length = np.linalg.norm(world_translation[:2])
+            xy_budget = np.sqrt(max(0., scale**2 - world_translation[2]**2))
+            if xy_length > xy_budget:
+                world_translation[:2] *= xy_budget / xy_length
         self._last_workspace_execution = world_translation.copy()
         self._last_commanded_world_translation = world_translation.copy()
         self._last_ik_target_position = self.base_env.hand_position + world_translation
@@ -2297,6 +2318,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         options: dict | None = None,
     ) -> tuple[np.ndarray, dict]:
         super().reset(seed=seed)
+        self.set_preparation_height_band(None)
         # 底层环境只使用自己的 Generator；把显式 seed 透传到底层，既保证并行
         # 环境中的场景可复现，也让评估 CSV/manifest 能准确记录该轮场景。
         if self._workspace is None:
