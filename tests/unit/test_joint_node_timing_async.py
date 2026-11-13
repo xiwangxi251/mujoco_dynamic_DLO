@@ -47,9 +47,10 @@ def runtime(monkeypatch):
 
 
 @pytest.mark.parametrize('train_lower', (True, False))
-def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train_lower):
+@pytest.mark.parametrize('quota', (100, 125))
+def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train_lower, quota):
     trainer = runtime.Trainer.__new__(runtime.Trainer)
-    trainer.args = SimpleNamespace(rollout_decisions=5, updates=2)
+    trainer.args = SimpleNamespace(rollout_decisions=5, rollout_steps=quota, updates=2)
     trainer.output = Path('.')
     trainer.completed_updates = trainer.steps = trainer.episodes = 0
     trainer.weights = np.ones(1)
@@ -96,16 +97,23 @@ def test_fast_worker_advances_without_replacing_slow_worker_quota(runtime, train
         threads.append(thread)
     try:
         upper, upper_last, lower, lower_last = trainer.collect_async(train_lower, StringIO())
-        assert trainer.last_collection['worker_decisions'] == [5, 5]
-        assert trainer.last_collection['maximum_worker_lead_decisions'] >= 2
-        assert trainer.steps == 625 and trainer.episodes == 2
-        assert [step.obs[0] for step in upper[0]] == list(range(5))
-        assert [step.obs[0] for step in upper[1]] == list(range(5))
-        assert [step.duration for step in upper[0]] == [1.] * 5
-        assert [step.duration for step in upper[1]] == [4.] * 5
-        assert [len(sequence) for sequence in lower] == ([5, 5] if train_lower else [0, 0])
-        np.testing.assert_array_equal(upper_last, [5., 5.])
-        np.testing.assert_array_equal(lower_last, [5., 5.])
+        counts = [(quota + 24) // 25, (quota + 99) // 100]
+        physical_steps = [25 * counts[0], 100 * counts[1]]
+        assert trainer.last_collection['worker_decisions'] == counts
+        assert trainer.last_collection['quota_unit'] == 'control_steps'
+        assert trainer.last_collection['worker_quotas'] == [quota, quota]
+        assert trainer.last_collection['worker_control_steps'] == physical_steps
+        assert trainer.last_collection['worker_overshoot_steps'] == [value - quota for value in physical_steps]
+        assert trainer.last_collection['maximum_worker_lead_steps'] >= 50
+        assert trainer.steps == sum(physical_steps) and trainer.episodes == sum(n // 3 for n in counts)
+        assert [step.obs[0] for step in upper[0]] == list(range(counts[0]))
+        assert [step.obs[0] for step in upper[1]] == list(range(counts[1]))
+        assert [step.duration for step in upper[0]] == [1.] * counts[0]
+        assert [step.duration for step in upper[1]] == [4.] * counts[1]
+        assert [len(sequence) for sequence in lower] == (counts if train_lower else [0, 0])
+        np.testing.assert_array_equal(upper_last, counts)
+        np.testing.assert_array_equal(lower_last, counts)
+        assert 0 <= trainer.last_collection['tail_wait_worker_time_fraction'] <= 1
         assert not errors
     finally:
         fast_advanced.set()

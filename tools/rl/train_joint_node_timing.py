@@ -15,12 +15,15 @@ def main():
     parser.add_argument('--warmup-updates', type=int, default=5)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--rollout-decisions', type=int, default=16)
+    parser.add_argument('--rollout-steps', type=int, default=800,
+                        help='Minimum physical controls per worker; finish the last active decision')
     parser.add_argument('--sampler', choices=('async_fixed_quota', 'sync'), default='async_fixed_quota')
     parser.add_argument('--seed', type=int, default=20261113)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
     if not (0 <= args.warmup_updates < args.updates and args.workers > 0 and
-            args.rollout_decisions > 0 and args.workers * args.rollout_decisions >= 2):
+            args.rollout_decisions > 0 and args.rollout_steps > 0 and
+            args.workers * args.rollout_decisions >= 2):
         parser.error('Require 0 <= warm-up < updates and at least two decisions per rollout')
     for name in ('upper', 'lower', 'input_root', 'recording_input', 'output'):
         setattr(args, name, getattr(args, name).resolve())

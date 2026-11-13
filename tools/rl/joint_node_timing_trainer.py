@@ -138,8 +138,10 @@ class Trainer:
 
     def collect_async(self, train_lower, log):
         count = len(self.pipes)
-        quotas = np.full(count, self.args.rollout_decisions, dtype=np.int64)
+        quotas = np.full(count, self.args.rollout_steps, dtype=np.int64)
         completed = np.zeros(count, dtype=np.int64)
+        decisions = np.zeros(count, dtype=np.int64)
+        finished_at = np.zeros(count)
         upper_data = [[] for _ in self.pipes]
         lower_data = [[] for _ in self.pipes]
         pending = {}
@@ -171,7 +173,10 @@ class Trainer:
                 used, reward, done, metrics, transitions = result
                 if used <= 0 or (train_lower and sum(step.duration for step in transitions) != used):
                     raise ValueError('Timing PPO worker returned an invalid transition duration')
-                completed[index] += 1
+                if completed[index] >= quotas[index]:
+                    raise AssertionError('Dispatched work after fulfilling a control-step quota')
+                completed[index] += used
+                decisions[index] += 1
                 self.steps += used
                 upper_data[index].append(Transition(obs, action, value, logp,
                     reward, done, mask, used / MACRO))
@@ -183,19 +188,30 @@ class Trainer:
                                                   'worker_id': index}) + '\n')
                 last_progress = time.monotonic()
                 maximum_lead = max(maximum_lead, int(completed.max() - completed.min()))
+                if completed[index] >= quotas[index]:
+                    finished_at[index] = time.monotonic()
                 dispatch(index)
             if time.monotonic() - last_status >= 10.:
                 recording.save(self.output / 'training_status.json', dict(status='running',
                     heartbeat_at=stamp(), control_steps=self.steps, episodes=self.episodes,
                     completed_updates=self.completed_updates, planned_updates=self.args.updates,
                     phase='joint' if train_lower else 'upper_only', sampler='async_fixed_quota',
-                    workers_ready=count, worker_decisions=completed.tolist(), worker_quotas=quotas.tolist()))
+                    quota_unit='control_steps', workers_ready=count, worker_decisions=decisions.tolist(),
+                    worker_control_steps=completed.tolist(), worker_quotas=quotas.tolist()))
                 last_status = time.monotonic()
-        if not np.array_equal(completed, quotas):
+        if np.any(completed < quotas):
             raise AssertionError('Per-worker timing PPO quotas were not fulfilled')
+        ended = time.monotonic()
+        elapsed_seconds = max(ended - started, 1e-9)
+        tail_wait = ended - finished_at
         self.last_collection = dict(sampler='async_fixed_quota', worker_quotas=quotas.tolist(),
-            worker_decisions=completed.tolist(), maximum_worker_lead_decisions=maximum_lead,
-            collection_seconds=time.monotonic() - started)
+            quota_unit='control_steps', worker_control_steps=completed.tolist(),
+            worker_decisions=decisions.tolist(), worker_overshoot_steps=(completed-quotas).tolist(),
+            maximum_worker_lead_steps=maximum_lead, physical_steps=int(completed.sum()),
+            collection_seconds=elapsed_seconds,
+            sampling_fps=float(completed.sum()) / elapsed_seconds,
+            worker_tail_wait_seconds=tail_wait.tolist(),
+            tail_wait_worker_time_fraction=float(tail_wait.sum() / (count * elapsed_seconds)))
         return self.finish_collection(upper_data, lower_data, log)
 
     def collect(self, train_lower, log):
@@ -209,6 +225,8 @@ class Trainer:
                       scenes=SCENES, workers=self.args.workers, warmup_updates=self.args.warmup_updates,
                       rollout_decisions=self.args.rollout_decisions, capture_steps=CAPTURE_STEPS,
                       sampler=self.args.sampler,
+                      quota_unit='control_steps' if self.args.sampler == 'async_fixed_quota' else 'decisions',
+                      rollout_steps=self.args.rollout_steps,
                       held_out_seeds=recording.INPUT['seeds'], preparation_height_fraction=.5,
                       input_hashes={str(path.relative_to(self.args.input_root)): recording.sha(path)
                           for path in (self.args.input_root / 'inputs').rglob('*') if path.is_file()},
@@ -218,8 +236,12 @@ class Trainer:
             state = torch.load(checkpoint, weights_only=False, map_location='cpu')
             previous_config = dict(state['config'])
             previous_sampler = previous_config.pop('sampler', 'sync')
+            previous_quota_unit = previous_config.pop('quota_unit', 'decisions')
+            previous_rollout_steps = previous_config.pop('rollout_steps', None)
             expected_config = dict(config)
             expected_config.pop('sampler')
+            expected_config.pop('quota_unit')
+            expected_config.pop('rollout_steps')
             if previous_config != expected_config:
                 raise ValueError('Resume configuration differs from checkpoint')
             self.upper.restore(state['upper'])
@@ -232,12 +254,17 @@ class Trainer:
                 for i in range(self.args.workers)])
             if len(self.action_rng) != self.args.workers:
                 raise ValueError('Checkpoint action RNG count differs from worker count')
-            if previous_sampler != self.args.sampler:
+            if (previous_sampler != self.args.sampler or previous_quota_unit != config['quota_unit']
+                    or previous_rollout_steps != self.args.rollout_steps):
                 recording.save(self.output / f'sampler_change_from_update_{self.completed_updates:08d}.json',
                     dict(at=stamp(), previous=previous_sampler, current=self.args.sampler,
+                         previous_quota_unit=previous_quota_unit, current_quota_unit=config['quota_unit'],
+                         previous_rollout_steps=previous_rollout_steps, rollout_steps=self.args.rollout_steps,
                          checkpoint_sha256=recording.sha(checkpoint),
                          completed_updates=self.completed_updates, control_steps=self.steps,
-                         worker_quota=self.args.rollout_decisions, scientific_config_unchanged=True))
+                         previous_decision_quota=self.args.rollout_decisions,
+                         other_training_config_unchanged=True,
+                         quota_tail='finish complete decision; report physical-step overshoot'))
         elif checkpoint.exists() or any(self.output.glob('episodes*.jsonl')):
             raise FileExistsError(f'Training artifacts already exist in {self.output}')
         if self.completed_updates >= self.args.updates:
@@ -260,7 +287,8 @@ class Trainer:
         recording.save(self.output / 'training_status.json', dict(status='worker_ready',
             heartbeat_at=stamp(), completed_updates=self.completed_updates,
             planned_updates=self.args.updates, control_steps=self.steps,
-            workers_ready=len(self.states), sampler=self.args.sampler))
+            workers_ready=len(self.states), sampler=self.args.sampler,
+            quota_unit=config['quota_unit'], rollout_steps=self.args.rollout_steps))
         log_path = self.output / f'episodes_from_update_{self.completed_updates:08d}.jsonl'
         with log_path.open('a', encoding='utf-8') as log:
             while self.completed_updates < self.args.updates:
@@ -281,6 +309,7 @@ class Trainer:
                     completed_updates=self.completed_updates, planned_updates=self.args.updates,
                     episodes=self.episodes, phase='joint' if joint else 'upper_only', stats=stats,
                     sampler=self.args.sampler, last_collection=self.last_collection)
+                status['quota_unit'] = config['quota_unit']
                 recording.save(self.output / 'training_status.json', status)
                 print(json.dumps(status), flush=True)
         self.upper.policy.save(self.output / 'upper_policy.pt')
