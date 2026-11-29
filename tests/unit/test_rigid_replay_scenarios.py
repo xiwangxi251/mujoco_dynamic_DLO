@@ -7,6 +7,15 @@ from panda_cable_grasp.scenarios.registry import SCENARIO_FAMILIES
 
 
 class ReplayScenarioRegistryTests(unittest.TestCase):
+    def test_random_whole_motion_uses_unwelded_surface_replay(self):
+        scenario = get_scenario("cable_random_motion_v1")
+        config = EnvConfig(**scenario.to_env_overrides())
+        self.assertEqual(config.rigid_drive_version, "surface_velocity_v1")
+        self.assertEqual(config.replay_controller_version, "continuous_ff_v2")
+        self.assertFalse(config.replay_weld_shape)
+        legacy = get_scenario("dev_rigid_replay_midshape_v1_x075_v1")
+        self.assertTrue(EnvConfig(**legacy.to_env_overrides()).replay_weld_shape)
+
     def test_force_family_shape_replay_uses_versioned_controller_only(self):
         old=get_scenario('dev_rigid_replay_shape_nominal_x075_v1')
         self.assertEqual(old.replay_controller_version,'legacy_pd_v1')

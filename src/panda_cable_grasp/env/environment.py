@@ -402,12 +402,13 @@ class EnvConfig:
     initial_cable_center_x: float | None = None
 
     # rigid_replay_v1：轨迹库名解析为 <replay_bank_dir>/<replay_bank>.npz；
-    # 回放线缆保持初始形状，COM 与 yaw 跟随所选材料节点的记录轨迹。
+    # 所选材料节点的记录轨迹提供整体平移和偏航参考。
     replay_bank: str | None = None
     replay_bank_dir: str | None = None   # None -> output_path("motion_banks")
     replay_seed_fallback: str = "resample"  # resample / error：seed 不在库中时的行为
     # Missing in historical configs: preserve the original controller exactly.
     replay_controller_version: str = "legacy_pd_v1"
+    replay_weld_shape: bool = True
     rigid_drive_version: str = "feedback_v1"
     replay_position_gain: float = 800.0
     replay_velocity_gain: float = 56.0
@@ -714,6 +715,8 @@ class EnvConfig:
             raise ValueError("unsupported replay_controller_version")
         if self.replay_controller_version != "legacy_pd_v1" and not uses_replay:
             raise ValueError("replay_controller_version requires the replay profile")
+        if not self.replay_weld_shape and (not uses_replay or self.rigid_drive_version != "surface_velocity_v1"):
+            raise ValueError("unwelded replay requires surface velocity replay")
         if uses_replay:
             if self.replay_bank is None or not str(self.replay_bank).strip():
                 raise ValueError("rigid_replay_v1 requires a replay_bank name")
@@ -2444,7 +2447,8 @@ class CableGraspEnv:
             self._rigid_reference_xy, axis=0, weights=self.cable_mass
         )
         if self._uses_replay_motion:
-            self._activate_replay_welds()
+            if self.config.replay_weld_shape:
+                self._activate_replay_welds()
             self._replay_anchor_tracked = self._rigid_reference_xy[
                 self._replay_tracked_index
             ].copy()
@@ -2480,6 +2484,8 @@ class CableGraspEnv:
                 f"|{self.config.replay_velocity_gain:.17g}|{self.config.replay_yaw_position_gain:.17g}"
                 f"|{self.config.replay_yaw_velocity_gain:.17g}"
             ).encode("ascii")
+        if not self.config.replay_weld_shape:
+            profile_bytes += b"|unwelded_surface_shape_hold"
         self.motion_profile_hash = hashlib.sha256(profile_bytes).hexdigest()
         if self.config.rigid_drive_version != "feedback_v1":
             self.motion_profile_hash = hashlib.sha256(
@@ -4589,11 +4595,16 @@ class CableGraspEnv:
                 _, tangent, progress, metric = self._rigid_motion_path_state(offset)
                 actual_velocity = np.average(velocities[grounded, :2], axis=0, weights=m)
                 _, target_rate = self._rigid_motion_rotation_state(progress, metric, tangent, actual_velocity)
+        # Unwelded replay uses the same finite, table-supported shape correction as L1.
+        # Historical replay retains its welded shape and skips this force term.
+        use_shape_hold = self.config.motion_mode == "rigid" and (
+            not self._uses_replay_motion or not self.config.replay_weld_shape
+        )
         translation, rotation, hold = surface_accelerations(
             positions, velocities, self.cable_mass, grounded, target_velocity, target_rate,
             velocity_gain=velocity_gain, max_acceleration=self.config.rigid_translation_max_acceleration,
             yaw_velocity_gain=yaw_gain, yaw_feedforward=target_alpha,
-            reference=self._rigid_reference_xy if self.config.motion_mode == "rigid" and not self._uses_replay_motion else None,
+            reference=self._rigid_reference_xy if use_shape_hold else None,
             shape_stiffness=self.config.rigid_shape_stiffness, shape_damping=self.config.rigid_shape_damping,
             max_shape_acceleration=self.config.rigid_shape_max_acceleration,
         )

@@ -160,6 +160,7 @@ class ScenarioConfig:
     # rigid_replay_v1 场景专用的轨迹库名；非回放场景必须为 None。
     replay_bank: str | None = None
     replay_controller_version: str = "legacy_pd_v1"
+    replay_weld_shape: bool = True
     rigid_drive_version: str = "feedback_v1"
     # static / 简单整体运动 / 复杂整体回放的初始形状库名：reset 时按 seed
     # 取条目、在有效区间采一个中间帧构型作为初始线缆形状。
@@ -334,6 +335,11 @@ class ScenarioConfig:
             raise ValueError("unsupported replay_controller_version")
         if self.replay_controller_version != "legacy_pd_v1" and self.motion_profile_version != "rigid_replay_v1":
             raise ValueError("replay_controller_version requires the replay profile")
+        if not self.replay_weld_shape and (
+            self.motion_profile_version != "rigid_replay_v1"
+            or self.rigid_drive_version != "surface_velocity_v1"
+        ):
+            raise ValueError("unwelded replay requires surface velocity replay")
         if self.motion_profile_version == "rigid_replay_v1":
             if self.replay_bank is None or not _NAME_PATTERN.fullmatch(
                 self.replay_bank
@@ -693,6 +699,7 @@ class ScenarioConfig:
             "gait_swim_speed": None,
             "replay_bank": None,
             "replay_controller_version": "legacy_pd_v1",
+            "replay_weld_shape": True,
             "rigid_drive_version": "feedback_v1",
             "initial_shape_bank": None,
             "replay_use_snapshot_position": False,
@@ -748,6 +755,7 @@ class ScenarioConfig:
             "motion_profile_version": self.motion_profile_version,
             "replay_bank": self.replay_bank,
             "replay_controller_version": self.replay_controller_version,
+            "replay_weld_shape": self.replay_weld_shape,
             "rigid_drive_version": self.rigid_drive_version,
             "initial_shape_bank": self.initial_shape_bank,
             "replay_use_snapshot_position": self.replay_use_snapshot_position,
@@ -1521,8 +1529,15 @@ def _registered_scenarios() -> list[ScenarioConfig]:
         overrides = {}
         if name == 'cable_random_motion_v1':
             bank = by_name[CABLE_MOTION_SOURCE_NAMES[0]].initial_shape_bank
-            overrides.update(initial_shape_bank=bank, replay_bank=bank,
-                             cable_discretization='spacing_020_v1', arm_motion_start_delay=.82)
+            overrides.update(
+                initial_shape_bank=bank,
+                replay_bank=bank,
+                replay_controller_version='continuous_ff_v2',
+                replay_weld_shape=False,
+                rigid_drive_version='surface_velocity_v1',
+                cable_discretization='spacing_020_v1',
+                arm_motion_start_delay=.82,
+            )
         elif name in {'cable_periodic_deformation_v1', 'cable_combined_motion_v1'}:
             overrides['regularity'] = MotionRegularity.TWO_WAVE_LOCAL_Z
         elif name == 'cable_random_deformation_v1':
