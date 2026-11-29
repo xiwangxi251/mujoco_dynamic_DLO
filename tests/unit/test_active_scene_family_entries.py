@@ -9,7 +9,7 @@ def test_daily_families_and_historical_resolution():
     assert set(HISTORICAL_SCENARIO_FAMILIES)=={'cable_x075_force_v1','cable_x075_surface_v1','cable_x075_sector_speed_v1','cable_x075_sector_speed_v2'}
     for name in set(SCENARIO_FAMILIES) - {CABLE_MOTION_FAMILY}:
         assert scene_family_argument(name)==name
-    with pytest.raises(Exception, match='uses multiple cable models'):
+    with pytest.raises(Exception, match='is a benchmark scene family'):
         scene_family_argument(CABLE_MOTION_FAMILY)
     assert ACTIVE_SCENARIO_FAMILIES['cable_x075_sector_speed_v3'][0] in HISTORICAL_SCENARIO_FAMILIES['cable_x075_sector_speed_v2']
     with pytest.raises(Exception,match='Unknown scene family'):

@@ -1526,7 +1526,7 @@ def _registered_scenarios() -> list[ScenarioConfig]:
     )))
     by_name = {scene.name: scene for scene in scenarios}
     for (name, _, label), source in zip(CABLE_MOTION_SCENES, CABLE_MOTION_SOURCE_NAMES, strict=True):
-        overrides = {}
+        overrides = {"cable_discretization": "spacing_020_v1"}
         if name == 'cable_random_motion_v1':
             bank = by_name[CABLE_MOTION_SOURCE_NAMES[0]].initial_shape_bank
             overrides.update(
@@ -1535,7 +1535,6 @@ def _registered_scenarios() -> list[ScenarioConfig]:
                 replay_controller_version='continuous_ff_v2',
                 replay_weld_shape=False,
                 rigid_drive_version='surface_velocity_v1',
-                cable_discretization='spacing_020_v1',
                 arm_motion_start_delay=.82,
             )
         elif name in {'cable_periodic_deformation_v1', 'cable_combined_motion_v1'}:

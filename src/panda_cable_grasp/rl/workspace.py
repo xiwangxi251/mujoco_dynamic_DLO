@@ -29,7 +29,10 @@ def scene_family_argument(value):
     if value not in WORKSPACE_SCENE_FAMILIES:
         import argparse
         if value == CABLE_MOTION_FAMILY:
-            raise argparse.ArgumentTypeError(f'{value} uses multiple cable models; select it with panda-cable-grasp-benchmark --scene-family')
+            raise argparse.ArgumentTypeError(
+                f'{value} is a benchmark scene family; select it with '
+                f'panda-cable-benchmark --scene-family {value}'
+            )
         raise argparse.ArgumentTypeError('Unknown scene family: ' + value)
     return value
 

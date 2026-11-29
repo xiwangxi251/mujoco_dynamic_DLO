@@ -8,7 +8,18 @@ import pytest
 from panda_cable_grasp.env.cable_discretization import spaced_cable_xml
 from panda_cable_grasp.env.environment import EnvConfig, XML_PATH
 from panda_cable_grasp.env.replay_bank import ReplayBank
-from panda_cable_grasp.scenarios.registry import SCENARIO_FAMILIES, get_scenario
+from panda_cable_grasp.scenarios.registry import CABLE_MOTION_FAMILY, SCENARIO_FAMILIES, get_scenario
+
+
+def test_six_scene_benchmark_uses_one_cable_collision_model():
+    scenes = [get_scenario(name) for name in SCENARIO_FAMILIES[CABLE_MOTION_FAMILY]]
+    assert len(scenes) == 6
+    for scene in scenes:
+        assert scene.cable_length_scale == 1.0
+        assert scene.cable_length_scale_range is None
+        assert scene.cable_discretization == "spacing_020_v1"
+    assert get_scenario("cable_two_wave_period2_v1").cable_discretization == "legacy_v1"
+    assert get_scenario("cable_two_wave_period2_combined_v1").cable_discretization == "legacy_v1"
 
 
 def test_family_preserves_v3_motion_and_uses_its_own_collision_bank():
