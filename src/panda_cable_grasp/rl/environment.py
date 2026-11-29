@@ -32,7 +32,7 @@ from ..env.control import (
 )
 from ..env.kinematics import quat_error, rotation_to_quat
 from ..env.recovery import recovery_log
-from ..scenarios.registry import MotionRegularity, ScenarioConfig, get_scenario
+from ..scenarios.registry import CABLE_MOTION_FAMILY, ScenarioConfig, get_scenario
 
 
 READY_GRIPPER_VERSION = "open_during_arm_ready_wait_v1"
@@ -509,6 +509,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self._scenario_configs:
             # 一个 Gym 环境只编译一次模型；训练分布可切换运动规律，但不能在
             # episode 间偷换需要重新编译的线缆材质/长度。
+            use_registered_cable_models = any(
+                CABLE_MOTION_FAMILY in scenario.tags for scenario in self._scenario_configs
+            )
             physical_scales = {
                 (
                     scenario.cable_length_scale,
@@ -516,6 +519,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     scenario.cable_stiffness_scale,
                     scenario.cable_damping_scale,
                     scenario.cable_friction_scale,
+                    scenario.cable_discretization if use_registered_cable_models else None,
                 )
                 for scenario in self._scenario_configs
             }
@@ -776,7 +780,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._final_disturbance_scale - 0.5
         ) * self._motion_difficulty
         frequency_scale = (2.0 + self._motion_difficulty) / 3.0
-        scale_motion = scenario.regularity is not MotionRegularity.TWO_WAVE_PERIOD2
+        scale_motion = not scenario.regularity.uses_internal_bend_torque
         for name, value in overrides.items():
             if name.startswith("cable_"):
                 # 已在构造时验证并编译；重复赋值仅会掩盖意外的模型/配置差异。

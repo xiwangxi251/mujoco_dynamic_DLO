@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..paths import PROJECT_ROOT, output_path
 from ..runtime import configure_mujoco_runtime
+from ..scenarios.registry import INTERNAL_BEND_REGULARITIES, MotionRegularity
 from .control import (
     CONTROLLER_PROFILES, IKExecutionCommand, configure_profile, compose_bounded_pd_gravity,
 )
@@ -625,13 +626,16 @@ class EnvConfig:
             'simple_rigid_yaw_v3', two_wave_drive.PLACEMENT,
         }:
             raise ValueError('Unsupported initial placement version')
-        if self.initial_placement_version == two_wave_drive.PLACEMENT and self.motion_regularity != two_wave_drive.REGULARITY:
-            raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        internal_bend = self.motion_regularity in INTERNAL_BEND_REGULARITIES
+        if self.initial_placement_version == two_wave_drive.PLACEMENT and not internal_bend:
+            raise ValueError('Center-in-sector placement requires an internal bending drive')
         two_wave_combined = (
-            self.motion_regularity == two_wave_drive.REGULARITY and self.motion_mode == 'combined'
+            internal_bend and self.motion_regularity != MotionRegularity.RANDOM_BEND_LOCAL_Z
+            and self.motion_mode == 'combined'
         )
-        if self.motion_regularity == two_wave_drive.REGULARITY and (
+        if internal_bend and (
                 self.motion_mode not in {'shape', 'combined'} or self._uses_object_scene
+                or (self.motion_mode == 'combined' and not two_wave_combined)
                 or self.initial_shape_bank is not None
                 or (not two_wave_combined and (
                     self.initial_placement_version != two_wave_drive.PLACEMENT
@@ -641,7 +645,7 @@ class EnvConfig:
                     self.initial_placement_version != 'simple_rigid_yaw_v3'
                     or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                     or self.rigid_drive_version != 'surface_velocity_v1'))):
-            raise ValueError('The period-2 two-wave drive requires centered shape placement or L1 surface-motion placement')
+            raise ValueError('Internal bending requires centered shape placement or periodic L1 surface-motion placement')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
                 (self.motion_mode != 'rigid' and not two_wave_combined)
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
@@ -664,7 +668,7 @@ class EnvConfig:
             raise ValueError(f"unsupported motion_mode: {self.motion_mode!r}")
         if self.motion_regularity not in {
             "regular", "quasiperiodic", "stochastic",
-            "traveling_wave", "standing_wave", "sine_servo", two_wave_drive.REGULARITY,
+            "traveling_wave", "standing_wave", "sine_servo", *INTERNAL_BEND_REGULARITIES,
         }:
             raise ValueError(
                 f"unsupported motion_regularity: {self.motion_regularity!r}"
@@ -2253,7 +2257,7 @@ class CableGraspEnv:
                 obj.progress = 0.0
                 obj.exited = False
             self._update_target_object()
-        elif self.config.motion_regularity == two_wave_drive.REGULARITY:
+        elif self.config.motion_regularity in INTERNAL_BEND_REGULARITIES:
             combined = self.config.motion_mode == "combined"
             self.initial_cable_translation[:] = 0.0
             heading = math.atan2(*(base_cable_xy[-1] - base_cable_xy[0])[::-1])
@@ -2367,7 +2371,14 @@ class CableGraspEnv:
         if self._initial_rigid_yaw_deg is not None:
             profile_header += f'|simple_rigid_yaw_v3|{self._initial_rigid_yaw_deg:.17g}'.encode('ascii')
         self._two_wave_phases = None
-        if self.config.motion_regularity == two_wave_drive.REGULARITY:
+        self._random_bend_torque = None
+        if self.config.motion_regularity == MotionRegularity.RANDOM_BEND_LOCAL_Z:
+            rng = None
+            if randomize:
+                rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3E])
+            self._random_bend_torque = two_wave_drive.RandomBendTorque(self._joint_material_s, rng)
+            profile_header += self._random_bend_torque.coefficients.tobytes()
+        elif self.config.motion_regularity in INTERNAL_BEND_REGULARITIES:
             # Keep phase draws paired even when the combined scene samples speed.
             phase_rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3D])
             self._two_wave_phases = phase_rng.uniform(0, 2 * np.pi, 2) if randomize else np.zeros(2)
@@ -3384,6 +3395,16 @@ class CableGraspEnv:
                 "torque_nm_per_wave": two_wave_drive.TORQUE_NM_PER_WAVE,
                 "phases_rad": self._two_wave_phases.tolist(),
             }} if self._two_wave_phases is not None else {}),
+            **({"bend_torque_axis": "child_local_z"} if self.config.motion_regularity in {
+                MotionRegularity.TWO_WAVE_LOCAL_Z, MotionRegularity.RANDOM_BEND_LOCAL_Z,
+            } else {}),
+            **({"random_bend_drive": {
+                "sample_period_s": self._random_bend_torque.sample_period_s,
+                "correlation_time_s": self._random_bend_torque.correlation_time_s,
+                "sigma_nm": self._random_bend_torque.sigma_nm,
+                "limit_nm": self._random_bend_torque.limit_nm,
+                "coefficients_nm": self._random_bend_torque.coefficients.tolist(),
+            }} if self._random_bend_torque is not None else {}),
             "motion_frequency_scale": self.config.motion_frequency_scale,
             "hidden_velocity_direction": self._hidden_velocity_direction,
             "disturbance_strength": self.config.disturbance_strength,
@@ -4408,10 +4429,24 @@ class CableGraspEnv:
                 mask[self.cable_index[body]] = True
         return mask
 
+    def _apply_local_bend_torques(self, torques: np.ndarray) -> None:
+        # Read the current child axes before the next physics step.
+        mujoco.mj_kinematics(self.model, self.data)
+        axis = self.data.xmat[self.cable_ids[1:]].reshape(-1, 3, 3)[:, :, 2]
+        torque_world = torques[:, None] * axis
+        self.data.xfrc_applied[self.cable_ids[:-1], 3:] -= torque_world
+        self.data.xfrc_applied[self.cable_ids[1:], 3:] += torque_world
+
     def _apply_cable_disturbance(self) -> None:
         """按场景组合静止、整体运动和局部形变三个可审计分量。"""
 
-        if self._two_wave_phases is not None:
+        if self._random_bend_torque is not None:
+            self._apply_local_bend_torques(self._random_bend_torque.at_time(float(self.data.time)))
+        elif self.config.motion_regularity == MotionRegularity.TWO_WAVE_LOCAL_Z:
+            self._apply_local_bend_torques(two_wave_drive.joint_torques(
+                self._joint_material_s, float(self.data.time), self._two_wave_phases,
+            ))
+        elif self._two_wave_phases is not None:
             self.data.xfrc_applied[self.cable_ids, 5] += two_wave_drive.body_torques_z(
                 self._joint_material_s, float(self.data.time), self._two_wave_phases,
             )
@@ -5040,7 +5075,7 @@ class CableGraspEnv:
     def _shape_acceleration(self, t: float, p: float) -> np.ndarray:
         """返回去除净平动与净转动的局部形变加速度。"""
 
-        if self.config.motion_regularity == two_wave_drive.REGULARITY:
+        if self.config.motion_regularity in INTERNAL_BEND_REGULARITIES:
             return np.zeros((len(self.cable_ids), 3))
         if self.config.motion_regularity == "regular":
             # 所有时间频率均为 1.2 rad/s 的整数倍，整段轨迹严格周期重复。

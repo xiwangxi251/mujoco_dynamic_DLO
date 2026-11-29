@@ -1,12 +1,16 @@
 import pytest
-from panda_cable_grasp.scenarios.registry import ACTIVE_SCENARIO_FAMILIES, HISTORICAL_SCENARIO_FAMILIES, SCENARIO_FAMILIES
+from panda_cable_grasp.scenarios.registry import (
+    ACTIVE_SCENARIO_FAMILIES, CABLE_MOTION_FAMILY, HISTORICAL_SCENARIO_FAMILIES, SCENARIO_FAMILIES,
+)
 from panda_cable_grasp.rl.workspace import scene_family_argument
 
 def test_daily_families_and_historical_resolution():
-    assert set(ACTIVE_SCENARIO_FAMILIES)=={'cable_x075_v1','cable_x075_sector_speed_v3','cable_x075_fixed080_collision_v1','cable_x075_two_wave_period2_v1'}
+    assert set(ACTIVE_SCENARIO_FAMILIES)=={'cable_x075_v1','cable_x075_sector_speed_v3','cable_x075_fixed080_collision_v1','cable_x075_two_wave_period2_v1',CABLE_MOTION_FAMILY}
     assert set(HISTORICAL_SCENARIO_FAMILIES)=={'cable_x075_force_v1','cable_x075_surface_v1','cable_x075_sector_speed_v1','cable_x075_sector_speed_v2'}
-    for name in SCENARIO_FAMILIES:
+    for name in set(SCENARIO_FAMILIES) - {CABLE_MOTION_FAMILY}:
         assert scene_family_argument(name)==name
+    with pytest.raises(Exception, match='uses multiple cable models'):
+        scene_family_argument(CABLE_MOTION_FAMILY)
     assert ACTIVE_SCENARIO_FAMILIES['cable_x075_sector_speed_v3'][0] in HISTORICAL_SCENARIO_FAMILIES['cable_x075_sector_speed_v2']
     with pytest.raises(Exception,match='Unknown scene family'):
         scene_family_argument('invalid')

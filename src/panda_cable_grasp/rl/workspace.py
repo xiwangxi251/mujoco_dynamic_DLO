@@ -9,18 +9,27 @@ from stable_baselines3.common.callbacks import BaseCallback
 from .target_node import TargetNodeTask
 from ..env.workspace_geometry import AnnularSector, DEFAULT_TARGET_WORKSPACE
 from ..scenarios.registry import (
-    CABLE_X075_REPLAY_SCENARIO_NAMES, LEGACY_PPO_SIX_SOURCE_NAMES, SCENARIO_FAMILIES, ACTIVE_SCENARIO_FAMILIES,
+    CABLE_MOTION_FAMILY, CABLE_X075_REPLAY_SCENARIO_NAMES, LEGACY_PPO_SIX_SOURCE_NAMES, SCENARIO_FAMILIES,
+    ACTIVE_SCENARIO_FAMILIES as REGISTERED_ACTIVE_FAMILIES,
 )
 
 WORKSPACE_SCENE_FAMILIES = {
     "legacy_ppo_six": LEGACY_PPO_SIX_SOURCE_NAMES,
-    **SCENARIO_FAMILIES,
+    # This family is evaluated with one compiled model per scene in benchmark.py.
+    **{name: scenes for name, scenes in SCENARIO_FAMILIES.items() if name != CABLE_MOTION_FAMILY},
 }
+ACTIVE_SCENARIO_FAMILIES = {
+    name: scenes for name, scenes in REGISTERED_ACTIVE_FAMILIES.items() if name in WORKSPACE_SCENE_FAMILIES
+}
+
+
 def scene_family_argument(value):
     # Historical names remain accepted for exact old-config reproduction, but
     # are absent from the normal help/menu. No remapping of saved identities.
     if value not in WORKSPACE_SCENE_FAMILIES:
         import argparse
+        if value == CABLE_MOTION_FAMILY:
+            raise argparse.ArgumentTypeError(f'{value} uses multiple cable models; select it with panda-cable-grasp-benchmark --scene-family')
         raise argparse.ArgumentTypeError('Unknown scene family: ' + value)
     return value
 

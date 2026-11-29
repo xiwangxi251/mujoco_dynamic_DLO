@@ -54,6 +54,17 @@ class MotionRegularity(str, Enum):
     # 曲线，几何上严格周期，是"正弦规律形状运动"的最直接实现。
     SINE_SERVO = "sine_servo"
     TWO_WAVE_PERIOD2 = "internal_bend_two_wave_period2_v1"
+    TWO_WAVE_LOCAL_Z = "internal_bend_two_wave_local_z_v1"
+    RANDOM_BEND_LOCAL_Z = "internal_bend_random_local_z_v1"
+
+    @property
+    def uses_internal_bend_torque(self) -> bool:
+        return self in {self.TWO_WAVE_PERIOD2, self.TWO_WAVE_LOCAL_Z, self.RANDOM_BEND_LOCAL_Z}
+
+
+INTERNAL_BEND_REGULARITIES = frozenset(
+    mode.value for mode in MotionRegularity if mode.uses_internal_bend_torque
+)
 
 
 class ScenarioSplit(str, Enum):
@@ -237,14 +248,16 @@ class ScenarioConfig:
                 raise ValueError("initial_cable_center_x requires a single cable")
         if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3', 'sector_center_yaw_v1'}:
             raise ValueError('Unsupported initial placement version')
-        if self.initial_placement_version == 'sector_center_yaw_v1' and self.regularity is not MotionRegularity.TWO_WAVE_PERIOD2:
-            raise ValueError('Center-in-sector placement requires the period-2 two-wave drive')
+        internal_bend = self.regularity.uses_internal_bend_torque
+        if self.initial_placement_version == 'sector_center_yaw_v1' and not internal_bend:
+            raise ValueError('Center-in-sector placement requires an internal bending drive')
         two_wave_combined = (
-            self.regularity is MotionRegularity.TWO_WAVE_PERIOD2
+            internal_bend and self.regularity is not MotionRegularity.RANDOM_BEND_LOCAL_Z
             and self.motion_type is MotionType.COMBINED
         )
-        if self.regularity is MotionRegularity.TWO_WAVE_PERIOD2 and (
+        if internal_bend and (
                 not self.uses_shape_motion or self.n_objects != 1 or self.object_family != 'cable'
+                or (self.motion_type is MotionType.COMBINED and not two_wave_combined)
                 or self.initial_shape_bank is not None
                 or (not two_wave_combined and (
                     self.initial_placement_version != 'sector_center_yaw_v1'
@@ -254,7 +267,7 @@ class ScenarioConfig:
                     self.initial_placement_version != 'simple_rigid_yaw_v3'
                     or self.motion_profile_version != 'rigid_level1_single_pass_v2'
                     or self.rigid_drive_version != 'surface_velocity_v1'))):
-            raise ValueError('The period-2 two-wave drive requires centered shape placement or L1 surface-motion placement')
+            raise ValueError('Internal bending requires centered shape placement or periodic L1 surface-motion placement')
         if self.initial_placement_version == 'simple_rigid_yaw_v3' and (
                 (self.motion_type is not MotionType.RIGID and not two_wave_combined)
                 or self.motion_profile_version != 'rigid_level1_single_pass_v2'
@@ -1503,6 +1516,20 @@ def _registered_scenarios() -> list[ScenarioConfig]:
         initial_placement_fallback_fraction=.4,
         description="The period-2 internal bending drive with a left-side L1 start and table-supported translation and rotation.",
     )))
+    by_name = {scene.name: scene for scene in scenarios}
+    for (name, _, label), source in zip(CABLE_MOTION_SCENES, CABLE_MOTION_SOURCE_NAMES, strict=True):
+        overrides = {}
+        if name == 'cable_random_motion_v1':
+            bank = by_name[CABLE_MOTION_SOURCE_NAMES[0]].initial_shape_bank
+            overrides.update(initial_shape_bank=bank, replay_bank=bank,
+                             cable_discretization='spacing_020_v1', arm_motion_start_delay=.82)
+        elif name in {'cable_periodic_deformation_v1', 'cable_combined_motion_v1'}:
+            overrides['regularity'] = MotionRegularity.TWO_WAVE_LOCAL_Z
+        elif name == 'cable_random_deformation_v1':
+            overrides['regularity'] = MotionRegularity.RANDOM_BEND_LOCAL_Z
+        scenes_base = by_name[source]
+        scenarios.append(replace(scenes_base, name=name, description=label,
+                                 tags=scenes_base.tags + (CABLE_MOTION_FAMILY,), **overrides))
     return scenarios
 
 
@@ -1558,7 +1585,26 @@ CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES = tuple(
     }.get(name, name)
     for name in CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES
 )
+CABLE_MOTION_FAMILY = 'cable_motion_v1'
+CABLE_MOTION_FAMILY_LABEL = '线缆运动场景族'
+CABLE_MOTION_SCENES = (
+    ('cable_static_v1', 'S1', '静态'),
+    ('cable_directed_motion_v1', 'S2a', '整体运动 · 定向'),
+    ('cable_random_motion_v1', 'S2b', '整体运动 · 随机'),
+    ('cable_periodic_deformation_v1', 'S3a', '纯形变 · 周期'),
+    ('cable_random_deformation_v1', 'S3b', '纯形变 · 随机'),
+    ('cable_combined_motion_v1', 'S4', '整体运动＋形变'),
+)
+CABLE_MOTION_SOURCE_NAMES = (
+    'dev_static_midshape_v1_x075_fixed080_collision_v1',
+    'dev_rigid_l1_midshape_v1_x075_fixed080_collision_v1',
+    'dev_rigid_replay_midshape_v1_x075_v1',
+    'cable_two_wave_period2_v1',
+    'cable_two_wave_period2_v1',
+    'cable_two_wave_period2_combined_v1',
+)
 SCENARIO_FAMILIES = {
+    CABLE_MOTION_FAMILY: tuple(name for name, _, _ in CABLE_MOTION_SCENES),
     "cable_x075_v1": CABLE_X075_SCENARIO_NAMES,
     "cable_x075_force_v1": CABLE_X075_FORCE_SCENARIO_NAMES,
     "cable_x075_surface_v1": CABLE_X075_SURFACE_SCENARIO_NAMES,
@@ -1572,7 +1618,7 @@ SCENARIO_FAMILIES = {
 # and existing tools; do not remove v2 members reused by the active v3 family.
 ACTIVE_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
-    if name in {'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1', 'cable_x075_length_half_one_v1'}
+    if name in {CABLE_MOTION_FAMILY, 'cable_x075_v1', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1', 'cable_x075_length_half_one_v1'}
 }
 HISTORICAL_SCENARIO_FAMILIES = {
     name: scenes for name, scenes in SCENARIO_FAMILIES.items()
@@ -1755,6 +1801,9 @@ __all__ = [
     "CABLE_X075_SURFACE_SCENARIO_NAMES",
     "CABLE_X075_REPLAY_SCENARIO_NAMES",
     "CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES",
+    "CABLE_MOTION_FAMILY",
+    "CABLE_MOTION_FAMILY_LABEL",
+    "CABLE_MOTION_SCENES",
     "LEGACY_PPO_SIX_SOURCE_NAMES",
     "SCENARIO_FAMILIES",
     "ACTIVE_SCENARIO_FAMILIES",

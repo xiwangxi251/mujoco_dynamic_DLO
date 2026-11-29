@@ -37,6 +37,11 @@ from ..env.environment import (
 )
 from ..policies.scripted import DynamicCableGraspPolicy, PolicyConfig
 from ..scenarios.registry import (
+    ACTIVE_SCENARIO_FAMILIES,
+    CABLE_MOTION_FAMILY,
+    CABLE_MOTION_FAMILY_LABEL,
+    CABLE_MOTION_SCENES,
+    SCENARIO_FAMILIES,
     SCENARIO_SUITE_NAMES,
     ScenarioConfig,
     get_scenario,
@@ -613,6 +618,8 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         seconds=float(job["episode_seconds"]),
         robot=str(job.get("robot", "panda")),
     )
+    config.replay_bank_dir = job.get("replay_bank_dir")
+    config.replay_seed_fallback = job.get("replay_seed_fallback", "resample")
     from ..env.control import configure_profile
     config = configure_profile(config, job.get("controller_profile", "legacy"))
     config.table_execution_guard_enabled = bool(job.get("table_execution_guard", False))
@@ -881,6 +888,9 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _select_scenarios(args: argparse.Namespace) -> list[ScenarioConfig | None]:
+    family = getattr(args, "scene_family", None)
+    if family is not None:
+        return [get_scenario(name) for name in SCENARIO_FAMILIES[family]]
     if args.scenario is not None:
         return [get_scenario(args.scenario)]
     if args.scenarios is not None:
@@ -907,10 +917,10 @@ def parse_args() -> argparse.Namespace:
         "--episodes", type=int, default=20,
         help="paired repeats per scenario",
     )
-    parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
+    parser.add_argument("--seed", type=int, help="first episode seed (default: first seed of the selected protocol)")
     parser.add_argument("--disturbance", type=float, default=1.5)
     parser.add_argument(
-        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
+        "--robot", choices=tuple(sorted(ROBOT_SPECS)),
         help="robot model used by the MuJoCo environment",
     )
     selection = parser.add_mutually_exclusive_group()
@@ -920,6 +930,9 @@ def parse_args() -> argparse.Namespace:
         help="explicit list of scenarios to evaluate",
     )
     selection.add_argument("--suite", choices=SCENARIO_SUITE_NAMES)
+    selection.add_argument("--scene-family", choices=tuple(ACTIVE_SCENARIO_FAMILIES),
+                           help=f"registered scene family, including {CABLE_MOTION_FAMILY_LABEL}")
+    parser.add_argument("--replay-bank-dir", type=Path, help="directory containing paired shape and trajectory banks")
     parser.add_argument("--episode-seconds", type=float, default=15.0)
     parser.add_argument(
         "--prediction-horizon", type=float, default=None,
@@ -989,6 +1002,10 @@ def parse_args() -> argparse.Namespace:
         resolve_cli_pipeline(args, sys.argv[1:])
     except ValueError as error:
         parser.error(str(error))
+    if args.robot is None:
+        args.robot = "nero" if args.scene_family == CABLE_MOTION_FAMILY else "panda"
+    if args.seed is None:
+        args.seed = 20260804 if args.scene_family == CABLE_MOTION_FAMILY else DEFAULT_EVALUATION_SEED
     args.methods = list(dict.fromkeys(args.methods))
     try:
         args.scripted_options = _parse_scripted_options(args.scripted_option)
@@ -1037,6 +1054,11 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     """Run a benchmark from a validated argparse-compatible namespace."""
 
     scenarios = _select_scenarios(args)
+    family = getattr(args, "scene_family", None)
+    robot = getattr(args, "robot", None) or ("nero" if family == CABLE_MOTION_FAMILY else "panda")
+    bank_dir = getattr(args, "replay_bank_dir", None)
+    bank_dir = None if bank_dir is None else str(Path(bank_dir).resolve())
+    bank_seed_fallback = "error" if family == CABLE_MOTION_FAMILY else "resample"
     seeds = [args.seed + index for index in range(args.episodes)]
     strict_vertical_gripper = bool(
         getattr(args, "strict_vertical_gripper", False)
@@ -1059,8 +1081,10 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         config = _recordable_config(_scenario_config(
             scenario, seed=args.seed, disturbance=args.disturbance,
             seconds=args.episode_seconds,
-            robot=getattr(args, "robot", "panda"),
+            robot=robot,
         ), args.recording or "diffusion_policy" in args.methods)
+        config.replay_bank_dir = bank_dir
+        config.replay_seed_fallback = bank_seed_fallback
         from ..env.control import configure_profile
         config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
         config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
@@ -1090,7 +1114,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             config = _scenario_config(
                 scenario, seed=args.seed, disturbance=args.disturbance,
                 seconds=args.episode_seconds,
-                robot=getattr(args, "robot", "panda"),
+                robot=robot,
             )
             model_path = model_paths[config.scenario_name]
             per_scenario.append([
@@ -1124,7 +1148,9 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                     "video_fps": args.video_fps,
                     "output_dir": output_dir,
                     "compiled_model": model_path,
-                    "robot": getattr(args, "robot", "panda"),
+                    "robot": robot,
+                    "replay_bank_dir": bank_dir,
+                    "replay_seed_fallback": bank_seed_fallback,
                     "controller_profile": getattr(args, "controller_profile", "legacy"),
                     **pipeline_job_kwargs(args),
                     "table_execution_guard": getattr(args, "table_execution_guard", False),
@@ -1209,6 +1235,10 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         },
         "methods": args.methods,
         "suite": args.suite,
+        **({"scene_family": {"name": family, "label": CABLE_MOTION_FAMILY_LABEL,
+                            "scenes": [{"id": name, "mode": mode, "label": label}
+                                       for name, mode, label in CABLE_MOTION_SCENES]}}
+           if family == CABLE_MOTION_FAMILY else {}),
         "scenarios": [
             (
                 {"name": "legacy_shape_current", "legacy": True}
