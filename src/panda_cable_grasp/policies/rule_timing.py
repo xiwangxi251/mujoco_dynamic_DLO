@@ -40,18 +40,17 @@ class RuleTiming:
             self.next_check = now
         if self.wait_start is None:
             return None, None
-        if now - self.wait_start >= WAIT_LIMIT_SECONDS - 1e-9:
-            return 'rule_deadline', None
-        if self.next_check is not None and now + 1e-9 < self.next_check:
+        if (self.next_check is not None and now + 1e-9 < self.next_check
+                and now - self.wait_start < WAIT_LIMIT_SECONDS - 1e-9):
             return None, None
         self.next_check = now + CHECK_SECONDS
         if len(self.history) < 2:
-            return None, None
+            return ('rule_deadline' if now - self.wait_start >= WAIT_LIMIT_SECONDS - 1e-9 else None), None
         then, previous = self.history[0]
         latest, current = self.history[-1]
         dt = latest - then
         if dt < CHECK_SECONDS - 1e-9:
-            return None, None
+            return ('rule_deadline' if now - self.wait_start >= WAIT_LIMIT_SECONDS - 1e-9 else None), None
         if current.shape != previous.shape or not 0 <= target < len(current):
             raise ValueError('inconsistent cable positions or target')
         remote = np.abs(np.arange(len(current)) - target) > 4
@@ -64,4 +63,8 @@ class RuleTiming:
         omega = abs(.5 * math.atan2(math.sin(2 * delta), math.cos(2 * delta)) / dt)
         telemetry = dict(clearance_m=clearance, angular_speed_rad_s=omega,
                          inside_workspace=bool(inside), window_seconds=dt)
-        return ('rule' if clearance >= CLEARANCE_MIN and omega <= ANGULAR_SPEED_MAX else None), telemetry
+        if clearance >= CLEARANCE_MIN and omega <= ANGULAR_SPEED_MAX:
+            return 'rule', telemetry
+        if now - self.wait_start >= WAIT_LIMIT_SECONDS - 1e-9:
+            return 'rule_deadline', telemetry
+        return None, telemetry

@@ -697,6 +697,7 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         delayed_decisions = deque()
         delay_steps = int(job.get("decision_delay_steps", 0))
         while True:
+            decision_time = float(base_env.data.time)
             if method == "ppo":
                 if base_env.policy_ready:
                     action, _ = policy.predict(observation, deterministic=True)
@@ -760,6 +761,8 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                 confirmed = set(base_env.confirmed_grasp_body_ids())
                 recorder.record_step(action, reward, terminated, truncated, info,
                     extras={"controller_phase": str(getattr(phase, "name", phase) or "unavailable"),
+                            "decision_time": decision_time,
+                            "grasp_observation_time": float(base_env.data.time),
                             "rule_raw_action": (policy.raw_action.copy() if method == "rule_v2" else np.full(5, np.nan)),
                             "rule_decision": (policy.decision if method == "rule_v2" else "unavailable"),
                             "rule_target_changes": (policy.changes if method == "rule_v2" else -1),
