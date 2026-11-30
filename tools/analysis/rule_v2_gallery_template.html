@@ -1,0 +1,988 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Benchmark v2 · 规则策略配对回放</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#091321;--panel:#112036;--panel2:#0d1a2c;--line:#284461;--muted:#9fb7d0;
+  --text:#edf5ff;--cyan:#57ddff;--orange:#ffad42;--green:#69f28e;--red:#ff8c94;--yellow:#ffe65c;--purple:#c59bff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1920px;margin:0 auto;padding:18px 20px 36px}
+h1{margin:0 0 6px;font-size:24px;letter-spacing:.2px}
+h2{margin:0 0 8px;font-size:17px}
+p{margin:4px 0;color:var(--muted)}
+a{color:#9ad8ff;text-decoration:none}a:hover{text-decoration:underline}
+.sub{font-size:13px;color:var(--muted)}
+.meta{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px}
+.pill{background:#162942;border:1px solid var(--line);padding:5px 10px;border-radius:8px;font-size:13px}
+.pill strong{color:#fff}
+.presets{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px;align-items:center}
+.preset-btn{font-size:13px;padding:6px 11px;background:#142840;border:1px solid #35577a;border-radius:999px;color:#d8ecff;cursor:pointer}
+.preset-btn:hover,.preset-btn.active{border-color:var(--cyan);background:#1b3857;color:#fff}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+label{display:inline-flex;align-items:center;gap:6px;font-size:14px;color:#d6e7f8}
+button,select{font:inherit;color:var(--text);background:#182d47;border:1px solid #416080;border-radius:8px;padding:7px 11px;cursor:pointer}
+button:hover,select:hover{border-color:var(--cyan)}
+select{max-width:340px}
+input[type=checkbox]{accent-color:var(--cyan);width:15px;height:15px;cursor:pointer}
+input[type=range]{flex:1;min-width:220px;accent-color:var(--cyan);cursor:pointer}
+.success{color:var(--green);font-weight:600}
+.failure{color:var(--red);font-weight:600}
+.improve{color:#69f28e;font-weight:600}
+.regress{color:#ff8c94;font-weight:600}
+.neutral{color:#9fb7d0}
+.badge{display:inline-block;padding:2px 7px;border-radius:6px;font-size:12px;border:1px solid transparent}
+.badge.ok{background:rgba(105,242,142,.14);color:#8af5a8;border-color:rgba(105,242,142,.4)}
+.badge.fail{background:rgba(255,140,148,.14);color:#ffa4aa;border-color:rgba(255,140,148,.4)}
+.badge.hold{background:rgba(255,173,66,.16);color:#ffd089;border-color:rgba(255,173,66,.45)}
+.badge.info{background:rgba(87,221,255,.12);color:#9eeeff;border-color:rgba(87,221,255,.35)}
+
+#viewer{background:#0c1829;border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0 18px}
+.players{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.side-col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.head{padding:9px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid #203752;background:#13243b}
+.head-title{font-weight:600;font-size:15px}
+.hud{padding:6px 12px;display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px;color:#cfe2f5;background:#0e1c2f;border-bottom:1px solid #1d334c;min-height:32px;align-items:center}
+.hud span b{color:#fff}
+.media{position:relative;width:100%;background:#03080d;aspect-ratio:4/3;overflow:hidden}
+.video{width:100%;height:100%;display:block;object-fit:contain;background:#03080d}
+.overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.end-banner{position:absolute;right:10px;top:10px;padding:4px 9px;border-radius:7px;background:rgba(9,19,33,.84);border:1px solid var(--orange);color:#ffd48b;font-size:12px;font-weight:600;pointer-events:none;display:none}
+.end-banner.show{display:block}
+.legend-strip{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);align-items:center;padding:6px 10px;background:#0f1d30;border-radius:8px;border:1px solid #203650}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.diamond{display:inline-block;width:10px;height:10px;transform:rotate(45deg);margin-right:6px;vertical-align:middle}
+
+.timeline-box{background:#101f34;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:12px 0 8px}
+.timeline-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.clock{font:600 14px Consolas,monospace;min-width:128px;text-align:right;color:#e6f4ff}
+.event-tracks{margin-top:8px;display:flex;flex-direction:column;gap:5px}
+.event-row{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.event-label{width:54px;flex-shrink:0;text-align:right}
+.event-track{position:relative;flex:1;height:18px;background:#091321;border:1px solid #1f3650;border-radius:5px}
+.ev-tick{position:absolute;top:2px;width:12px;height:12px;margin-left:-6px;border-radius:50%;cursor:pointer;border:1.5px solid #091321;transition:transform .12s}
+.ev-tick:hover{transform:scale(1.35);z-index:3}
+.ev-tick.init{background:var(--cyan)}
+.ev-tick.sw{background:var(--orange);border-radius:2px;transform:rotate(45deg)}
+.ev-tick.sw:hover{transform:rotate(45deg) scale(1.35)}
+
+.reward-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0 6px}
+.reward-card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px}
+.reward-card-head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;margin-bottom:6px;flex-wrap:wrap}
+canvas.plot{width:100%;height:195px;display:block;background:#091423;border:1px solid #1e344e;border-radius:8px}
+
+.ref-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.ref{flex:1;min-width:260px;font:13px Consolas,monospace;background:#0a1626;border:1px solid var(--line);padding:8px 10px;border-radius:8px;overflow-wrap:anywhere;user-select:all;color:#d6ebff}
+
+/* Expanded / focus mode */
+#viewer.focus{position:fixed;inset:0;z-index:50;margin:0;border-radius:0;border:none;overflow:auto;background:#07101c;padding:12px 16px}
+#viewer.focus .media{max-height:calc(100vh - 385px)}
+#viewer.focus canvas.plot{height:155px}
+body.focused{overflow:hidden}
+
+.section-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:16px}
+.table-wrap{overflow:auto;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:13.5px;background:#0e1b2d}
+th,td{text-align:left;border-bottom:1px solid #223852;padding:8px 10px;white-space:nowrap}
+th{color:#bcd4ec;background:#13243a;position:sticky;top:0}
+tbody tr.clickable{cursor:pointer}
+tbody tr.clickable:hover{background:#182e4a}
+tbody tr.selected-row{background:#1b385a;outline:1px solid var(--cyan)}
+
+@media(max-width:1080px){
+  .players{grid-template-columns:1fr}
+  #viewer.focus .media{max-height:48vh}
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Benchmark v2 · 规则策略配对回放</h1><p>相同场景与种子，0.80 秒预热；展示规则选点及抓取时机的三档对照；每场景为代表性配对回合，百分比使用完整 50 回合。目标节点身份取最近一次决策记录，位置来自对应视频帧的原始物理状态；实夹标记使用最近一次 25 Hz 确认记录。</p>
+  <div class="meta" id="summary-pills"></div>
+
+  
+
+  <section id="viewer">
+    <div class="bar">
+      <label>场景
+        <select id="scene-select">__SCENE_OPTIONS__</select>
+      </label>
+      <label>左侧方法 <select id="left-arm"></select></label>
+      <label>右侧方法 <select id="right-arm"></select></label>
+      <button id="swap-sides" title="互换左右两侧方法">左右互换</button>
+      <label>筛选
+        <select id="seed-filter">
+          <option value="all">全部种子</option>
+          <option value="right_win">左失败 · 右成功（改善）</option>
+          <option value="left_win">左成功 · 右失败（退步）</option>
+          <option value="both_fail">双失败</option>
+          <option value="both_ok">双成功</option>
+          <option value="no_descent">任一侧未下探</option>
+        </select>
+      </label>
+      <label>回合 <select id="seed-select"></select></label>
+    </div>
+
+    <div class="bar" style="justify-content:space-between">
+      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center">
+        <label><input id="toggle-workspace" type="checkbox" checked>三维工作区边界（网页叠加）</label>
+        <label><input id="toggle-nodes" type="checkbox" checked>目标点 / ±2 容差 / 实夹节点</label>
+        <span id="pair-diff-pill" class="badge info"></span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center">
+        <button id="prev-seed">上一回合</button>
+        <button id="next-seed">下一回合</button>
+        <button id="expand">大画面</button>
+      </div>
+    </div>
+
+    <div class="legend-strip" style="margin-bottom:10px">
+      <span><span class="dot" style="background:none;border:2.5px solid #ffe65c"></span>当前目标节点</span>
+      <span><span class="dot" style="background:#ffad42"></span>±2 容差邻域（缆绳实测坐标投影）</span>
+      <span><span class="diamond" style="background:rgba(75,255,157,.35);border:2px solid #4bff9d"></span>已确认实际夹持点（最近一次 25 Hz 实测）</span>
+      <span><span class="dot" style="background:none;border:2px solid #57ddff"></span>三维工作区（下边界虚线、上边界实线）</span>
+    </div>
+
+    <div class="players">
+      <!-- LEFT SIDE -->
+      <div class="side-col">
+        <div class="panel">
+          <div class="head">
+            <span class="head-title" id="left-title">左侧</span>
+            <span id="left-outcome"></span>
+          </div>
+          <div class="hud" id="left-hud">加载中…</div>
+          <div class="media">
+            <video id="video-left" class="video" controls preload="auto" playsinline></video>
+            <svg aria-label="左侧工作区与目标叠加" id="svg-left" class="overlay" viewBox="0 0 1280 960"></svg>
+            <div id="end-left" class="end-banner">已到末帧（停帧等待另一侧）</div>
+          </div>
+        </div>
+        <div class="reward-card">
+          <div class="reward-card-head">
+            <b id="plot-left-title">左侧奖励曲线</b>
+            <span id="plot-left-meta" class="sub"></span>
+          </div>
+          <canvas id="plot-left" class="plot" aria-label="左侧回合奖励曲线"></canvas>
+        </div>
+      </div>
+
+      <!-- RIGHT SIDE -->
+      <div class="side-col">
+        <div class="panel">
+          <div class="head">
+            <span class="head-title" id="right-title">右侧</span>
+            <span id="right-outcome"></span>
+          </div>
+          <div class="hud" id="right-hud">加载中…</div>
+          <div class="media">
+            <video id="video-right" class="video" controls preload="auto" playsinline></video>
+            <svg aria-label="右侧工作区与目标叠加" id="svg-right" class="overlay" viewBox="0 0 1280 960"></svg>
+            <div id="end-right" class="end-banner">已到末帧（停帧等待另一侧）</div>
+          </div>
+        </div>
+        <div class="reward-card">
+          <div class="reward-card-head">
+            <b id="plot-right-title">右侧奖励曲线</b>
+            <span id="plot-right-meta" class="sub"></span>
+          </div>
+          <canvas id="plot-right" class="plot" aria-label="右侧回合奖励曲线"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="timeline-box">
+      <div class="timeline-controls">
+        <button id="play">播放</button>
+        <button id="pause">暂停</button>
+        <button id="restart">从头播放</button>
+        <label>速度
+          <select id="rate">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+          </select>
+        </label>
+        <label for="reward-mode">奖励曲线
+          <select id="reward-mode">
+            <option value="cumulative" selected>累计奖励</option>
+            <option value="step">单步奖励</option>
+          </select>
+        </label>
+        <input id="seek" type="range" min="0" max="15" step="0.02" value="0" aria-label="双路同步进度条">
+        <output id="clock" class="clock">0.00 s / 0.00 s</output>
+      </div>
+      <div class="event-tracks">
+        <div class="event-row">
+          <span class="event-label">左决策</span>
+          <div class="event-track" id="events-left"></div>
+        </div>
+        <div class="event-row">
+          <span class="event-label">右决策</span>
+          <div class="event-track" id="events-right"></div>
+        </div>
+      </div>
+      <div class="sub" style="margin-top:5px" id="reward-desc">一次只显示一种奖励曲线（各侧独立纵轴）；点击决策刻度跳转。橙色为下探，浅色为等待或恢复。</div>
+    </div>
+
+    <div class="ref-bar">
+      <div id="reference" class="ref"></div>
+      <button id="copy">复制当前定位</button>
+      <span id="copy-status" class="sub" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <section class="section-card">
+    <h2>全部评测结果</h2><div class="table-wrap"><table><thead><tr><th>场景</th><th>方法</th><th>首抓成功</th><th>整回合成功</th><th>下探次数</th><th>未下探</th></tr></thead><tbody id="arms-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section-card">
+    <h2 id="seeds-table-title">当前对比逐种子明细</h2>
+    <p class="sub">点击任一行立即加载该种子双路回放；当前正在查看的种子高亮显示。</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>seed</th>
+            <th>左目标点</th><th>左下探次数</th><th>左任务结果</th><th>左总奖励</th><th>左时长</th>
+            <th>右目标点</th><th>右下探次数</th><th>右任务结果</th><th>右总奖励</th><th>右时长</th>
+            <th>对比</th>
+          </tr>
+        </thead>
+        <tbody id="seeds-table"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <p class="sub" style="margin-top:16px">
+    数据来源：<a href="manifest.json">manifest.json</a> · <a href="workspace_3d.json">workspace_3d.json</a> · <a href="encoding_verification.json">encoding_verification.json</a>
+  </p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const vidL = $('video-left'), vidR = $('video-right');
+const vids = [vidL, vidR];
+const NS = 'http://www.w3.org/2000/svg';
+
+let MANIFEST = null;
+let WS3D = null;
+let leftArm = 'mid_immediate';
+let rightArm = 'geom_timing';
+let currentSeed = 20260804;
+let epCache = new Map();
+let epL = null, epR = null;
+
+let scrubbing = false;
+let resumeAfterSeek = false;
+let seekGeneration = 0;
+let pendingSeek = null;
+let seekTimer = null;
+let lastSeekAt = 0;
+let seekActive = false;
+let globalClock = 0;
+let maxDuration = 15;
+let rafId = null;
+
+// Debug counters for automated browser verification
+window.__galleryDebug = {
+  seekDispatches: 0,
+  lastSeekDispatchedAt: [],
+  lastTargetTime: 0,
+  lastScrubTargets: [],
+  loadedPairs: 0,
+};
+
+
+
+function pct(n, total){ return `${n}/${total}（${(100*n/total).toFixed(0)}%）`; }
+function fmtOutcome(strict, pure){
+  if(strict) return '成功';
+  if(pure) return '失败（纯抬起成功/偏点）';
+  return '失败';
+}
+function armById(id){ return MANIFEST.arms.find(a => a.id === id); }
+function metaFor(armId, seed){ return MANIFEST.episodes[armId][String(seed)]; }
+
+function showControls(){
+  vids.forEach(v => { v.controls = !scrubbing && (v.paused || v.ended); });
+}
+
+function buildWorkspaceSvg(svg){
+  svg.innerHTML = '';
+  const wsG = document.createElementNS(NS, 'g');
+  wsG.setAttribute('class', 'ws-layer');
+  if(!$('toggle-workspace').checked) wsG.style.display = 'none';
+
+  for(const [i, pts] of WS3D.paths.entries()){
+    const path = document.createElementNS(NS, 'polyline');
+    path.setAttribute('points', pts.map(p => p.join(',')).join(' '));
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', '#57ddff');
+    path.setAttribute('stroke-width', '2.4');
+    if(i % 12 < 4) path.setAttribute('stroke-dasharray', '9 6');
+    wsG.appendChild(path);
+  }
+  svg.appendChild(wsG);
+
+  const nodeG = document.createElementNS(NS, 'g');
+  nodeG.setAttribute('class', 'node-layer');
+  if(!$('toggle-nodes').checked) nodeG.style.display = 'none';
+  svg.appendChild(nodeG);
+}
+
+function frameAt(ep, t){
+  if(!ep || !ep.frames || !ep.frames.length) return null;
+  const fs = ep.frames;
+  let lo = 0, hi = fs.length - 1;
+  while(lo < hi){
+    const mid = (lo + hi + 1) >> 1;
+    if(fs[mid].t <= t + 1e-4) lo = mid; else hi = mid - 1;
+  }
+  return fs[lo];
+}
+
+function renderNodeOverlay(side, ep, t){
+  const svg = $(side === 'left' ? 'svg-left' : 'svg-right');
+  const hud = $(side === 'left' ? 'left-hud' : 'right-hud');
+  const endBanner = $(side === 'left' ? 'end-left' : 'end-right');
+  const vid = side === 'left' ? vidL : vidR;
+  const nodeG = svg.querySelector('.node-layer');
+  if(!ep || !nodeG) return;
+
+  const atEnd = globalClock > ep.duration + 0.03 && ep.duration < maxDuration - 0.03;
+  endBanner.classList.toggle('show', atEnd);
+
+  const f = frameAt(ep, Math.min(t, ep.duration));
+  if(!f) return;
+
+  const tolLo = Math.max(0, f.tgt - 2), tolHi = Math.min(39, f.tgt + 2);
+  const phase = {ready:'启动锁定',READY:'启动锁定',TRACK:'跟踪',DESCEND:'下探',CLOSE:'闭爪',LIFT:'抬升',RECOVER:'恢复'}[f.phase] || f.phase;
+  const starts = ep.decisions.filter(d => d.start && d.t <= f.t + 1e-4).length;
+  const holdText = f.hold && f.gnode !== null
+    ? `<span class="success">实夹 #${f.gnode}（${f.gm ? '命中' : '偏离'}）</span>`
+    : `<span class="neutral">实夹：无（未确认夹持）</span>`;
+
+  hud.innerHTML =
+    `<span>当前目标 <b>#${f.tgt}</b>（±2: ${tolLo}–${tolHi}）</span>` +
+    `<span>${holdText}</span>` +
+    `<span>阶段 <b>${phase}</b></span>` +
+    `<span>下探 <b>${starts}/${ep.attempts}</b></span>`;
+
+  nodeG.innerHTML = '';
+  if(!$('toggle-nodes').checked) return;
+
+  // 1. +/-2 tolerance neighborhood polyline & node dots
+  const validTol = (f.tol || []).filter(p => p !== null);
+  if(validTol.length >= 2){
+    const pl = document.createElementNS(NS, 'polyline');
+    pl.setAttribute('points', validTol.map(p => `${p[0]},${p[1]}`).join(' '));
+    pl.setAttribute('fill', 'none');
+    pl.setAttribute('stroke', '#ffad42');
+    pl.setAttribute('stroke-width', '12');
+    pl.setAttribute('stroke-linecap', 'round');
+    pl.setAttribute('stroke-linejoin', 'round');
+    pl.setAttribute('opacity', '0.36');
+    nodeG.appendChild(pl);
+  }
+  for(const p of validTol){
+    const c = document.createElementNS(NS, 'circle');
+    c.setAttribute('cx', p[0]); c.setAttribute('cy', p[1]); c.setAttribute('r', '4.8');
+    c.setAttribute('fill', '#ffad42'); c.setAttribute('stroke', '#091321'); c.setAttribute('stroke-width', '1.4');
+    c.setAttribute('opacity', '0.92');
+    nodeG.appendChild(c);
+  }
+
+  // 2. Intended target node marker (ring + pill label)
+  if(f.txy){
+    const [tx, ty] = f.txy;
+    const outer = document.createElementNS(NS, 'circle');
+    outer.setAttribute('cx', tx); outer.setAttribute('cy', ty); outer.setAttribute('r', '15');
+    outer.setAttribute('fill', 'rgba(255,230,92,0.16)');
+    outer.setAttribute('stroke', '#ffe65c'); outer.setAttribute('stroke-width', '3.5');
+    nodeG.appendChild(outer);
+
+    const inner = document.createElementNS(NS, 'circle');
+    inner.setAttribute('cx', tx); inner.setAttribute('cy', ty); inner.setAttribute('r', '3.5');
+    inner.setAttribute('fill', '#ffe65c');
+    nodeG.appendChild(inner);
+
+    const lx = Math.min(Math.max(tx + 18, 12), 1140);
+    const ly = Math.max(ty - 14, 28);
+    const bg = document.createElementNS(NS, 'rect');
+    bg.setAttribute('x', lx - 5); bg.setAttribute('y', ly - 17);
+    bg.setAttribute('width', '118'); bg.setAttribute('height', '23'); bg.setAttribute('rx', '6');
+    bg.setAttribute('fill', 'rgba(9,19,33,0.82)'); bg.setAttribute('stroke', '#ffe65c'); bg.setAttribute('stroke-width', '1.5');
+    nodeG.appendChild(bg);
+
+    const txt = document.createElementNS(NS, 'text');
+    txt.setAttribute('x', lx + 2); txt.setAttribute('y', ly);
+    txt.setAttribute('fill', '#fff3a1'); txt.setAttribute('font-size', '15'); txt.setAttribute('font-weight', '700');
+    txt.textContent = `目标 #${f.tgt} (±2)`;
+    nodeG.appendChild(txt);
+  }
+
+  // 3. Confirmed actual held node (DISTINCT emerald diamond; NEVER drawn when unheld!)
+  if(f.hold === 1 && f.gxy && f.gnode !== null){
+    const [gx, gy] = f.gxy;
+    const r = 15;
+    const dia = document.createElementNS(NS, 'polygon');
+    dia.setAttribute('points', `${gx},${gy-r} ${gx+r},${gy} ${gx},${gy+r} ${gx-r},${gy}`);
+    dia.setAttribute('fill', f.gm ? 'rgba(75,255,157,0.30)' : 'rgba(255,107,129,0.32)');
+    dia.setAttribute('stroke', f.gm ? '#4bff9d' : '#ff6b81');
+    dia.setAttribute('stroke-width', '3.5');
+    nodeG.appendChild(dia);
+
+    const lx = Math.min(Math.max(gx + 18, 12), 1130);
+    const ly = Math.min(gy + 26, 945);
+    const bg = document.createElementNS(NS, 'rect');
+    bg.setAttribute('x', lx - 5); bg.setAttribute('y', ly - 17);
+    bg.setAttribute('width', '128'); bg.setAttribute('height', '23'); bg.setAttribute('rx', '6');
+    bg.setAttribute('fill', 'rgba(9,19,33,0.86)');
+    bg.setAttribute('stroke', f.gm ? '#4bff9d' : '#ff6b81'); bg.setAttribute('stroke-width', '1.5');
+    nodeG.appendChild(bg);
+
+    const txt = document.createElementNS(NS, 'text');
+    txt.setAttribute('x', lx + 2); txt.setAttribute('y', ly);
+    txt.setAttribute('fill', f.gm ? '#8affbe' : '#ffadb9');
+    txt.setAttribute('font-size', '15'); txt.setAttribute('font-weight', '700');
+    txt.textContent = `实夹 #${f.gnode} ${f.gm ? '✓' : '✕'}`;
+    nodeG.appendChild(txt);
+  }
+  for(const held of (f.other_holds || [])){
+    if(!held.xy) continue;
+    const [x,y]=held.xy, d=document.createElementNS(NS,'polygon');
+    d.setAttribute('points',`${x},${y-13} ${x+13},${y} ${x},${y+13} ${x-13},${y}`);
+    d.setAttribute('fill','rgba(75,255,157,0.30)'); d.setAttribute('stroke','#4bff9d');
+    d.setAttribute('stroke-width','3.5'); nodeG.appendChild(d);
+    const label=document.createElementNS(NS,'text'); label.setAttribute('x',x+15); label.setAttribute('y',y+12);
+    label.setAttribute('fill','#8affbe'); label.setAttribute('font-size','15');
+    label.textContent=`实夹 #${held.node}`; nodeG.appendChild(label);
+  }
+}
+
+function drawRewardChart(canvasId, ep, time, titleElId, metaElId){
+  const c = $(canvasId);
+  if(!c || !ep) return;
+  const r = c.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(300, r.width || 540), h = r.height || 195;
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  const x = c.getContext('2d');
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  x.fillStyle = '#091423'; x.fillRect(0, 0, w, h);
+
+  const cumulative = $('reward-mode').value === 'cumulative';
+  const series = cumulative ? ep.cumulative_rewards : ep.step_rewards;
+  const label = cumulative ? '累计奖励' : '单步奖励';
+  const color = cumulative ? '#57ddff' : '#ffad42';
+  const n = series.length;
+  c.dataset.rewardMode = cumulative ? 'cumulative' : 'step';
+  c.dataset.seriesCount = '1';
+  c.setAttribute('aria-label', `${ep.arm_id} ${label}曲线`);
+
+  $(titleElId).textContent = `${armById(ep.arm_id).short} · ${label}`;
+  $(metaElId).textContent = `真实总 return = ${ep.episode_return.toFixed(4)}（校验差 ${ep.reward_cumsum_diff.toExponential(1)}）`;
+
+  const L = 58, R = w - 18, T = 24, B = h - 30, pw = R - L, ph = B - T;
+  let lo = Math.min(0, ...series), hi = Math.max(0, ...series);
+  if(lo === hi){ lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const xx = step => L + Math.max(0, Math.min(n, step)) / Math.max(1, n) * pw;
+  const yy = val => B - (val - lo) / (hi - lo) * ph;
+
+  x.font = '11.5px Segoe UI';
+  x.strokeStyle = '#1d334c'; x.fillStyle = '#96b1cc'; x.lineWidth = 1;
+  for(let i = 0; i <= 4; i++){
+    const py = T + ph * i / 4;
+    x.beginPath(); x.moveTo(L, py); x.lineTo(R, py); x.stroke();
+    x.fillText((hi - (hi - lo) * i / 4).toFixed(cumulative ? 1 : 2), 4, py + 4);
+  }
+
+  // Switch event vertical guides on reward plot
+  for(const dec of ep.decisions){
+    if(!dec.start) continue;
+    const swStep = Math.round(dec.t * 25);
+    const sx = xx(swStep);
+    x.strokeStyle = 'rgba(255,173,66,0.55)';
+    x.setLineDash([3, 3]);
+    x.beginPath(); x.moveTo(sx, T); x.lineTo(sx, B); x.stroke();
+    x.setLineDash([]);
+  }
+
+  x.strokeStyle = color; x.lineWidth = 2; x.beginPath();
+  if(cumulative) x.moveTo(xx(0), yy(0));
+  series.forEach((v, i) => {
+    const px = xx(i + 1), py = yy(v);
+    if(i === 0 && !cumulative) x.moveTo(px, py); else x.lineTo(px, py);
+  });
+  x.stroke();
+
+  x.fillStyle = color; x.fillText(label, L, T - 7);
+  x.fillStyle = '#96b1cc';
+  x.fillText('0 s', L, h - 8);
+  x.fillText(`${ep.duration.toFixed(2)} s (${n} 步)`, R - 108, h - 8);
+
+  const clampedT = Math.min(time, ep.duration);
+  let loS = 0, hiS = ep.step_times.length;
+  while(loS < hiS){
+    const mid = (loS + hiS) >> 1;
+    if(ep.step_times[mid] <= clampedT + 1e-6) loS = mid + 1; else hiS = mid;
+  }
+  const step = loS;
+  const val = step === 0 ? 0 : series[step - 1];
+  const px = xx(step);
+  x.strokeStyle = '#f0f6ff'; x.lineWidth = 1.2; x.setLineDash([5, 4]);
+  x.beginPath(); x.moveTo(px, T); x.lineTo(px, B); x.stroke();
+  x.setLineDash([]);
+  x.fillStyle = '#f0f6ff';
+  const readout = `t=${clampedT.toFixed(2)}s · ${label}=${Number(val).toFixed(3)}`;
+  x.fillText(readout, Math.min(Math.max(px + 6, L + 4), R - 185), T + 12);
+}
+
+function renderEventTrack(trackId, ep){
+  const el = $(trackId);
+  el.innerHTML = '';
+  if(!ep) return;
+  for(const dec of ep.decisions){
+    const pctPos = Math.max(0, Math.min(100, (dec.t / Math.max(0.1, maxDuration)) * 100));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ev-tick ' + (dec.start ? 'sw' : 'init');
+    btn.style.left = `${pctPos}%`;
+    const desc = `t=${dec.t.toFixed(2)}s ${dec.label}${dec.prob == null ? '' : ` · 评分 ${(100 * dec.prob).toFixed(1)}%`}`;
+    btn.title = `${desc}（点击跳转）`;
+    btn.setAttribute('aria-label', desc);
+    btn.onclick = () => {
+      const target = Math.max(0, dec.t);
+      $('seek').value = target;
+      syncTo(target);
+    };
+    el.appendChild(btn);
+  }
+}
+
+function updateReference(t){
+  const fL = frameAt(epL, Math.min(t, epL?.duration || 0));
+  const fR = frameAt(epR, Math.min(t, epR?.duration || 0));
+  const lInfo = fL ? `L:${'formal'}/${leftArm}(tgt#${fL.tgt}${fL.hold && fL.gnode!=null ? `,hold#${fL.gnode}` : ''})` : `L:${'formal'}/${leftArm}`;
+  const rInfo = fR ? `R:${'formal'}/${rightArm}(tgt#${fR.tgt}${fR.hold && fR.gnode!=null ? `,hold#${fR.gnode}` : ''})` : `R:${'formal'}/${rightArm}`;
+  $('reference').textContent =
+    `${metaFor(leftArm,currentSeed).reference} vs ${metaFor(rightArm,currentSeed).reference} | ${MANIFEST.scene} | seed ${currentSeed} | ${lInfo} vs ${rInfo} | t=${Number(t).toFixed(2)}s`;
+}
+
+function updateVisuals(t){
+  globalClock = Math.max(0, Math.min(maxDuration, t));
+  $('clock').textContent = `${globalClock.toFixed(2)} s / ${maxDuration.toFixed(2)} s`;
+  if(!scrubbing && !seekActive) $('seek').value = globalClock;
+  renderNodeOverlay('left', epL, Math.min(globalClock, epL?.duration || 0));
+  renderNodeOverlay('right', epR, Math.min(globalClock, epR?.duration || 0));
+  drawRewardChart('plot-left', epL, Math.min(globalClock, epL?.duration || 0), 'plot-left-title', 'plot-left-meta');
+  drawRewardChart('plot-right', epR, Math.min(globalClock, epR?.duration || 0), 'plot-right-title', 'plot-right-meta');
+  updateReference(globalClock);
+}
+
+function activePlayingClock(){
+  const lPlay = !vidL.paused && !vidL.ended;
+  const rPlay = !vidR.paused && !vidR.ended;
+  if(lPlay && rPlay) return Math.max(vidL.currentTime, vidR.currentTime);
+  if(lPlay) return vidL.currentTime;
+  if(rPlay) return vidR.currentTime;
+  return Math.max(vidL.currentTime, vidR.currentTime, globalClock);
+}
+
+function tickLoop(){
+  if(!scrubbing && !seekActive){
+    const anyPlaying = vids.some(v => !v.paused && !v.ended);
+    if(anyPlaying){
+      const t = activePlayingClock();
+      // Keep both videos aligned while both are still inside their durations
+      if(!vidL.paused && !vidL.ended && !vidR.paused && !vidR.ended && !vidL.seeking && !vidR.seeking){
+        const drift = vidL.currentTime - vidR.currentTime;
+        if(Math.abs(drift) > 0.14){
+          if(drift > 0 && vidR.duration > vidL.currentTime) vidR.currentTime = vidL.currentTime;
+          else if(drift < 0 && vidL.duration > vidR.currentTime) vidL.currentTime = vidR.currentTime;
+        }
+      }
+      updateVisuals(t);
+    }
+  }
+  rafId = requestAnimationFrame(tickLoop);
+}
+
+function pumpSeek(){
+  if(seekActive) return;
+  if(vids.some(v => v.seeking)){
+    seekTimer = setTimeout(pumpSeek, 30);
+    return;
+  }
+  if(pendingSeek === null){
+    if(!scrubbing && resumeAfterSeek){
+      resumeAfterSeek = false;
+      play();
+    }
+    return;
+  }
+  const wait = 80 - (performance.now() - lastSeekAt);
+  if(wait > 0){
+    seekTimer = setTimeout(pumpSeek, wait);
+    return;
+  }
+  const t = pendingSeek;
+  pendingSeek = null;
+  seekActive = true;
+  lastSeekAt = performance.now();
+  window.__galleryDebug.seekDispatches++;
+  window.__galleryDebug.lastSeekDispatchedAt.push(Math.round(lastSeekAt));
+  window.__galleryDebug.lastTargetTime = t;
+  const generation = seekGeneration;
+
+  const jobs = vids.map(v => new Promise(resolve => {
+    if(!Number.isFinite(v.duration) || v.readyState < 1) return resolve();
+    const target = Math.min(Math.max(0, t), Math.max(0, v.duration - 0.02));
+    if(Math.abs(v.currentTime - target) < 0.015) return resolve();
+    const done = () => resolve();
+    v.addEventListener('seeked', done, {once: true});
+    v.currentTime = target;
+  }));
+
+  Promise.all(jobs).then(() => {
+    if(generation !== seekGeneration) return;
+    seekActive = false;
+    updateVisuals(t);
+    pumpSeek();
+  });
+}
+
+function syncTo(t){
+  const clamped = Math.max(0, Math.min(maxDuration, Number(t)));
+  pendingSeek = clamped;
+  window.__galleryDebug.lastScrubTargets.push(Number(clamped.toFixed(3)));
+  if(seekTimer) clearTimeout(seekTimer);
+  pumpSeek();
+  updateVisuals(clamped);
+}
+
+async function play(){
+  // If already at or past end of both videos, restart from 0
+  if(globalClock >= maxDuration - 0.05){
+    globalClock = 0;
+    vids.forEach(v => { v.currentTime = 0; });
+  }
+  const rate = Number($('rate').value);
+  const toPlay = [];
+  for(const [v, ep] of [[vidL, epL], [vidR, epR]]){
+    v.playbackRate = rate;
+    const dur = Number.isFinite(v.duration) ? v.duration : (ep?.duration || 0);
+    if(globalClock < dur - 0.03){
+      if(Math.abs(v.currentTime - globalClock) > 0.08){
+        v.currentTime = Math.min(globalClock, Math.max(0, dur - 0.02));
+      }
+      toPlay.push(v.play());
+    } else {
+      v.pause();
+    }
+  }
+  await Promise.allSettled(toPlay);
+  showControls();
+}
+
+function pause(){
+  vids.forEach(v => v.pause());
+  showControls();
+}
+
+function seekStart(){
+  if(scrubbing) return;
+  scrubbing = true;
+  resumeAfterSeek = vids.some(v => !v.paused && !v.ended);
+  pause();
+  showControls();
+}
+
+function seekInput(){
+  syncTo(Number($('seek').value));
+}
+
+function seekEnd(){
+  if(!scrubbing) return;
+  scrubbing = false;
+  pumpSeek();
+  showControls();
+}
+
+async function fetchEpisode(armId, seed){
+  const key = `${armId}:${seed}`;
+  if(epCache.has(key)) return epCache.get(key);
+  const resp = await fetch(`data/${armId}/${seed}.json`);
+  if(!resp.ok) throw new Error(`HTTP ${resp.status} loading ${key}`);
+  const data = await resp.json();
+  epCache.set(key, data);
+  return data;
+}
+
+function filteredSeeds(){
+  const f = $('seed-filter').value;
+  return MANIFEST.seeds.filter(s => {
+    const l = metaFor(leftArm, s), r = metaFor(rightArm, s);
+    if(f === 'right_win') return !l.strict && r.strict;
+    if(f === 'left_win') return l.strict && !r.strict;
+    if(f === 'both_fail') return !l.strict && !r.strict;
+    if(f === 'both_ok') return l.strict && r.strict;
+    if(f === 'no_descent') return l.attempts === 0 || r.attempts === 0;
+    return true;
+  });
+}
+
+function refreshSeedOptions(preserveCurrent = true){
+  const seeds = filteredSeeds();
+  const sel = $('seed-select');
+  sel.innerHTML = '';
+  for(const s of seeds){
+    const l = metaFor(leftArm, s), r = metaFor(rightArm, s);
+    let diff = l.strict === r.strict ? (l.strict ? '同成功' : '同失败') : (r.strict ? '改善' : '退步');
+    const opt = document.createElement('option');
+    opt.value = String(s);
+    opt.textContent = `seed ${s} · 左${l.strict?'成功':'失败'}/右${r.strict?'成功':'失败'} · ${diff} · 下探 ${l.attempts}/${r.attempts}`;
+    sel.appendChild(opt);
+  }
+  if(seeds.length === 0){
+    const opt = document.createElement('option');
+    opt.value = ''; opt.textContent = '当前筛选无匹配种子';
+    sel.appendChild(opt);
+    return false;
+  }
+  if(preserveCurrent && seeds.includes(currentSeed)){
+    sel.value = String(currentSeed);
+  } else {
+    currentSeed = seeds[0];
+    sel.value = String(currentSeed);
+  }
+  renderSeedsTable(seeds);
+  return true;
+}
+
+function renderArmsTable(){
+  $('arms-table').innerHTML = MANIFEST.summary.map(a => `<tr><td>${a.scene}</td><td>${a.label}</td><td>${pct(a.first, a.total)}</td><td>${pct(a.success, a.total)}</td><td>${a.attempts}</td><td>${a.never}</td></tr>`).join('');
+}
+
+function renderSeedsTable(seeds){
+  const la = armById(leftArm), ra = armById(rightArm);
+  const rWin = MANIFEST.seeds.filter(s => !metaFor(leftArm, s).strict && metaFor(rightArm, s).strict).length;
+  const lWin = MANIFEST.seeds.filter(s => metaFor(leftArm, s).strict && !metaFor(rightArm, s).strict).length;
+  $('seeds-table-title').textContent = `代表回合对比：${la.short}（${pct(la.strict_count, la.total)}） vs ${ra.short}（${pct(ra.strict_count, ra.total)}） · 右赢/左赢 = ${rWin}/${lWin}`;
+
+  const tb = $('seeds-table');
+  tb.innerHTML = seeds.map(s => {
+    const l = metaFor(leftArm, s), r = metaFor(rightArm, s);
+    let diffCls = 'neutral', diffTxt = l.strict ? '同成功' : '同失败';
+    if(!l.strict && r.strict){ diffCls = 'improve'; diffTxt = '右胜（改善）'; }
+    else if(l.strict && !r.strict){ diffCls = 'regress'; diffTxt = '左胜（退步）'; }
+    const selCls = s === currentSeed ? 'selected-row' : '';
+    return `
+      <tr class="clickable ${selCls}" data-seed="${s}">
+        <td><b>${s}</b></td>
+        <td>#${l.target}</td>
+        <td>${l.attempts}</td>
+        <td class="${l.strict?'success':'failure'}">${fmtOutcome(l.strict, l.pure_lift)}</td>
+        <td>${l.episode_return.toFixed(2)}</td>
+        <td>${l.duration.toFixed(2)} s</td>
+        <td>#${r.target}</td>
+        <td>${r.attempts}</td>
+        <td class="${r.strict?'success':'failure'}">${fmtOutcome(r.strict, r.pure_lift)}</td>
+        <td>${r.episode_return.toFixed(2)}</td>
+        <td>${r.duration.toFixed(2)} s</td>
+        <td class="${diffCls}">${diffTxt}</td>
+      </tr>`;
+  }).join('');
+
+  tb.querySelectorAll('tr').forEach(tr => {
+    tr.onclick = () => {
+      currentSeed = Number(tr.dataset.seed);
+      $('seed-select').value = String(currentSeed);
+      loadPair();
+      $('viewer').scrollIntoView({behavior:'smooth', block:'start'});
+    };
+  });
+}
+
+async function loadPair(){
+  seekGeneration++;
+  pendingSeek = null;
+  seekActive = false;
+  if(seekTimer) clearTimeout(seekTimer);
+  scrubbing = false;
+  resumeAfterSeek = false;
+  pause();
+
+  const myGen = seekGeneration;
+  const la = armById(leftArm), ra = armById(rightArm);
+  const ml = metaFor(leftArm, currentSeed), mr = metaFor(rightArm, currentSeed);
+
+  $('left-title').textContent = `左 · ${la.label}`;
+  $('right-title').textContent = `右 · ${ra.label}`;
+  $('left-outcome').innerHTML = `<span class="badge ${ml.strict?'ok':'fail'}">${fmtOutcome(ml.strict, ml.pure_lift)}</span>`;
+  $('right-outcome').innerHTML = `<span class="badge ${mr.strict?'ok':'fail'}">${fmtOutcome(mr.strict, mr.pure_lift)}</span>`;
+
+  let diffTxt = ml.strict === mr.strict ? (ml.strict ? '双成功' : '双失败') : (mr.strict ? '左失败 → 右成功（改善）' : '左成功 → 右失败（退步）');
+  $('pair-diff-pill').textContent = `seed ${currentSeed} · ${diffTxt}`;
+  $('pair-diff-pill').className = 'badge ' + (ml.strict === mr.strict ? 'info' : (mr.strict ? 'ok' : 'fail'));
+
+  vidL.src = ml.video;
+  vidR.src = mr.video;
+  const rate = Number($('rate').value);
+  vidL.playbackRate = rate; vidR.playbackRate = rate;
+  vidL.load(); vidR.load();
+
+  // Highlight selected row in table
+  document.querySelectorAll('#seeds-table tr').forEach(tr => {
+    tr.classList.toggle('selected-row', Number(tr.dataset.seed) === currentSeed);
+  });
+
+  const [dL, dR] = await Promise.all([fetchEpisode(leftArm, currentSeed), fetchEpisode(rightArm, currentSeed)]);
+  if(myGen !== seekGeneration) return;
+  epL = dL; epR = dR;
+  maxDuration = Math.max(epL.duration, epR.duration);
+  globalClock = 0;
+
+  $('seek').min = '0';
+  $('seek').max = (maxDuration + 0.02).toFixed(2);
+  $('seek').value = '0';
+
+  renderEventTrack('events-left', epL);
+  renderEventTrack('events-right', epR);
+  updateVisuals(0);
+  showControls();
+  window.__galleryDebug.loadedPairs++;
+}
+
+async function boot(){
+  const [mResp, wResp] = await Promise.all([fetch('manifest.json'), fetch('workspace_3d.json')]);
+  MANIFEST = await mResp.json();
+  WS3D = await wResp.json();
+
+  const choice = new URLSearchParams(window.location.search);
+  if(armById(choice.get('left'))) leftArm = choice.get('left');
+  if(armById(choice.get('right')) && choice.get('right') !== leftArm) rightArm = choice.get('right');
+  if(leftArm === rightArm) rightArm = MANIFEST.arms.find(a => a.id !== leftArm).id;
+  if(MANIFEST.seeds.includes(Number(choice.get('seed')))) currentSeed = Number(choice.get('seed'));
+  $('summary-pills').innerHTML = MANIFEST.arms.map(a => `<span class="pill">${a.label} <strong>${pct(a.strict_count, a.total)}</strong></span>`).join('');
+  $('scene-select').onchange = () => { window.location.href = `${$('scene-select').value}?left=${leftArm}&right=${rightArm}&seed=${currentSeed}`; };
+  for(const selId of ['left-arm', 'right-arm']){
+    const sel = $(selId);
+    sel.innerHTML = MANIFEST.arms.map(a =>
+      `<option value="${a.id}">${a.short} · ${pct(a.strict_count, a.total)}</option>`
+    ).join('');
+  }
+  $('left-arm').value = leftArm;
+  $('right-arm').value = rightArm;
+
+  buildWorkspaceSvg($('svg-left'));
+  buildWorkspaceSvg($('svg-right'));
+  renderArmsTable();
+  refreshSeedOptions(true);
+
+  // Wire events
+  function loadSelectedMethods(){
+    if(!refreshSeedOptions(true)){
+      $('seed-filter').value='all';
+      refreshSeedOptions(true);
+    }
+    loadPair();
+  }
+  $('left-arm').onchange = () => { const method=$('left-arm').value; if(method===rightArm) $('right-arm').value=rightArm=leftArm; leftArm=method; loadSelectedMethods(); };
+  $('right-arm').onchange = () => { const method=$('right-arm').value; if(method===leftArm) $('left-arm').value=leftArm=rightArm; rightArm=method; loadSelectedMethods(); };
+  $('swap-sides').onclick = () => {
+    const tmp = leftArm; leftArm = rightArm; rightArm = tmp;
+    $('left-arm').value = leftArm; $('right-arm').value = rightArm;
+    refreshSeedOptions(true); loadPair();
+  };
+  $('seed-filter').onchange = () => { if(refreshSeedOptions(true)) loadPair(); };
+  $('seed-select').onchange = () => { currentSeed = Number($('seed-select').value); loadPair(); };
+  $('prev-seed').onclick = () => {
+    const seeds = filteredSeeds(); const i = seeds.indexOf(currentSeed);
+    if(i > 0){ currentSeed = seeds[i - 1]; $('seed-select').value = String(currentSeed); loadPair(); }
+  };
+  $('next-seed').onclick = () => {
+    const seeds = filteredSeeds(); const i = seeds.indexOf(currentSeed);
+    if(i >= 0 && i < seeds.length - 1){ currentSeed = seeds[i + 1]; $('seed-select').value = String(currentSeed); loadPair(); }
+  };
+
+  $('play').onclick = play;
+  $('pause').onclick = () => { resumeAfterSeek = false; pause(); };
+  $('restart').onclick = () => { pause(); scrubbing = false; resumeAfterSeek = true; syncTo(0); };
+  $('rate').onchange = () => { const r = Number($('rate').value); vids.forEach(v => v.playbackRate = r); };
+
+  // Preserve episode, time, and play state when switching reward mode!
+  $('reward-mode').onchange = () => {
+    const cum = $('reward-mode').value === 'cumulative';
+    $('reward-desc').textContent = (cum ? '当前显示：累计奖励（逐步累加，各侧独立纵轴）。' : '当前显示：单步奖励（每环境步 25 Hz 实际奖励，各侧独立纵轴）。')
+      + '点击决策刻度跳转。橙色为下探，浅色为等待或恢复。';
+    drawRewardChart('plot-left', epL, Math.min(globalClock, epL?.duration || 0), 'plot-left-title', 'plot-left-meta');
+    drawRewardChart('plot-right', epR, Math.min(globalClock, epR?.duration || 0), 'plot-right-title', 'plot-right-meta');
+  };
+
+  $('toggle-workspace').onchange = () => {
+    const show = $('toggle-workspace').checked ? '' : 'none';
+    document.querySelectorAll('.ws-layer').forEach(g => g.style.display = show);
+  };
+  $('toggle-nodes').onchange = () => {
+    const show = $('toggle-nodes').checked ? '' : 'none';
+    document.querySelectorAll('.node-layer').forEach(g => g.style.display = show);
+    updateVisuals(globalClock);
+  };
+
+  $('expand').onclick = () => {
+    const on = $('viewer').classList.toggle('focus');
+    document.body.classList.toggle('focused', on);
+    $('expand').textContent = on ? '退出大画面' : '大画面';
+    setTimeout(() => updateVisuals(globalClock), 40);
+  };
+  document.addEventListener('keydown', e => {
+    if(e.key === 'Escape' && $('viewer').classList.contains('focus')) $('expand').click();
+  });
+
+  $('copy').onclick = async () => {
+    const s = $('reference').textContent;
+    try{ await navigator.clipboard.writeText(s); }
+    catch{
+      const ta = document.createElement('textarea'); ta.value = s;
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    }
+    $('copy-status').textContent = '已复制';
+    setTimeout(() => { if($('copy-status').textContent === '已复制') $('copy-status').textContent = ''; }, 2500);
+  };
+
+  const seekEl = $('seek');
+  seekEl.addEventListener('pointerdown', seekStart);
+  seekEl.addEventListener('input', seekInput);
+  ['pointerup', 'pointercancel', 'change', 'blur'].forEach(ev => seekEl.addEventListener(ev, seekEnd));
+
+  vids.forEach(v => {
+    ['play', 'pause', 'ended'].forEach(ev => v.addEventListener(ev, showControls));
+    v.addEventListener('timeupdate', () => {
+      if(scrubbing || seekActive) return;
+      if(vids.some(x => !x.paused && !x.ended)) updateVisuals(activePlayingClock());
+    });
+  });
+
+  window.addEventListener('resize', () => updateVisuals(globalClock));
+  await loadPair();
+  tickLoop();
+}
+
+boot().catch(err => {
+  document.body.insertAdjacentHTML('afterbegin', `<pre style="color:#ff8c94;padding:16px">加载失败: ${err}</pre>`);
+});
+</script>
+</body>
+</html>
