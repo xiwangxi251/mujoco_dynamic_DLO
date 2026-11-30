@@ -72,14 +72,11 @@ def env_config_for_scenario(
 ) -> EnvConfig:
     """把方法无关的场景协议转换成底层环境配置。"""
 
-    return EnvConfig(
-        robot=robot,
+    from ..env.factory import build_env_config
+    return build_env_config(
+        scenario, robot=robot,
         seed=seed,
         episode_seconds=episode_seconds,
-        scenario_name=scenario.name,
-        scenario_id=scenario.scenario_id,
-        scenario_split=scenario.split.value,
-        **scenario.to_env_overrides(),
     )
 
 

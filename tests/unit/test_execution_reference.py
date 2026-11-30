@@ -116,7 +116,7 @@ def test_environment_routes_final_target_and_resets_history(robot):
         b.reset(seed=15)
         gains = b.model.actuator_gainprm.copy();forces = b.model.actuator_forcerange.copy()
         b.step(b.ready_ctrl.copy());g = b._table_execution_guard
-        assert isinstance(g,ContinuousExecutionGuard) and g.steps == 10
+        assert isinstance(g,ContinuousExecutionGuard) and g.steps == b.config.frame_skip
         assert b.info()['continuous_execution_reference_enabled']
         np.testing.assert_array_equal(b.model.actuator_gainprm,gains)
         np.testing.assert_array_equal(b.model.actuator_forcerange,forces)

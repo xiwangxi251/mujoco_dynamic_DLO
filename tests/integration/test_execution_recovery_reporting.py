@@ -37,10 +37,10 @@ def test_conflict_after_partial_step_keeps_time_history_and_episode(robot):
         start = base.data.time
         with patch.object(guard.geometry, 'points', conflict), patch.object(base, '_physics_step', physics):
             obs, reward, terminated, truncated, info = env.step(np.zeros(5))
-        assert len(times) == 10 and base.data.time == pytest.approx(start+.02)
+        assert len(times) == base.config.frame_skip and base.data.time == pytest.approx(start+base.control_dt)
         assert not terminated and not truncated and not info['control_failure']
         assert np.isfinite(obs).all() and np.isfinite(reward)
-        assert info['control_recovery_min_violation_steps'] == 8
+        assert info['control_recovery_min_violation_steps'] == base.config.frame_skip - 2
         assert info['control_recovery_max_table_residual_m_s'] > 0.
         np.testing.assert_allclose(guard.position, targets[-1], atol=1e-12)
         assert np.isfinite(np.diff(targets, axis=0)/.002).all()
@@ -120,7 +120,7 @@ class EvaluationRecoveryEnv(VerticalDownRLCableGraspEnv):
 class RecoveryWorkerEnv(EvaluationRecoveryEnv):
     def __init__(self):
         super().__init__(robot='nero', control_pipeline='enhanced7_continuous_v1',
-                         scenario_names=('cable_static_v1',), episode_seconds=1.12)
+                         scenario_names=('cable_static_v1',), episode_seconds=1.24)
 
 
 def test_real_ppo_callback_reports_worker_recovery_without_early_episode_end(tmp_path):
@@ -163,9 +163,9 @@ def test_real_joint_motion_brakes_while_recovery_keeps_integrating(robot):
             for _ in range(5):
                 _, reward, terminated, truncated, info = env.step(np.zeros(5))
                 assert not terminated and not truncated and np.isfinite(reward)
-        assert env.data.time == pytest.approx(start+.1)
+        assert env.data.time == pytest.approx(start + 5 * base.control_dt)
         assert abs(env.data.qvel[base.arm_dof_adr[0]]) < .2
-        assert info['control_recovery_min_violation_steps'] == 50
+        assert info['control_recovery_min_violation_steps'] == 5 * base.config.frame_skip
     finally:
         env.close()
 
@@ -190,7 +190,7 @@ def test_train_and_video_evaluation_persist_complete_recovery_reports(tmp_path, 
     monkeypatch.setattr(evaluate, 'make_rl_env', evaluation_env)
     videos = tmp_path/'videos'
     monkeypatch.setattr(sys, 'argv', ['evaluate', '--model', str(first/'final_model.zip'),
-        '--headless', '--episodes', '2', '--episode-seconds', '1.08', '--scenario', 'cable_static_v1',
+        '--headless', '--episodes', '2', '--episode-seconds', '1.16', '--scenario', 'cable_static_v1',
         '--video-dir', str(videos), '--video-fps', '10'])
     evaluate.main()
     output = next(videos.iterdir())
@@ -203,7 +203,7 @@ def test_train_and_video_evaluation_persist_complete_recovery_reports(tmp_path, 
         rows = list(csv.DictReader(stream))
     assert len(rows) == 2
     assert all(int(row['control_recovery_reference_repairs']) == 1 for row in rows)
-    assert all(row['truncated'] == 'True' for row in rows)  # Only the normal 1.08s time limit.
+    assert all(row['truncated'] == 'True' for row in rows)  # Only the normal episode time limit.
     for path in output.glob('*_states.npz'):
         with np.load(path) as trajectory:
             assert json.loads(str(trajectory['control_recovery_events_json']))

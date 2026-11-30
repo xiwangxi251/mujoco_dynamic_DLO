@@ -4,7 +4,6 @@ from __future__ import annotations
 from ..env.control_pipeline import env_pipeline_kwargs
 
 import argparse
-from dataclasses import asdict
 from datetime import datetime
 import json
 from pathlib import Path
@@ -22,7 +21,8 @@ configure_mujoco_runtime()
 import mujoco
 
 from ..dynamicvla.adapter import DynamicVLAAdapterConfig, DynamicVLATaskSpaceAdapter
-from ..env.control import configure_profile
+from ..env.factory import build_env_config
+from ..evaluation.protocol import episode_outcome, warmup_transitions
 from ..env.environment import (
     CableGraspEnv,
     EnvConfig,
@@ -53,21 +53,14 @@ def _env_config(
     control_pipeline: str | None = None,
     control_pipeline_overrides: dict | None = None,
     control_pipeline_config: dict | None = None,
+    initial_shape_bank_dir: Path | None = None,
 ) -> EnvConfig:
-    config = EnvConfig(
-        robot=robot,
-        seed=seed,
-        episode_seconds=episode_seconds,
-        scenario_name=scenario.name,
-        scenario_id=scenario.scenario_id,
-        scenario_split=scenario.split.value,
-        frame_skip=20,
-        dynamicvla_cameras_enabled=True,
-        target_selection="middle",
-        **scenario.to_env_overrides(),
+    config = build_env_config(
+        scenario, robot=robot, seed=seed, episode_seconds=episode_seconds,
+        controller_profile=controller_profile, record_cameras=True, target_selection="middle",
+        table_execution_guard_enabled=table_execution_guard_enabled,
+        initial_shape_bank_dir=initial_shape_bank_dir,
     )
-    config = configure_profile(config, controller_profile)
-    config.table_execution_guard_enabled = table_execution_guard_enabled
     if control_pipeline is not None:
         from ..env.control_pipeline import apply_env_pipeline
         apply_env_pipeline(config, control_pipeline, dict(controller_profile=controller_profile,
@@ -162,6 +155,7 @@ def _run_episode(
         controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
     ))
     adapter = DynamicVLATaskSpaceAdapter(env, DynamicVLAAdapterConfig())
     model_path = run_dir / "models" / f"{scenario.name}.mjb"
@@ -185,6 +179,24 @@ def _run_episode(
         step_count = 0
         terminated = False
         truncated = False
+        warmup_observations = []
+        for action, (_, reward, terminated, truncated, step_info) in warmup_transitions(
+            env, lambda: warmup_observations.append(_observation(env, args.instruction)),
+        ):
+            step_count += 1
+            termination_reason = step_info.get("termination_reason")
+            recorder.record_step(
+                action, reward, terminated, truncated, step_info,
+                extras={
+                    "pose_command": adapter.last_pose_command,
+                    "wire_action": np.full(8, np.nan),
+                    "model_action": np.full(7, np.nan),
+                    "inference_ms": np.asarray(np.nan),
+                },
+            )
+        observe_history = getattr(policy, "observe_history", None)
+        if callable(observe_history):
+            observe_history(warmup_observations)
         while not terminated and not truncated:
             start = time.perf_counter()
             response = policy.infer(_observation(env, args.instruction))
@@ -200,13 +212,13 @@ def _run_episode(
             ):
                 adapter.set_model_action(wire_action)
                 actuator_action = adapter.action()
-                _, reward, terminated, truncated, step_info = env.step(actuator_action)
+                _, reward, terminated, truncated, step_info = env.step(actuator_action, ik_command=adapter.ik_command)
                 diagnostics = adapter.diagnostics()
                 step_count += 1
                 position_clipped.append(bool(diagnostics["position_clipped"]))
                 quaternion_repaired.append(bool(diagnostics["quaternion_repaired"]))
                 recorder.record_step(
-                    model_action,
+                    actuator_action,
                     reward,
                     terminated,
                     truncated,
@@ -214,6 +226,7 @@ def _run_episode(
                     extras={
                         "pose_command": diagnostics["pose_command"],
                         "wire_action": wire_action,
+                        "model_action": model_action,
                         "inference_ms": np.asarray(
                             elapsed_ms if chunk_index == 0 else np.nan,
                             dtype=np.float64,
@@ -230,16 +243,17 @@ def _run_episode(
                     _ = float(np.linalg.norm(model_action - previous_model_action))
                 previous_model_action = model_action
                 termination_reason = step_info.get("termination_reason")
-                if step_count > int(args.max_steps):
+                if not terminated and not truncated and step_count >= int(args.max_steps):
                     truncated = True
                     termination_reason = "pi05_eval_step_guard"
                 if terminated or truncated:
                     break
 
         info = env.info()
-        info["base_success"] = bool(env.ever_success)
-        info["success"] = bool(env.ever_success)
-        if env.ever_success:
+        if termination_reason is not None:
+            info["termination_reason"] = termination_reason
+        info = episode_outcome(info, terminated, truncated)
+        if terminated:
             policy_result = "success"
         elif model_actions == 0:
             policy_result = "failed_no_model_action"
@@ -307,6 +321,7 @@ def run(args: argparse.Namespace) -> Path:
             controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
             **env_pipeline_kwargs(args),
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
+            initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
         ))
         try:
             # Match _run_episode: adapter initialization registers the actual
@@ -414,7 +429,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scenarios", nargs="+", choices=list_scenario_names(), default=list(CORE_SCENARIOS))
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument(
         "--execute-steps",

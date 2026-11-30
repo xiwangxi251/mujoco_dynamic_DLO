@@ -131,6 +131,11 @@ def test_robots_use_calibrated_base_and_step(shape_bank, robot, scenario):
         robot_base = env.model.body(env.robot_spec.base_body_name).id
         np.testing.assert_allclose(env.data.xpos[robot_base], [.35, 0., 0.], atol=1e-12)
         env.reset(seed=SEED)
+        robot_geom = env.model.geom_bodyid == robot_base
+        assert not env.model.geom_contype[robot_geom].any()
+        assert not env.model.geom_conaffinity[robot_geom].any()
+        assert env.control_dt == pytest.approx(.04)
+        assert env.arm_motion_start_time == pytest.approx(.80)
         assert not any(env.model.eq_type == mujoco.mjtEq.mjEQ_WELD)
         env.step(env.ready_ctrl)
         assert np.all(np.isfinite(env.data.qpos))
@@ -155,7 +160,7 @@ def test_directed_l1_reaches_speed_at_robot_unlock(shape_bank):
     env = make_env(DIRECTED, shape_bank)
     try:
         env.reset(seed=SEED)
-        for _ in range(41):
+        for _ in range(20):
             env.step(env.ready_ctrl)
         velocity = env._cable_world_linear_velocities(np.asarray(env.cable_ids))
         assert np.average(velocity[:, 1], weights=env.cable_mass) >= .95 * env._rigid_motion_speed()

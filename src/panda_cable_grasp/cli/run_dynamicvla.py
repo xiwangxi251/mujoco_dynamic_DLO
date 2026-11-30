@@ -41,42 +41,26 @@ from ..dynamicvla.adapter import (
     make_dynamicvla_observation,
 )
 from ..scenarios.registry import get_scenario, list_scenario_names
+from ..env.factory import build_env_config
+from ..evaluation.protocol import episode_outcome, warmup_transitions
 from ..paths import output_path
 
 
 def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     scenario = get_scenario(args.scenario)
-    config = EnvConfig(
-        robot=getattr(args, "robot", "panda"),
-        seed=args.seed,
-        episode_seconds=args.episode_seconds,
-        scenario_name=scenario.name,
-        scenario_id=scenario.scenario_id,
-        scenario_split=scenario.split.value,
-        frame_skip=20,  # 25 Hz, matching DOM collection/evaluation.
-        dynamicvla_cameras_enabled=True,
-        **scenario.to_env_overrides(),
+    config = build_env_config(
+        scenario, robot=getattr(args, "robot", "panda"), seed=args.seed,
+        episode_seconds=args.episode_seconds, record_cameras=True,
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
     )
-    from ..env.control import configure_profile
-    config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
-    config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
     from ..env.control_pipeline import configure_env_from_args
     configure_env_from_args(config, args)
-    # EnvConfig.__post_init__ intentionally maps its default camera values to
-    # NERO's new rig.  For the old-camera control arm, restore the old rig
-    # after construction so it is not remapped by that compatibility rule.
     return config
 
 
 def adapter_for_env(env: CableGraspEnv) -> DynamicVLATaskSpaceAdapter:
-    """Use the controller semantics that match the NERO expert labels."""
+    return DynamicVLATaskSpaceAdapter(env)
 
-    config = (
-        DynamicVLAAdapterConfig(nero_pose_ik_enabled=True)
-        if env.robot == "nero"
-        else None
-    )
-    return DynamicVLATaskSpaceAdapter(env, config)
 
 def _recv_latest(socket) -> dict | None:
     import zmq
@@ -332,9 +316,29 @@ def run_server(args: argparse.Namespace) -> None:
             termination_reason: str | None = None
             previous_wall_step = control_dt
             observation_index = 0
+            warmup_steps = 0
             success = False
             truncated = False
+            warmup_observations = []
             try:
+                for action, (_, reward, success, truncated, step_info) in warmup_transitions(
+                    env, lambda: warmup_observations.append(make_dynamicvla_observation(
+                        env, None, index=len(warmup_observations))),
+                ):
+                    recorder.record_step(
+                        action, reward, success, truncated, step_info,
+                        extras={
+                            "pose_commands": adapter.last_pose_command,
+                            "joint_actions": action,
+                            "received_action_mask": False,
+                            "fixed_latency_hold": False,
+                            "position_clipped": False,
+                            "quaternion_repaired": False,
+                        },
+                    )
+                    warmup_steps += 1
+                    termination_reason = step_info.get("termination_reason")
+                _recv_latest(act_socket)
                 while not success and not truncated:
                     tick = time.perf_counter()
                     received_now = False
@@ -355,6 +359,8 @@ def run_server(args: argparse.Namespace) -> None:
                             observation["pipeline_discard_steps"] = (
                                 args.pipeline_discard_steps
                             )
+                        if observation_index == 0 and handshake.get("warmup_observation_history"):
+                            observation["warmup_observations"] = warmup_observations
                         obs_socket.send_pyobj(observation)
                         message = _wait_for_sync_action(
                             act_socket, observation_index, args.action_timeout
@@ -389,7 +395,7 @@ def run_server(args: argparse.Namespace) -> None:
                                 ee_path.append(env.hand_position.copy())
                                 held_action = adapter.action()
                                 _, reward, success, truncated, step_info = env.step(
-                                    held_action
+                                    held_action, ik_command=adapter.ik_command
                                 )
                                 recorder.record_step(
                                     diagnostics["raw_action"],
@@ -451,6 +457,8 @@ def run_server(args: argparse.Namespace) -> None:
                             index=observation_index,
                             dt_scale=max(1.0, previous_wall_step / control_dt),
                         )
+                        if observation_index == 0 and handshake.get("warmup_observation_history"):
+                            observation["warmup_observations"] = warmup_observations
                         obs_socket.send_pyobj(observation)
                     diagnostics = adapter.diagnostics()
                     position_clipped.append(diagnostics["position_clipped"])
@@ -458,9 +466,9 @@ def run_server(args: argparse.Namespace) -> None:
                     ee_path.append(env.hand_position.copy())
 
                     action = adapter.action()
-                    _, reward, success, truncated, step_info = env.step(action)
+                    _, reward, success, truncated, step_info = env.step(action, ik_command=adapter.ik_command)
                     recorder.record_step(
-                        diagnostics["raw_action"], reward, success, truncated,
+                        action, reward, success, truncated,
                         step_info,
                         extras={
                             "pose_commands": diagnostics["pose_command"],
@@ -504,13 +512,16 @@ def run_server(args: argparse.Namespace) -> None:
 
             info = env.info()
             info["ever_pinched"] = env.last_grasped_body_id is not None
-            info["base_success"] = env.ever_success
+            if termination_reason is not None:
+                info["termination_reason"] = termination_reason
+            info = episode_outcome(info, success, truncated)
             row = base_row(
                 "dynamicvla_zero_shot", trial_index, episode_seed, scenario,
                 initial_info, info, env.grasp_break_history,
             )
             row.update({
-                "steps": observation_index,
+                "steps": warmup_steps + observation_index,
+                "warmup_steps": warmup_steps,
                 "sim_time": float(env.data.time),
                 "episode_return": np.nan,
                 "min_target_distance": min_target_distance,
@@ -695,7 +706,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scenario", choices=list_scenario_names(), required=True)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",

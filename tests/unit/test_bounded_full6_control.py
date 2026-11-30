@@ -105,7 +105,7 @@ def test_actuation_and_original_limits_are_preserved(enhanced):
         assert not env.config.arm_acceleration_limit_enabled
         assert env.config.hand_linear_velocity_limit == .9
         assert env.config.hand_angular_velocity_limit == 4.
-        assert env.model.opt.timestep*env.config.frame_skip == .02
+        assert env.control_dt == .04
         gains = env.model.actuator_gainprm.copy()
         env.configure_controller_profile(PROFILE)
         np.testing.assert_array_equal(gains, env.model.actuator_gainprm)
@@ -117,8 +117,8 @@ def test_guard_runs_each_physics_step_and_resets(enhanced):
     env = enhanced
     env.reset(seed=13)
     env.step(env.ready_ctrl.copy())
-    assert env.info()["table_execution_guard"]["guard_steps"] == 10
-    assert env.info()["physics_substep_count"] == 10
+    assert env.info()["table_execution_guard"]["guard_steps"] == env.config.frame_skip
+    assert env.info()["physics_substep_count"] == env.config.frame_skip
     assert env.info()["table_execution_guard"]["monitored_mesh_count"] == 5
     env.reset(seed=13)
     assert env._table_execution_guard.steps == 0
@@ -139,7 +139,7 @@ def test_guard_projects_only_commands_and_feedback_brakes(enhanced):
     assert target[7] == requested[7]
 
 
-def test_scripted_and_absolute_pose_adapter_use_identical_full6(enhanced):
+def test_scripted_and_absolute_pose_adapter_share_enhanced7_bounds(enhanced):
     env = enhanced; env.reset(seed=15)
     policy = DynamicCableGraspPolicy(env, PolicyConfig(tangent_yaw_control_mode="full6"))
     desired = env.hand_position + [.002, -.002, .001]
@@ -149,7 +149,14 @@ def test_scripted_and_absolute_pose_adapter_use_identical_full6(enhanced):
     adapter.last_pose_command[:3] = desired
     adapter.last_pose_command[3:] = policy.desired_quat
     adapter._gripper_ctrl = env.gripper_open_ctrl
-    np.testing.assert_allclose(adapter.action(), action, atol=1e-10, rtol=0)
+    adapted = adapter.action()
+    assert np.isfinite(action).all() and np.isfinite(adapted).all()
+    command = adapter.ik_command
+    assert command is not None and command.control_dt == .04
+    np.testing.assert_array_equal(adapted[:7], command.target)
+    assert np.all(np.abs(command.velocity) <= env._arm_velocity_limits + 1e-9)
+    env.step(adapted, ik_command=command)
+    assert env._last_arm_command_execution_mode == "ik_checked"
 
 
 @pytest.mark.parametrize('yaw_mode,gain', [('instantaneous', 50.), ('accumulated_target', 10.)])
@@ -160,6 +167,7 @@ def test_ppo_delta_semantics_full6_and_execution_guard(yaw_mode, gain):
                                       table_finger_collision_filter_enabled=False)
     try:
         env.reset(seed=16)
+        env.data.time = env.base_env.arm_motion_start_time
         action = np.array([.1, -.2, .05, 0., 1.])
         result = env._convert_action(action)
         base = env.base_env
@@ -169,15 +177,15 @@ def test_ppo_delta_semantics_full6_and_execution_guard(yaw_mode, gain):
         error = quat_error(rotation_to_quat(base.data.xmat[base.hand_id].reshape(3, 3)),
                            rotation_to_quat(env._desired_hand_rotation))
         angular_velocity = (env._instantaneous_yaw_velocity(
-            base.data.xmat[base.hand_id].reshape(3, 3), 0., .02)
+            base.data.xmat[base.hand_id].reshape(3, 3), 0., base.control_dt)
             if yaw_mode == 'instantaneous' else gain * error)
         _, expected, _ = solve_bounded_full6(j,
-            env.rl_config.translation_delta_scale*action[:3]/.02, angular_velocity,
+            env.rl_config.translation_delta_scale*action[:3]/base.control_dt, angular_velocity,
             base.data.qpos[base.arm_qpos_adr], base.ready_qpos[:7],
             base._arm_velocity_limits, ranges[:,0], ranges[:,1])
         np.testing.assert_allclose(result[:7], expected, atol=1e-10, rtol=0)
         assert not base.config.arm_acceleration_limit_enabled
         env.step(action)
-        assert base._table_execution_guard.steps == 10
+        assert base._table_execution_guard.steps == base.config.frame_skip
     finally:
         env.close()

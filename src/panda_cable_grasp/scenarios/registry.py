@@ -65,7 +65,7 @@ class ScenarioConfig:
     motion_profile_version: str = CABLE_MOTION_VERSION
     rigid_motion_speed_range: tuple[float, float] | None = None
     initial_shape_bank: str | None = None
-    arm_motion_start_delay: float = .82
+    arm_motion_start_delay: float = .80
     cable_length_scale: float = 1.
     cable_stiffness_scale: float = 1.
     description: str = ""

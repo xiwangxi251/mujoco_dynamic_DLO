@@ -9,6 +9,7 @@ from panda_cable_grasp.rl.environment import (
     RLConfig, VerticalDownRLCableGraspEnv,
 )
 from panda_cable_grasp.rl.future_geometry import FutureGeometryObservation
+from panda_cable_grasp.scenarios.registry import MotionRegularity
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "speed", "future"))
@@ -24,11 +25,11 @@ def test_close_policy_stays_physically_open_until_unlock(mode, yaw_mode):
     try:
         env.reset(seed=20260804)
         start = core.base_env._arm_motion_start_time()
-        assert start == pytest.approx(.82)
+        assert start == pytest.approx(.80)
         initial_rotation = core._desired_hand_rotation.copy()
         action = np.array([.1, -.2, .3, 1., -1.])
         count = 0
-        while core.data.time < start:
+        while not core.base_env.policy_ready:
             _, reward, terminated, truncated, info = env.step(action)
             count += 1
             assert np.isfinite(reward) and not (terminated or truncated)
@@ -49,8 +50,8 @@ def test_close_policy_stays_physically_open_until_unlock(mode, yaw_mode):
             np.testing.assert_array_equal(info["requested_policy_action"], action)
             np.testing.assert_array_equal(info["effective_policy_action"], np.zeros(5))
             np.testing.assert_array_equal(action, [.1, -.2, .3, 1., -1.])
-        assert count == 41
-        assert core.data.time == pytest.approx(.82)
+        assert count == 20
+        assert core.data.time == pytest.approx(.80)
         # Last waiting step ends at unlock: diagnostic still describes that step.
         assert info["ready_gripper_open_active"] and not info["arm_motion_delayed"]
         assert info["ready_gripper_version"] == READY_GRIPPER_VERSION
@@ -105,7 +106,7 @@ def test_ignored_policy_requests_leave_physics_rewards_and_motion_identical():
         initial_cable = a.data.xpos[a.base_env.cable_ids].copy()
         close = np.array([.1, -.2, .3, 1., -1.])
         neutral = np.zeros(5)
-        for _ in range(41):
+        for _ in range(20):
             oa, ra, ta, xa, ia = a.step(close)
             ob, rb, tb, xb, ib = b.step(neutral)
             np.testing.assert_array_equal(oa, ob)
@@ -114,7 +115,7 @@ def test_ignored_policy_requests_leave_physics_rewards_and_motion_identical():
             assert ia["ready_gripper_open_active"] and ib["ready_gripper_open_active"]
             np.testing.assert_array_equal(ia["effective_policy_action"], neutral)
             np.testing.assert_array_equal(a._desired_hand_rotation, b._desired_hand_rotation)
-        assert a.data.time == pytest.approx(.82)
+        assert a.data.time == pytest.approx(.80)
         assert np.max(np.abs(a.data.xpos[a.base_env.cable_ids] - initial_cable)) > 1e-6
         # Identical neutral commands after unlock expose any queued yaw target.
         for _ in range(2):
@@ -137,6 +138,7 @@ def test_all_interfaces_honor_scene_delay_and_allow_immediate_control(env_type, 
     try:
         env.reset(seed=17)
         env.base_env.config = replace(env.base_env.config, motion_mode="static",
+                                      motion_regularity=MotionRegularity.NONE,
                                       arm_motion_start_delay=.04)
         action = np.full(env.action_space.shape, .5)
         action[-1] = -1.

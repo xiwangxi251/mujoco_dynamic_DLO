@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from gymnasium.spaces import Box
 
 from panda_cable_grasp.rl.train import StrictSuccessEvalCallback
 
@@ -15,6 +16,8 @@ class _FakeModel:
 class _FakeEvalVecEnv:
     def __init__(self, num_envs: int):
         self.num_envs = num_envs
+        self.action_space = Box(low=-1., high=1., shape=(1,), dtype=np.float32)
+        self.reset_infos = [{} for _ in range(num_envs)]
         self.seed_calls: list[int] = []
         self._seed = 0
 
@@ -122,3 +125,28 @@ def test_bank_pool_requires_unused_confirmation_seeds(tmp_path):
             _FakeEvalVecEnv(13), tmp_path, eval_freq=100, episodes=26,
             confirmation_episodes=26, seed=20260804, seed_pool_size=26,
         )
+
+
+def test_parallel_evaluation_waits_for_worker_unlock(tmp_path):
+    env = _FakeEvalVecEnv(num_envs=1)
+    env.reset_infos[0]["arm_motion_delayed"] = True
+    original_step = env.step
+    decisions = []
+
+    def step(actions):
+        observation, reward, done, infos = original_step(actions)
+        infos[0]["arm_motion_delayed"] = env._steps[0] < 2
+        return observation, reward, done, infos
+
+    class Policy(_FakeModel):
+        def predict(self, observations, *, deterministic):
+            decisions.append(int(env._steps[0]))
+            return super().predict(observations, deterministic=deterministic)
+
+    env.step = step
+    callback = StrictSuccessEvalCallback(
+        env, tmp_path, eval_freq=100, episodes=1, confirmation_episodes=1, seed=2,
+    )
+    callback.model = Policy()
+    assert callback._evaluate(1)["mean_length"] == 3
+    assert decisions == [2]

@@ -20,6 +20,8 @@ ENHANCED7_CONTINUOUS_V1 = Full6ControlProfile()
 DEFAULT_CONTROLLER_PROFILE = ENHANCED7_CONTINUOUS_V1.name
 FULL6_CONTROLLER_PROFILES = (DEFAULT_CONTROLLER_PROFILE,)
 CONTROLLER_PROFILES = FULL6_CONTROLLER_PROFILES
+CONTROL_FRAME_SKIP = 20
+CONTROL_DT = 0.04
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,7 @@ def configure_profile(config, profile):
         raise ValueError(f"unknown controller profile: {profile}")
     if config.robot not in {"nero", "panda"}:
         raise ValueError("Full6 controllers require a supported seven-joint robot")
-    config.frame_skip = 10
+    config.frame_skip = CONTROL_FRAME_SKIP
     # The serialized arm switch also governs profile reconfiguration.
     config.arm_acceleration_limit_enabled = (
         config.arm_velocity_limits_enabled and config.arm_acceleration_limit_enabled)
@@ -116,10 +118,10 @@ def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
         raise ValueError("Full6 inputs must be finite")
     if np.any(limits <= 0) or np.any(lo >= hi):
         raise ValueError("Invalid joint bounds")
-    command_inputs = (previous_target, previous_velocity, acceleration_limits, control_dt)
-    if any(value is not None for value in command_inputs):
+    command_inputs = (previous_target, previous_velocity, control_dt)
+    if acceleration_limits is not None or any(value is not None for value in command_inputs):
         if not all(value is not None for value in command_inputs) or not velocity_limits_enabled:
-            raise ValueError("Acceleration-aware Full6 requires all command inputs and velocity limits")
+            raise ValueError("Coordinated Full6 requires command history, control period and velocity limits")
         return _solve_acceleration_bounded_full6(
             j, twist, q, ready_q, limits, lo, hi, profile,
             previous_target, previous_velocity, acceleration_limits, control_dt,
@@ -163,23 +165,25 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
     """
     previous = np.asarray(previous_target, dtype=float)
     old_velocity = np.asarray(previous_velocity, dtype=float)
-    acceleration = np.asarray(acceleration_limits, dtype=float)
+    acceleration = None if acceleration_limits is None else np.asarray(acceleration_limits, dtype=float)
     dt = float(control_dt)
-    if (any(value.shape != (7,) for value in (previous, old_velocity, acceleration))
-            or not all(np.all(np.isfinite(value)) for value in
-                       (previous, old_velocity, acceleration))
-            or not np.isfinite(dt) or dt <= 0 or np.any(acceleration <= 0)):
+    history = (previous, old_velocity) if acceleration is None else (previous, old_velocity, acceleration)
+    if (any(value.shape != (7,) or not np.isfinite(value).all() for value in history)
+            or not np.isfinite(dt) or dt <= 0
+            or acceleration is not None and np.any(acceleration <= 0)):
         raise ValueError("Invalid Full6 command history, acceleration limits or period")
     if constraint_mode not in {"hard", "soft"}:
         raise ValueError("Unknown IK acceleration constraint mode")
     if constraint_mode == "soft":
+        if acceleration is None:
+            raise ValueError("Soft acceleration mode requires acceleration limits")
         return _solve_soft_acceleration_full6(
             j, twist, q, ready_q, limits, lo, hi, profile,
             previous, old_velocity, acceleration, dt, soft_weight, diagnostics)
     horizon = profile.target_horizon
     offset = previous-q
-    lower = np.maximum.reduce((-limits, (lo-previous)/dt, old_velocity-acceleration*dt))
-    upper = np.minimum.reduce((limits, (hi-previous)/dt, old_velocity+acceleration*dt))
+    lower = np.maximum(-limits, (lo-previous)/dt)
+    upper = np.minimum(limits, (hi-previous)/dt)
     # Reserve stopping distance before a hard position bound. A target exactly
     # on the bound with outward velocity would make the next acceleration box
     # infeasible even if this step's target was inside the range.
@@ -190,8 +194,9 @@ def _solve_acceleration_bounded_full6(j, twist, q, ready_q, limits, lo, hi, prof
         steps = np.maximum(1., np.ceil((np.sqrt(
             1+8*distance/(acceleration*dt*dt))-1)/2))
         return (distance/dt+acceleration*dt*steps*(steps-1)/2)/steps
-    lower = np.maximum(lower, -stopping_speed(previous-lo))
-    upper = np.minimum(upper, stopping_speed(hi-previous))
+    if acceleration is not None:
+        lower = np.maximum.reduce((lower, old_velocity - acceleration*dt, -stopping_speed(previous-lo)))
+        upper = np.minimum.reduce((upper, old_velocity + acceleration*dt, stopping_speed(hi-previous)))
     if np.any(lower > upper+1e-9):
         raise RuntimeError("Acceleration-aware Full6 command/position bounds infeasible")
     lower = np.minimum(lower, upper)

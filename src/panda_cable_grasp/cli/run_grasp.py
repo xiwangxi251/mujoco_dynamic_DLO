@@ -8,6 +8,7 @@ import time
 
 from ..env.environment import CableGraspEnv, EnvConfig, ROBOT_SPECS
 from ..env.control import add_controller_arguments
+from ..env.factory import build_env_config
 from ..env.control_pipeline import env_pipeline_kwargs, pipeline_job_kwargs
 from ..evaluation.benchmark import run_benchmark
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
@@ -21,30 +22,14 @@ from ..scenarios.registry import (
 
 
 def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
-    robot = getattr(args, "robot", "panda")
-    if args.scenario is None:
-        return EnvConfig(
-            robot=robot,
-            controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
-            **env_pipeline_kwargs(args),
-            table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
-            seed=args.seed,
-            episode_seconds=args.episode_seconds,
-            target_selection="middle",
-        )
-    scenario = get_scenario(args.scenario)
-    return EnvConfig(
-        robot=robot,
+    scenario = get_scenario(args.scenario) if args.scenario else None
+    return build_env_config(
+        scenario, robot=getattr(args, "robot", "panda"),
         controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
-        seed=args.seed,
-        episode_seconds=args.episode_seconds,
-        scenario_name=scenario.name,
-        scenario_id=scenario.scenario_id,
-        scenario_split=scenario.split.value,
-        target_selection="middle",
-        **scenario.to_env_overrides(),
+        seed=args.seed, episode_seconds=args.episode_seconds, target_selection="middle",
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
     )
 
 
@@ -70,6 +55,7 @@ def run_headless(args: argparse.Namespace) -> None:
         scenarios=args.scenarios,
         suite=args.suite,
         episode_seconds=args.episode_seconds,
+        initial_shape_bank_dir=getattr(args, 'initial_shape_bank_dir', None),
         scenario_workers=args.scenario_workers,
         envs_per_scenario=args.envs_per_scenario,
         strict_vertical_gripper=args.strict_vertical_gripper,
@@ -205,7 +191,8 @@ def parse_args() -> argparse.Namespace:
     selection.add_argument("--scenario", choices=list_scenario_names())
     selection.add_argument("--scenarios", nargs="+", choices=list_scenario_names())
     selection.add_argument("--suite", choices=SCENARIO_SUITE_NAMES)
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
     parser.add_argument(
         "--video-dir", type=Path, default=output_path("scripted"),

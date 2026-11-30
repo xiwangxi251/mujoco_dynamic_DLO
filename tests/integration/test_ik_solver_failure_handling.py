@@ -10,7 +10,7 @@ from stable_baselines3.common.vec_env import VecMonitor
 from panda_cable_grasp.env.control import IKSolveError
 from panda_cable_grasp.env.recovery import RECOVERY_FIELDS
 from panda_cable_grasp.rl.async_rollouts import FixedQuotaVecEnv
-from panda_cable_grasp.rl.environment import VerticalDownRLCableGraspEnv
+from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspEnv
 
 
 ACTION = np.array([.5, .2, -.2, .3, 1.])
@@ -34,15 +34,15 @@ def test_failure_continues_physics_normal_reward_and_records_recovery(robot):
                 before = base.data.time
                 obs, reward, terminated, truncated, info = env.step(ACTION)
                 assert not terminated and not truncated
-                assert base.data.time == pytest.approx(before+.02)
+                assert base.data.time == pytest.approx(before+base.control_dt)
                 assert np.isfinite(reward)
                 total_return += reward
         assert np.isfinite(obs).all() and env.observation_space.contains(obs)
         assert not info['control_failure']
         assert info['episode_return'] == pytest.approx(total_return)
         assert info['control_recovery_reference_repairs'] == 3
-        assert info['control_recovery_execution_steps'] == 30
-        assert info['control_recovery_seconds'] == pytest.approx(.06)
+        assert info['control_recovery_execution_steps'] == 3 * base.config.frame_skip
+        assert info['control_recovery_seconds'] == pytest.approx(3 * base.control_dt)
         failure = json.loads(info['ik_solver_last_recovery_json'])
         assert failure['solver']['test']
         assert env.step(ACTION)[3] is False  # No reset needed after recovery.
@@ -57,7 +57,10 @@ def test_failure_continues_physics_normal_reward_and_records_recovery(robot):
 def test_feasible_unconverged_command_executes_and_is_logged():
     from types import SimpleNamespace
     env = VerticalDownRLCableGraspEnv(robot='nero', control_pipeline='enhanced7_continuous_v1',
-        scenario_names=('cable_two_wave_deformation_v1',))
+        scenario_names=('cable_two_wave_deformation_v1',),
+        rl_config=RLConfig(arm_acceleration_limits_enabled=True,
+                           ik_acceleration_constraints_enabled=True,
+                           ik_acceleration_constraint_mode='soft'))
     try:
         env.reset(seed=17)
         env.base_env.data.time = 1.

@@ -101,5 +101,5 @@ class RecoverySummary:
                     for k,v in self.groups.items()}, totals=dict(self.totals),
             longest_continuous_seconds=self.longest, max_table_residual_m_s=self.residual,
             counts=dict(self.counts),
-            units=dict(ik='policy steps (default 50 Hz)', execution='physics substeps (default 500 Hz)', duration='seconds',
+            units=dict(ik='policy steps (25 Hz)', execution='physics substeps (default 500 Hz)', duration='seconds',
                        table_residual='m/s of monitored point normal velocity'))

@@ -9,6 +9,8 @@ import hashlib
 import json
 from functools import lru_cache
 
+from .control import CONTROL_DT, CONTROL_FRAME_SKIP
+
 DEFAULT_CONTROL_PIPELINE = 'enhanced7_continuous_v1'
 CONTROL_PIPELINES = (DEFAULT_CONTROL_PIPELINE,)
 SCHEMA = 'control_pipeline_v1'
@@ -50,7 +52,7 @@ def pipeline_defaults(name):
         raise ValueError(f'Unknown control pipeline: {name}')
     path, digest = _default_workspace()
     result = dict(
-        env=dict(controller_profile=name, frame_skip=10,
+        env=dict(controller_profile=name, frame_skip=CONTROL_FRAME_SKIP,
                  arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
                  arm_acceleration_limit_enabled=False,
                  hand_cartesian_velocity_limit_enabled=True,
@@ -58,7 +60,7 @@ def pipeline_defaults(name):
                  continuous_execution_reference_enabled=True,
                  table_execution_guard_enabled=True, nero_pd_gain_profile='reference_v1',
                  gripper_finger_velocity_limit=.20, low_level_velocity_guard_fraction=1.),
-        rl=dict(translation_delta_scale=.018, yaw_delta_scale=.080,
+        rl=dict(translation_delta_scale=.036, yaw_delta_scale=.160,
                 yaw_control_mode='instantaneous', vertical_down_tilt_gain=50.,
                 arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
                 arm_acceleration_limits_enabled=False,
@@ -124,6 +126,9 @@ def validate_snapshot(snapshot):
                 'kp', 'kd', 'actuator_force_limits', 'joint_ranges', 'pd_semantics'}
     if not isinstance(layers, dict) or not required.issubset(layers):
         raise ValueError('Saved control pipeline is missing layer definitions')
+    if (snapshot['env']['frame_skip'] != CONTROL_FRAME_SKIP
+            or abs(layers['control_dt'] - CONTROL_DT) > 1e-12):
+        raise ValueError('Saved control pipeline is incompatible with the shared 25 Hz period')
     return deepcopy(snapshot)
 
 
@@ -287,7 +292,6 @@ def verify_restored_pipeline(base, snapshot):
 def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
     """Describe actual settings and compiled actuation, not intended defaults."""
     from .control import scaled_full6_profile
-    from .table_execution_guard import GuardConfig
     name = base.config.control_pipeline or base.config.controller_profile
     preset = pipeline_defaults(name)
     env = {key: _plain(getattr(base.config, key)) for key in ENV_FIELDS}

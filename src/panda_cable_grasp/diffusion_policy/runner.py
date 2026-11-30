@@ -206,6 +206,8 @@ class DiffusionPolicyRunner:
             )
         self._append_observation(observation)
         self._last_observation_index += 1
+        if not self.env.policy_ready:
+            return self.adapter.action()
         if not self._action_queue:
             self._sample_action_chunk()
         task_space_action = self._action_queue.popleft()

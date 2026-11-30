@@ -12,6 +12,7 @@ import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import SubprocVecEnv
 
+from panda_cable_grasp.evaluation.protocol import predict_ready_vector_action
 from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 from panda_cable_grasp.rl.pointcloud import (
     DLOPointCloudObservation,
@@ -111,7 +112,8 @@ def main() -> None:
     target = args.episodes * len(scenarios)
     try:
         while completed < target:
-            actions, _ = model.predict(observations, deterministic=True)
+            ready = np.asarray(env.get_attr("policy_ready"), dtype=bool)
+            actions = predict_ready_vector_action(model, env, observations, ready)
             observations, _, dones, infos = env.step(actions)
             for rank, done in enumerate(dones):
                 if not done:

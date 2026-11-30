@@ -88,17 +88,18 @@ def test_non_target_defaults_reach_physical_execution(tmp_path):
     try:
         assert env.rl_config.ordinary_reward_profile == 'session_height_v1'
         assert env.rl_config.arm_acceleration_limits_enabled is False
-        assert env.rl_config.translation_delta_scale == .018
-        assert env.rl_config.yaw_delta_scale == .080
+        assert env.rl_config.translation_delta_scale == .036
+        assert env.rl_config.yaw_delta_scale == .160
         assert env.rl_config.yaw_control_mode == 'instantaneous'
         assert env.base_env.config.arm_acceleration_limit_enabled is False
         observation, _ = env.reset(seed=81)
         assert observation.shape == (99,) and env.action_space.shape == (5,)
+        env.data.time = env.base_env.arm_motion_start_time
         with patch.object(env, '_probe_table_finger_distance', side_effect=AssertionError('old filter called')):
             observation, reward, _, _, info = env.step(np.zeros(5))
         assert np.isfinite(observation).all() and np.isfinite(reward)
         assert info['table_execution_guard_enabled']
-        assert info['table_execution_guard']['guard_steps'] == 10
+        assert info['table_execution_guard']['guard_steps'] == env.base_env.config.frame_skip
         assert not info['table_finger_collision_avoidance_enabled']
     finally:
         env.close()

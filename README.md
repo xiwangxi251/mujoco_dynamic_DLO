@@ -1,6 +1,6 @@
 # MuJoCo 动态线缆抓取
 
-本分支包含六个核心线缆场景和 Panda、NERO 两种机器人。环境使用固定 0.02 m 线缆离散与 `enhanced7_continuous_v1` 执行管线。当前基准的增强控制周期为 20 ms。
+本分支包含六个核心线缆场景和 Panda、NERO 两种机器人。环境使用固定 0.02 m 线缆离散与 `enhanced7_continuous_v1` 执行管线。当前基准的增强控制周期为 40 ms。
 
 ## 安装与检查
 

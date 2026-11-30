@@ -19,10 +19,11 @@ from ..scenarios.registry import (
     DIRECTED_PROFILE, MotionRegularity, RIGID_MOTION_START_TIME,
 )
 from .control import (
+    CONTROL_FRAME_SKIP,
     CONTROLLER_PROFILES, IKExecutionCommand, configure_profile, compose_bounded_pd_gravity,
 )
 from .contact_cache import cached_contact_reads
-from .initial_shape_bank import InitialShapeBank
+from .initial_shape_bank import InitialShapeBank, settled_shape, shape_physics_key
 from .recovery import RecoveryLog, recovery_log
 from . import bounded_random_walk, two_wave_drive
 
@@ -262,7 +263,7 @@ class EnvConfig:
     # 基础参数
     robot: str = "panda"
     seed: int = 20260804
-    episode_seconds: float = 15.0
+    episode_seconds: float = 6.3
 
     # 场景标记
     scenario_name: str = "cable_two_wave_deformation_v1"
@@ -325,7 +326,7 @@ class EnvConfig:
     min_pad_normal_force: float = 0.20
 
     # 仿真和夹爪参数
-    frame_skip: int = 10
+    frame_skip: int = CONTROL_FRAME_SKIP
     gripper_force_scale: float = 5.0
     pad_friction: tuple[float, float, float] = (4.0, 0.10, 0.05)
 
@@ -956,7 +957,7 @@ class CableGraspEnv:
         self._dynamicvla_camera_renderer: mujoco.Renderer | None = None
         self._dynamicvla_camera_frame_time: float | None = None
         self._dynamicvla_camera_frames: dict[str, np.ndarray] = {}
-        self.reset()
+        self.reset(seed=self.config.seed)
         self.trial_index = 0
 
     # -------------------------------------------------------------------------
@@ -1001,21 +1002,8 @@ class CableGraspEnv:
                     f"initial shape bank {self.config.initial_shape_bank!r}"
                 )
             entry = int(self._shape_rng.integers(bank.entry_count))
-        valid = max(1, int(bank.valid_steps[entry]))
-        range_lo, range_hi = (
-            float(v) for v in self.config.initial_shape_time_range
-        )
-        if self.episode_seed is None:
-            frac = float(self._shape_rng.uniform(range_lo, range_hi))
-        else:
-            step_rng = np.random.default_rng(
-                int(self.episode_seed) ^ 0x5A9E17
-            )
-            frac = float(step_rng.uniform(range_lo, range_hi))
-        step = min(max(int(frac * valid), 0), valid - 1)
-        positions = np.asarray(
-            bank.positions_xy[entry, step], dtype=np.float64
-        )
+        step = bank.snapshot_step(entry, self.config.initial_shape_time_range)
+        positions = np.asarray(bank.positions_xy[entry, step], dtype=np.float64)
         diffs = np.diff(positions, axis=0)
         self._initial_shape_entry = int(entry)
         self._initial_shape_step = int(step)
@@ -1124,15 +1112,7 @@ class CableGraspEnv:
                 settle_seconds = self._single_bend_wave.settle_seconds
                 self._rigid_initial_shape_family = "single_bend_wave"
             self._rigid_motion_rotation_sign = float(self.rng.choice((-1., 1.))) if randomize else 1.
-            for _ in range(round(settle_seconds / self.model.opt.timestep)):
-                if self._single_bend_wave is not None:
-                    self._apply_single_bend_feedback(0.)
-                mujoco.mj_step(self.model, self.data)
-            if self._single_bend_wave is not None:
-                self.data.qacc_warmstart[:] = 0.
-            self.data.time = 0.
-            self.data.qvel[:] = 0.
-            self.data.qfrc_applied[self.cable_free_dadr:] = 0.
+            self._settle_internal_bend_shape(settle_seconds)
             if self._uses_directed_motion:
                 mujoco.mj_forward(self.model, self.data)
                 settled_com = np.average(
@@ -1180,17 +1160,20 @@ class CableGraspEnv:
         self._invalidate_contact_cache()
         mujoco.mj_forward(self.model, self.data)
         if self._uses_initial_shape_bank:
-            center_before = np.average(self.data.xpos[self.cable_ids, :2], axis=0, weights=self.cable_mass)
-            settle_seconds = 15.0 if self.config.motion_mode == "static" else 2.5
-            for _ in range(round(settle_seconds / self.model.opt.timestep)):
-                mujoco.mj_step(self.model, self.data)
-            self.data.time = 0.
-            self.data.qvel[:] = 0.
-            self.data.qacc_warmstart[:] = 0.
-            self.data.qpos[:9] = self.ready_qpos
+            bank = self._load_initial_shape_bank()
+            center = np.average(self.data.xpos[self.cable_ids, :2], axis=0,
+                                weights=self.cable_mass)
+            # The separate cable-only model owns any cold-cache settling.
+            qpos = settled_shape(
+                bank, self._initial_shape_entry, self.config.initial_shape_time_range,
+                shape_physics_key(self.config), self.config.motion_mode == "static",
+                self._shape_settling_model,
+            )
+            self.data.qpos[self.cable_free_qadr:] = qpos
             mujoco.mj_forward(self.model, self.data)
-            center_after = np.average(self.data.xpos[self.cable_ids, :2], axis=0, weights=self.cable_mass)
-            self.data.qpos[self.cable_free_qadr:self.cable_free_qadr+2] += center_before - center_after
+            relocated_com = np.average(self.data.xpos[self.cable_ids, :2], axis=0,
+                                       weights=self.cable_mass)
+            self.data.qpos[self.cable_free_qadr:self.cable_free_qadr + 2] += center - relocated_com
             self._invalidate_contact_cache()
             mujoco.mj_forward(self.model, self.data)
         self._rigid_reference_xy[:] = self.data.xpos[self.cable_ids, :2]
@@ -1317,13 +1300,17 @@ class CableGraspEnv:
     def step(
         self, action: np.ndarray, *, ik_command: IKExecutionCommand | None = None,
     ) -> tuple[dict, float, bool, bool, dict]:
-        """一个50 Hz控制动作内部执行十个500 Hz物理子步。"""
+        """Apply one 25 Hz control command, using 500 Hz physics substeps."""
         # action裁剪。
         action = np.asarray(action, dtype=float)
         if action.shape != (8,):
             raise ValueError(f"Expected action shape (8,), got {action.shape}")
         if not np.all(np.isfinite(action)):
             raise ValueError("Action values must be finite")
+        warmup = not self.policy_ready
+        if warmup:
+            action = self.ready_ctrl.copy()
+            ik_command = None
         if ik_command is not None:
             # A coordinated IK target must be checked before any arm clipping.
             arm_ranges = self.model.actuator_ctrlrange[:7]
@@ -1355,7 +1342,9 @@ class CableGraspEnv:
             self._apply_cable_disturbance()
             # 执行动作
             continuous_execution = self._uses_continuous_execution_reference()
-            if continuous_execution:
+            if warmup:
+                guarded_action, velocity_guard_active = self.ready_ctrl.copy(), False
+            elif continuous_execution:
                 # The final coordinated projection below owns both speed and
                 # table protection; do not first reset targets to current q.
                 guarded_action, velocity_guard_active = applied_action.copy(), False
@@ -1363,7 +1352,7 @@ class CableGraspEnv:
                 guarded_action, velocity_guard_active = (
                     self._velocity_guarded_action(applied_action)
                 )
-            if self.config.table_execution_guard_enabled or continuous_execution:
+            if not warmup and (self.config.table_execution_guard_enabled or continuous_execution):
                 from .table_execution_guard import TableExecutionGuard
                 from .execution_reference import ContinuousExecutionGuard
                 guard_type = ContinuousExecutionGuard if continuous_execution else TableExecutionGuard
@@ -1378,6 +1367,13 @@ class CableGraspEnv:
             self.data.ctrl[:] = guarded_action
             self._invalidate_contact_cache()
             pre_limit_qvel = self._physics_step()
+            if warmup:
+                # Pin the physical robot at every substep, including the fingers.
+                self.data.qpos[:self.cable_free_qadr] = self.ready_qpos
+                self.data.qvel[:self.cable_free_dadr] = 0.
+                self.data.qacc_warmstart[:self.cable_free_dadr] = 0.
+                mujoco.mj_forward(self.model, self.data)
+                pre_limit_qvel[:self.cable_free_dadr] = 0.
             self._record_actual_robot_velocity(
                 velocity_guard_active, pre_limit_qvel
             )
@@ -1427,9 +1423,12 @@ class CableGraspEnv:
                 self.rigid_motion_finished
                 and not self.rigid_motion_suspended
             )
+            if self.ever_success:
+                self.last_termination_reason = "success"
+                break
             if rigid_motion_boundary_crossed:
                 self.last_termination_reason = "rigid_motion_boundary_crossed"
-            elif self.data.time >= self.config.episode_seconds:
+            elif self.data.time + 1e-12 >= self.config.episode_seconds:
                 self.last_termination_reason = "episode_time_limit"
             truncated = self.last_termination_reason is not None
             if truncated:
@@ -1439,6 +1438,19 @@ class CableGraspEnv:
         info = self.info()
         reward = float(last_qualification) + 5.0 * float(success)
         return self.observation(), reward, success, truncated, info
+
+    @property
+    def control_dt(self) -> float:
+        return float(self.model.opt.timestep * self.config.frame_skip)
+
+    @property
+    def arm_motion_start_time(self) -> float:
+        return self._arm_motion_start_time()
+
+    @property
+    def policy_ready(self) -> bool:
+        # MuJoCo accumulates its timestep in floating point.
+        return bool(self.data.time + 1e-12 >= self.arm_motion_start_time)
 
     def _arm_motion_start_time(self) -> float:
         """Honor an explicit scene wait before the direct-environment timing fallback."""
@@ -1507,8 +1519,7 @@ class CableGraspEnv:
         control_dt = float(
             self.model.opt.timestep * max(1, self.config.frame_skip)
         )
-        arm_motion_start_time = self._arm_motion_start_time()
-        arm_motion_delayed = self.data.time < arm_motion_start_time
+        arm_motion_delayed = not self.policy_ready
         if ik_command is not None and not arm_motion_delayed:
             return self._accept_ik_command(requested_action, ik_command, control_dt)
         arm_command = (
@@ -2090,9 +2101,7 @@ class CableGraspEnv:
                 "table_supported_velocity_v1" if self._uses_surface_drive else None
             ),
             "arm_motion_start_time": arm_motion_start_time,
-            "arm_motion_delayed": bool(
-                self.data.time < arm_motion_start_time
-            ),
+            "arm_motion_delayed": not self.policy_ready,
             "rigid_velocity_gain": self.config.rigid_velocity_gain,
             "rigid_translation_max_acceleration": (
                 self.config.rigid_translation_max_acceleration
@@ -2109,6 +2118,7 @@ class CableGraspEnv:
             "rigid_motion_suspended": self.rigid_motion_suspended,
             "rigid_motion_released": self.rigid_motion_released,
             "termination_reason": self.last_termination_reason,
+            "ever_success": self.ever_success,
             "initial_shape_family": self._rigid_initial_shape_family,
             "rigid_initial_shape_family": self._rigid_initial_shape_family,
             "rigid_motion_rotation_sign": self._rigid_motion_rotation_sign,
@@ -2764,6 +2774,39 @@ class CableGraspEnv:
         ):
             raise ValueError("The early-start cable does not fit on the tabletop")
 
+    def _settle_internal_bend_shape(self, seconds: float) -> None:
+        """Prepare bend modes in the same isolated model for both robots."""
+        model = self._shape_settling_model()
+        data = mujoco.MjData(model)
+        data.qpos[:] = self.data.qpos[self.cable_free_qadr:]
+        steps = round(seconds / model.opt.timestep)
+        wave = self._single_bend_wave
+        if wave is None:
+            mujoco.mj_step(model, data, nstep=steps)
+        else:
+            target = wave.target_bends(0.)
+            addresses = np.asarray(self.cable_ball_qadr) - self.cable_free_qadr
+            dofs = self._single_bend_angle_dofs - self.cable_free_dadr
+            rotvec = np.empty(3)
+            angles = np.empty(len(addresses))
+            for _ in range(steps):
+                for i, address in enumerate(addresses):
+                    mujoco.mju_quat2Vel(rotvec, data.qpos[address:address + 4], 1.)
+                    angles[i] = rotvec[2]
+                torque = wave.angle_stiffness_nm_per_rad * (target - angles)
+                torque -= wave.angle_damping_nm_s_per_rad * data.qvel[dofs]
+                limit = wave.angle_torque_limit_nm
+                data.qfrc_applied[dofs] = np.clip(torque, -limit, limit)
+                mujoco.mj_step(model, data)
+        self.data.qpos[self.cable_free_qadr:] = data.qpos
+
+    def _shape_settling_model(self) -> mujoco.MjModel:
+        model = getattr(self, "_cable_only_model", None)
+        if model is None:
+            model = self._load_model(self.config, cable_only=True)
+            self._cable_only_model = model
+        return model
+
     def _apply_local_bend_torques(self, torques: np.ndarray) -> None:
         self._internal_bend_torque_rms = float(np.sqrt(np.mean(np.square(torques))))
         # Read the current child axes before the next physics step.
@@ -3122,7 +3165,7 @@ class CableGraspEnv:
         return pairs
     @staticmethod
     def _load_model(
-        config: EnvConfig,
+        config: EnvConfig, *, cable_only: bool = False,
     ) -> mujoco.MjModel:
         # The wheel uses platform-specific library names (.dll/.so/.dylib).
         # Loading the whole bundled plugin directory avoids encoding any one OS.
@@ -3133,34 +3176,28 @@ class CableGraspEnv:
             )
         mujoco.mj_loadAllPluginLibraries(str(plugin_dir))
 
-        selected_robot = execution_robot_spec(config)
-        if not selected_robot.xml_path.is_file():
-            raise FileNotFoundError(
-                f"Repository-owned {selected_robot.name} model definition is missing: "
-                f"{selected_robot.xml_path}"
-            )
-        if selected_robot.name == "panda":
-            panda_dir = resolve_menagerie_panda_dir()
-            robot_assets = _panda_assets(str(panda_dir))
-        else:
-            if selected_robot.asset_dir is None or not selected_robot.asset_dir.is_dir():
-                raise FileNotFoundError(
-                    f"{selected_robot.name} mesh assets were not found: "
-                    f"{selected_robot.asset_dir}"
-                )
-            robot_assets = _robot_assets(str(selected_robot.asset_dir))
-
-        # 所有场景都从同一源模型编译，在编译阶段扩大真实碰撞桌面并删除旧的
-        # 单侧实体挡板。机器人 XML 由当前配置注入，避免为每个机器人复制整套场景。
         from .cable_discretization import spaced_cable_xml
-        spec = mujoco.MjSpec.from_string(
-            spaced_cable_xml(XML_PATH.read_text(), .8 * config.cable_length_scale),
-            include={"robot.xml": selected_robot.xml_path.read_bytes()}, assets=robot_assets,
-        )
-        base_body = next(
-            body for body in spec.bodies if body.name == selected_robot.base_body_name
-        )
-        base_body.pos[:] += selected_robot.base_offset
+
+        scene_xml = spaced_cable_xml(XML_PATH.read_text(), .8 * config.cable_length_scale)
+        if cable_only:
+            spec = mujoco.MjSpec.from_string(scene_xml, include={"robot.xml": b"<mujoco><worldbody/></mujoco>"})
+        else:
+            selected_robot = execution_robot_spec(config)
+            if not selected_robot.xml_path.is_file():
+                raise FileNotFoundError(
+                    f"Repository-owned robot definition is missing: {selected_robot.xml_path}"
+                )
+            if selected_robot.name == "panda":
+                robot_assets = _panda_assets(str(resolve_menagerie_panda_dir()))
+            else:
+                if selected_robot.asset_dir is None or not selected_robot.asset_dir.is_dir():
+                    raise FileNotFoundError(f"Robot mesh assets not found: {selected_robot.asset_dir}")
+                robot_assets = _robot_assets(str(selected_robot.asset_dir))
+            spec = mujoco.MjSpec.from_string(
+                scene_xml, include={"robot.xml": selected_robot.xml_path.read_bytes()}, assets=robot_assets,
+            )
+            base_body = next(body for body in spec.bodies if body.name == selected_robot.base_body_name)
+            base_body.pos[:] += selected_robot.base_offset
         table = next(geom for geom in spec.geoms if geom.name == "table")
         table.size[:2] = config.table_half_size
         for geom in list(spec.geoms):
@@ -3168,7 +3205,7 @@ class CableGraspEnv:
                 spec.delete(geom)
         spec.stat.extent = max(float(spec.stat.extent), 1.80)
 
-        if config.dynamicvla_cameras_enabled:
+        if config.dynamicvla_cameras_enabled and not cable_only:
             # The yellow cable_marker is a scripted-policy debug aid, not part
             # of DOM observations. Hide it from the zero-shot visual input so
             # the model cannot mistake it for a trained fruit category.

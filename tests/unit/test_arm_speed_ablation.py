@@ -44,7 +44,7 @@ def test_execution_bypass_reset_gripper_and_physical_invariants():
             audit = fast.execution_configuration()
             assert audit['env_config']['arm_velocity_limits_enabled'] is False
             assert audit['env_config']['hand_cartesian_velocity_limit_enabled'] is False
-            assert audit['arm_start_seconds'] == .82
+            assert audit['arm_start_seconds'] == .80
             assert audit['compiled_hashes'] == baseline.execution_configuration()['compiled_hashes']
             env = fast.base_env
             env.data.time = 1.
@@ -55,7 +55,7 @@ def test_execution_bypass_reset_gripper_and_physical_invariants():
             before = env._last_applied_action.copy()
             applied = env._limit_robot_action(requested)
             np.testing.assert_allclose(applied[:7], requested[:7])
-            assert abs(applied[7]-before[7]) <= env.config.gripper_finger_velocity_limit*.02 + 1e-9
+            assert abs(applied[7]-before[7]) <= env.config.gripper_finger_velocity_limit*env.control_dt + 1e-9
             env.data.qvel[env.arm_dof_adr] = 30
             guarded, changed = env._velocity_guarded_action(applied)
             np.testing.assert_array_equal(guarded, applied)

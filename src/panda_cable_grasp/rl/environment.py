@@ -26,7 +26,9 @@ from ..env.environment import (
     PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION,
 )
 from ..env.contact_cache import cached_contact_reads
+from ..env.factory import build_env_config
 from ..env.control import (
+    CONTROL_DT,
     ENHANCED7_CONTINUOUS_V1, configure_profile, delta_pose_twist, scaled_full6_profile,
     solve_bounded_full6, IKExecutionCommand, IKSolveError,
 )
@@ -65,8 +67,8 @@ class RLConfig:
     target_selection_signed_reward: bool = False
     cable_position_scale: float = 0.50
     cable_velocity_scale: float = 1.0
-    translation_delta_scale: float = 0.018
-    yaw_delta_scale: float = 0.080
+    translation_delta_scale: float = 0.036
+    yaw_delta_scale: float = 0.160
     # Vertical-down actions use this step's yaw increment / control period.
     # Archived configurations restore accumulated_target explicitly.
     yaw_control_mode: str = "instantaneous"
@@ -393,7 +395,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         *,
         robot: str = "panda",
         seed: int = 20260804,
-        episode_seconds: float = 15.0,
+        episode_seconds: float = 6.3,
         dynamicvla_cameras_enabled: bool = False,
         env_config: EnvConfig | None = None,
         scenario_names: Sequence[str] | None = None,
@@ -513,26 +515,17 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     "one RLCableGraspEnv cannot sample scenarios with different "
                     "compiled cable properties"
                 )
-            first_scenario = self._scenario_configs[0]
-            first_overrides = first_scenario.to_env_overrides()
-            if frame_skip is not None:
-                first_overrides["frame_skip"] = int(frame_skip)
-            env_config = EnvConfig(
-                robot=robot,
-                seed=seed,
-                episode_seconds=episode_seconds,
-                scenario_name=first_scenario.name,
-                scenario_id=first_scenario.scenario_id,
-                scenario_split=first_scenario.split.value,
-                dynamicvla_cameras_enabled=dynamicvla_cameras_enabled,
-                **first_overrides,
+            env_config = build_env_config(
+                self._scenario_configs[0], robot=robot, seed=seed,
+                episode_seconds=episode_seconds, record_cameras=dynamicvla_cameras_enabled,
             )
         if env_config is None:
-            env_config = EnvConfig(
-                robot=robot, seed=seed,
-                episode_seconds=episode_seconds,
-                dynamicvla_cameras_enabled=dynamicvla_cameras_enabled,
+            env_config = build_env_config(
+                robot=robot, seed=seed, episode_seconds=episode_seconds,
+                record_cameras=dynamicvla_cameras_enabled,
             )
+        if frame_skip is not None and int(frame_skip) != env_config.frame_skip:
+            raise ValueError("PPO uses the shared 25 Hz control period")
         if control_pipeline is not None:
             from ..env.control_pipeline import apply_env_pipeline
             apply_env_pipeline(env_config, control_pipeline, control_pipeline_overrides,
@@ -562,8 +555,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self.base_env.config.arm_motion_start_immediate = bool(
             target_workspace is not None and workspace_start_protocol == "policy_from_initial_v3")
         self._workspace_episode_seconds = self.base_env.config.episode_seconds
-        if self.base_env.config.frame_skip != 10:
-            raise ValueError("Full6 controllers require a 20 ms control period")
+        if not np.isclose(self.base_env.control_dt, CONTROL_DT, rtol=0., atol=1e-12):
+            raise ValueError("PPO uses the shared 25 Hz control period")
         if table_execution_guard_enabled is not None:
             self.base_env.config.table_execution_guard_enabled = bool(table_execution_guard_enabled)
         self.table_finger_collision_filter_enabled = (
@@ -1159,8 +1152,12 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                     compiled_hashes={key: hashlib.sha256(getattr(self.model, key).tobytes()).hexdigest()
                                      for key in attributes})
 
+    @property
+    def policy_ready(self) -> bool:
+        return self.base_env.policy_ready
+
     def _ready_action_wait(self) -> bool:
-        return bool(self.data.time < self.base_env._arm_motion_start_time())
+        return not self.policy_ready
 
     def _effective_policy_action(self, action: np.ndarray) -> np.ndarray:
         """Discard ready-period requests before integration and reward history."""
@@ -2404,14 +2401,18 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
         if self._control_failure_requires_reset:
             raise RuntimeError("reset() required after IK control failure")
-        requested_action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+        requested = np.asarray(action, dtype=float)
+        if requested.shape != self.action_space.shape or not np.isfinite(requested).all():
+            raise ValueError(f"Expected a finite action with shape {self.action_space.shape}")
+        requested_action = np.clip(requested, -1.0, 1.0)
         ready_action_wait_active = self._ready_action_wait()
         normalized_action = self._effective_policy_action(requested_action)
         self._ik_execution_command = None
         self.base_env._execution_recovery_request = None
         step_start = float(self.data.time)
         try:
-            mujoco_action = self._convert_action(normalized_action)
+            mujoco_action = (self.base_env.ready_ctrl.copy() if ready_action_wait_active
+                             else self._convert_action(normalized_action))
         except IKSolveError as error:
             mujoco_action = self._recover_ik_failure(error, normalized_action)
         command = self._ik_execution_command
@@ -2431,7 +2432,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             info.update(recovery_log(self.base_env).info())
         self._total_env_steps += 1
         grasp_status = self._update_grasp_status(info)
-        # RL 的原始双侧接触/secured进度在50 Hz动作边界检查，作为训练漏斗
+        # RL 的原始双侧接触/secured进度在25 Hz动作边界检查，作为训练漏斗
         # 和过程奖励诊断。跨方法共享的底层任务成功是唯一终止条件与终点奖励
         # 来源；PPO不能用额外条件改变任务定义。
         strict_success = bool(

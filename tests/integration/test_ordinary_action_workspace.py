@@ -64,7 +64,7 @@ def test_ordinary_runtime_uses_99d_and_raw_action_is_unchanged():
             assert np.isfinite(reward) and np.isfinite(obs).all()
             assert np.array_equal(action, original)
             assert np.linalg.norm(info['workspace_executed_delta']) <= .01 + 1e-9
-        assert env.base_env._arm_motion_start_time() == pytest.approx(.82)
+        assert env.base_env._arm_motion_start_time() == pytest.approx(.80)
     finally:
         env.close()
 
@@ -97,8 +97,10 @@ def test_ordinary_lift_grace_release_debit_and_no_reclaim():
         _, lost = env._reward(np.zeros(5), False, {'lifted_fraction': 0.}, status)
         for k in ('reward_lift_progress', 'reward_cable_lift_progress'):
             assert lost[k] == pytest.approx(-paid[k])
-        b.grasp_state = GraspState(node, 0., True, .351, .351)
-        env.data.xpos[node, 2] = top+.15
+        env.data.xpos[node, 2] = top + .15
+        _, unheld = env._reward(np.zeros(5), False, {'lifted_fraction': .3}, status)
+        assert unheld['reward_lift_progress'] == unheld['reward_cable_lift_progress'] == 0.
+        b.grasp_state = GraspState(node, .351, True, .351, 0.)
         status.update(pinch_confirmed=True)
         _, again = env._reward(np.zeros(5), False, {'lifted_fraction': .3}, status)
         assert again['reward_lift_progress'] == again['reward_cable_lift_progress'] == 0.

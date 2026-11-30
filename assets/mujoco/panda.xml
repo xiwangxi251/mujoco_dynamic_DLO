@@ -134,7 +134,7 @@
       <geom mesh="link0_9" material="black" class="visual"/>
       <geom mesh="link0_10" material="off_white" class="visual"/>
       <geom mesh="link0_11" material="white" class="visual"/>
-      <geom mesh="link0_c" class="collision"/>
+      <geom mesh="link0_c" class="collision" contype="0" conaffinity="0"/>
       <body name="link1" pos="0 0 0.333">
         <inertial mass="4.970684" pos="0.003875 0.002081 -0.04762"
           fullinertia="0.70337 0.70661 0.0091170 -0.00013900 0.0067720 0.019169"/>

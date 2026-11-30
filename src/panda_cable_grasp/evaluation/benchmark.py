@@ -36,6 +36,8 @@ from ..env.environment import (
     resolve_menagerie_panda_dir,
 )
 from ..policies.scripted import DynamicCableGraspPolicy, PolicyConfig
+from ..env.factory import build_env_config
+from .protocol import episode_outcome
 from ..scenarios.registry import (
     ACTIVE_SCENARIO_FAMILIES,
     CABLE_MOTION_FAMILY,
@@ -55,7 +57,6 @@ from .failure_taxonomy import (
     confirmed_break_times,
     scene_fingerprint,
 )
-from .motion_diagnostics import env_config_for_scenario
 from .defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
 from .recording import EpisodeRecorder, create_unique_run_dir
 from ..paths import output_path
@@ -100,17 +101,9 @@ def _scenario_config(
     seconds: float,
     robot: str = "panda",
 ) -> EnvConfig:
-    if scenario is None:
-        return EnvConfig(robot=robot, seed=seed, episode_seconds=seconds)
-    # OOD range scenarios are realized independently per paired episode.  The
-    # scenario identity remains stable while concrete physical values are
-    # sampled deterministically from the episode seed.
-    scenario = scenario.sample_for_episode(seed)
-    return replace(env_config_for_scenario(
-        scenario,
-        seed=seed,
-        episode_seconds=seconds,
-    ), robot=robot)
+    if scenario is not None:
+        scenario = scenario.sample_for_episode(seed)
+    return build_env_config(scenario, seed=seed, robot=robot, episode_seconds=seconds)
 
 
 def _recordable_config(config: EnvConfig, enabled: bool) -> EnvConfig:
@@ -436,9 +429,10 @@ def _run_scripted(
         policy.reset()
         min_target_distance = float("inf")
         termination_reason: str | None = None
-        while not policy.finished and env.data.time < env.config.episode_seconds:
+        terminated = truncated = False
+        while not policy.finished and not terminated and not truncated:
             action = policy.action()
-            _, _, _, truncated, step_info = env.step(action)
+            _, _, terminated, truncated, step_info = env.step(action)
             min_target_distance = min(
                 min_target_distance,
                 float(np.linalg.norm(env.target_position() - env.hand_position)),
@@ -453,8 +447,10 @@ def _run_scripted(
                 policy.finished = True
         info = env.info()
         info["ever_pinched"] = env.last_grasped_body_id is not None
-        info["base_success"] = env.ever_success
-        info["success"] = policy.result == "success"
+        info["policy_internal_success"] = policy.result == "success"
+        info = episode_outcome(info, terminated, truncated)
+        if terminated:
+            policy.result = "success"
         row = _base_row(
             "scripted", episode, seed, scenario, initial_info, info,
             env.grasp_break_history,
@@ -467,8 +463,8 @@ def _run_scripted(
             "episode_return": np.nan,
             "min_target_distance": min_target_distance,
             "policy_result": policy.result,
-            "terminated": env.ever_success,
-            "truncated": termination_reason is not None,
+            "terminated": terminated,
+            "truncated": truncated,
         })
         rows.append(row)
     return rows
@@ -518,7 +514,10 @@ def _run_ppo(
             steps = 0
             min_target_distance = float(info["target_distance"])
             while True:
-                action, _ = model.predict(observation, deterministic=True)
+                if env.base_env.policy_ready:
+                    action, _ = model.predict(observation, deterministic=True)
+                else:
+                    action = np.zeros(env.action_space.shape, dtype=np.float32)
                 observation, reward, terminated, truncated, info = env.step(action)
                 episode_return += float(reward)
                 steps += 1
@@ -655,7 +654,10 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         info = dict(initial_info)
         while True:
             if method == "ppo":
-                action, _ = policy.predict(observation, deterministic=True)
+                if base_env.policy_ready:
+                    action, _ = policy.predict(observation, deterministic=True)
+                else:
+                    action = np.zeros(env.action_space.shape, dtype=np.float32)
             else:
                 if policy.finished:
                     break
@@ -674,14 +676,12 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
             if terminated or truncated:
                 break
 
+        info = episode_outcome(info, terminated, truncated)
         if method != "ppo":
-            info = base_env.info()
-            if base_env.ever_success and policy.result == "running":
+            info["policy_internal_success"] = policy.result == "success"
+            if terminated:
                 policy.result = "success"
             info["ever_pinched"] = base_env.last_grasped_body_id is not None
-            info["base_success"] = base_env.ever_success
-            info["success"] = policy.result == "success"
-            terminated = bool(base_env.ever_success)
             if truncated and policy.result == "running":
                 reason = info.get("termination_reason")
                 policy.result = (
@@ -886,7 +886,7 @@ def parse_args() -> argparse.Namespace:
                            help=f"registered scene family, including {CABLE_MOTION_FAMILY_LABEL}")
     parser.add_argument("--initial-shape-bank-dir", type=Path, help="directory containing initial shape banks")
     parser.add_argument("--initial-shape-seed-fallback", choices=("error", "resample"))
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument(
         "--prediction-horizon", type=float, default=None,
         help="optional scripted-policy prediction horizon in seconds",

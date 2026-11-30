@@ -344,7 +344,7 @@ def configure_action_workspace_default(args: argparse.Namespace) -> None:
         else:
             raise ValueError('Saved action workspace metadata is invalid')
         return
-    if args.rl_config_file is not None or args.target_node_task:
+    if args.rl_config_file is not None:
         return
     if (args.robot in {'nero', 'panda'} and args.action_mode == 'task_space_vertical_down'
             and args.controller_profile in FULL6_CONTROLLER_PROFILES):
@@ -814,14 +814,16 @@ class StrictSuccessEvalCallback(BaseCallback):
                 ]
             observations = self.env.reset()
             active = np.arange(self.eval_workers) < batch_size
+            ready = np.asarray([not bool(info.get("arm_motion_delayed"))
+                                for info in self.env.reset_infos])
             batch_returns = np.zeros(self.eval_workers, dtype=np.float64)
             batch_lengths = np.zeros(self.eval_workers, dtype=np.int64)
 
+            from ..evaluation.protocol import predict_ready_vector_action
             while bool(np.any(active)):
-                actions, _ = self.model.predict(
-                    observations, deterministic=True
-                )
+                actions = predict_ready_vector_action(self.model, self.env, observations, ready & active)
                 observations, rewards, dones, infos = self.env.step(actions)
+                ready = np.asarray([not bool(info.get("arm_motion_delayed")) for info in infos])
                 batch_returns[active] += np.asarray(rewards)[active]
                 batch_lengths[active] += 1
                 finished = np.flatnonzero(active & np.asarray(dones, dtype=bool))
@@ -1063,7 +1065,7 @@ def parse_args() -> argparse.Namespace:
                         help='Linux: pin workers to distinct physical cores balanced across NUMA nodes')
     parser.add_argument('--contact-read-cache', action=argparse.BooleanOptionalAction, default=True,
                         help='reuse contact reads within a controlled step, invalidated on physics updates')
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
         help="robot model used by the MuJoCo environment",
@@ -2107,7 +2109,7 @@ def main() -> None:
         ),
         "rl_strict_success_diagnostic": (
             "secured grasp + raw bilateral contact + distance <= 0.055 m at "
-            "50 Hz for 0.80 s, intersected with the base environment's current "
+            "25 Hz for 0.80 s, intersected with the base environment's current "
             "qualification; diagnostic only for v6, historical shaping for earlier profiles"
         ),
         "observation_names": (

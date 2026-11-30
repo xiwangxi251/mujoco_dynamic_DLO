@@ -19,7 +19,8 @@ def parse_args() -> argparse.Namespace:
     add_controller_arguments(parser)
     parser.add_argument("--trials", type=int, default=20)
     parser.add_argument("--seed", type=int, default=20280804)
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument("--video-fps", type=float, default=25.0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
@@ -52,28 +53,20 @@ def run(args: argparse.Namespace) -> Path:
     import numpy as np
 
     from ..diffusion_policy.lowdim import LowDimPolicyRunner
-    from ..env.environment import CableGraspEnv, EnvConfig
-    from ..env.control import configure_profile
+    from ..env.environment import CableGraspEnv
     from ..evaluation.benchmark import base_row, sha256_file, summarize, write_csv
-    from ..evaluation.motion_diagnostics import env_config_for_scenario
     from ..evaluation.recording import EpisodeRecorder
     from ..scenarios.registry import get_scenario
 
     scenario = get_scenario(args.scenario)
-    config = env_config_for_scenario(
+    from ..env.factory import build_env_config
+    from ..evaluation.protocol import episode_outcome
+    config = build_env_config(
         scenario, seed=args.seed, episode_seconds=args.episode_seconds,
-        robot=args.robot,
+        robot=args.robot, record_cameras=bool(args.record_video),
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+        target_selection="middle",
     )
-    config = EnvConfig(
-        **{
-            **vars(config),
-            "target_selection": "middle",
-            "frame_skip": 20,
-            "dynamicvla_cameras_enabled": bool(args.record_video),
-        }
-    )
-    config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
-    config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
     from ..env.control_pipeline import configure_env_from_args
     configure_env_from_args(config, args)
     env = CableGraspEnv(config)
@@ -116,7 +109,7 @@ def run(args: argparse.Namespace) -> Path:
             try:
                 while not terminated and not truncated:
                     action = policy.action()
-                    _, reward, terminated, truncated, info = env.step(action)
+                    _, reward, terminated, truncated, info = env.step(action, ik_command=policy.adapter.ik_command)
                     episode_return += float(reward)
                     steps += 1
                     min_target_distance = min(
@@ -129,9 +122,7 @@ def run(args: argparse.Namespace) -> Path:
                 if recorder is not None:
                     recorder.close()
                 raise
-            info = env.info()
-            info["base_success"] = env.ever_success
-            info["success"] = bool(terminated)
+            info = episode_outcome(info, terminated, truncated)
             policy.result = "success" if terminated else (
                 "failed_motion_boundary"
                 if info.get("termination_reason") == "rigid_motion_boundary_crossed"

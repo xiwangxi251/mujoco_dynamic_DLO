@@ -31,7 +31,7 @@ def test_cli_and_direct_api_resolve_the_same_six_layers(name, robot):
         snapshot = via_cli.execution_configuration()['control_pipeline_config']
         assert validate_snapshot(snapshot) == snapshot
         assert snapshot['name'] == name and not snapshot['overrides']
-        assert snapshot['layers']['control_dt'] == (.04 if name == 'legacy' else .02)
+        assert snapshot['layers']['control_dt'] == .04
         if direct is not None:
             assert direct.execution_configuration()['control_pipeline_config'] == snapshot
         assert parsed.controller_profile == name

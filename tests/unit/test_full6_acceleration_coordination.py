@@ -81,8 +81,8 @@ def test_ppo_output_survives_common_limiter_without_pose_rewrite():
             requested = env._convert_action(np.array(action))
             applied = base._limit_robot_action(requested)
             np.testing.assert_allclose(applied[:7], requested[:7], atol=1e-9, rtol=0)
-            command = (applied[:7]-previous)/.02
-            assert np.all(np.abs(command-old_velocity) <= base._arm_acceleration_limits*.02+1e-9)
+            command = (applied[:7]-previous)/base.control_dt
+            assert np.all(np.abs(command-old_velocity) <= base._arm_acceleration_limits*base.control_dt+1e-9)
             assert not any(base._last_motion_limit_flags[k] for k in
                            ('acceleration', 'joint_velocity', 'cartesian_velocity'))
     finally:
@@ -90,7 +90,7 @@ def test_ppo_output_survives_common_limiter_without_pose_rewrite():
 
 
 def test_incomplete_command_state_is_rejected():
-    with pytest.raises(ValueError, match='all command inputs'):
+    with pytest.raises(ValueError, match='command history, control period and velocity limits'):
         solve_bounded_full6(np.zeros((6, 7)), np.zeros(3), np.zeros(3),
             np.zeros(7), np.zeros(7), np.ones(7), -np.ones(7), np.ones(7),
             previous_target=np.zeros(7))

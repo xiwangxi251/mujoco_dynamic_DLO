@@ -174,10 +174,7 @@ def _replay_nero_success_prefix_features(
         episode_seconds=20.0,
         robot="nero",
     )
-    # The rendered NERO trajectories and the evaluator both use the middle
-    # target and 20 physics substeps per task-space control action.
     env_config.target_selection = "middle"
-    env_config.frame_skip = 20
     env = CableGraspEnv(env_config)
     try:
         env.reset(seed=seed, randomize=True)
@@ -1357,7 +1354,6 @@ class LowDimPolicyRunner:
         inference_steps: int | None = None,
     ) -> None:
         from ..dynamicvla.adapter import (
-            DynamicVLAAdapterConfig,
             DynamicVLATaskSpaceAdapter,
         )
 
@@ -1412,12 +1408,7 @@ class LowDimPolicyRunner:
             if self.config.observation_dim == 6
             else _keypoint_indices(len(env.cable_ids), self.config.num_keypoints)
         )
-        adapter_config = (
-            DynamicVLAAdapterConfig(nero_pose_ik_enabled=True)
-            if env.robot == "nero"
-            else None
-        )
-        self.adapter = DynamicVLATaskSpaceAdapter(env, adapter_config)
+        self.adapter = DynamicVLATaskSpaceAdapter(env)
         self.deterministic = bool(deterministic)
         self._history: deque[np.ndarray] = deque(maxlen=self.config.observation_horizon)
         self._action_queue: deque[np.ndarray] = deque()
@@ -1521,6 +1512,8 @@ class LowDimPolicyRunner:
         self._history.append(observation.astype(np.float32))
         while len(self._history) < self.config.observation_horizon:
             self._history.appendleft(self._history[0].copy())
+        if not self.env.policy_ready:
+            return self.adapter.action()
         if not self._action_queue:
             self._sample_action_chunk()
         task_space_action = self._action_queue.popleft()

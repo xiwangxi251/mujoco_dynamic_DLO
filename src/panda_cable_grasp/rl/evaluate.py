@@ -41,6 +41,7 @@ from ..evaluation.defaults import DEFAULT_EVALUATION_SEED
 from ..env.recovery import RECOVERY_FIELDS, recovery_fields
 from ..evaluation.control_recovery import RecoveryReportWriter, annotate_recovery, write_recovery_page
 from ..scenarios.registry import list_scenario_names
+from ..evaluation.protocol import episode_outcome
 from ..paths import output_path
 from .environment import (
     RLConfig,
@@ -1099,9 +1100,12 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                 try:
                     while True:
                         predict_start = time.perf_counter()
-                        action, _ = model.predict(
-                            observation, deterministic=not args.stochastic
-                        )
+                        if env.base_env.policy_ready:
+                            action, _ = model.predict(
+                                observation, deterministic=not args.stochastic
+                            )
+                        else:
+                            action = np.zeros(env.action_space.shape, dtype=np.float32)
                         inference_seconds = time.perf_counter() - predict_start
                         action = np.asarray(action, dtype=np.float32).copy()
                         diagnostics.observe_action(
@@ -1136,9 +1140,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                     if wrist_writer is not None:
                         wrist_writer.release()
 
-                task_success = bool(info.get("task_success", info.get(
-                    "base_success", info.get("success", terminated)
-                )))
+                info = episode_outcome(info, terminated, truncated)
+                task_success = info["success"]
                 policy_internal_success = bool(info.get("strict_success", False))
                 policy_failure_type = classify_failure(
                     policy_internal_success, diagnostics
@@ -1500,9 +1503,12 @@ def run_viewer(args: argparse.Namespace, model: PPO) -> None:
                 target_sim_time = sim_anchor + args.speed * (now - wall_anchor)
                 advances = 0
                 while env.data.time < target_sim_time and advances < 8:
-                    action, _ = model.predict(
-                        observation, deterministic=not args.stochastic
-                    )
+                    if env.base_env.policy_ready:
+                        action, _ = model.predict(
+                            observation, deterministic=not args.stochastic
+                        )
+                    else:
+                        action = np.zeros(env.action_space.shape, dtype=np.float32)
                     observation, reward, terminated, truncated, info = env.step(action)
                     episode_return += reward
                     steps += 1
@@ -1542,7 +1548,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
-    parser.add_argument("--episode-seconds", type=float, default=15.0)
+    parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
         help="robot model used by the MuJoCo environment",

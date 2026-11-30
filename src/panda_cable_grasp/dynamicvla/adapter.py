@@ -8,41 +8,23 @@ where the model's task-space command is converted to robot controls.
 """
 
 from __future__ import annotations
-from ..env.control import FULL6_CONTROLLER_PROFILES
 
 from dataclasses import dataclass
 
-import mujoco
 import numpy as np
 
 from ..env.environment import CableGraspEnv
-from ..env.control import ENHANCED7_CONTINUOUS_V1, absolute_pose_twist, solve_bounded_full6
-from ..env.kinematics import point_jacobian, quat_error, rotation_to_quat
+from ..env.control import IKExecutionCommand, absolute_pose_twist, scaled_full6_profile, solve_bounded_full6
+from ..env.kinematics import quat_error, rotation_to_quat
 
 
 @dataclass(frozen=True)
 class DynamicVLAAdapterConfig:
     """Safety and IK parameters independent of DynamicVLA's learned policy."""
 
-    workspace_x: tuple[float, float] = (0.20, 0.85)
+    workspace_x: tuple[float, float] = (0.20, 0.91)
     workspace_y: tuple[float, float] = (-0.55, 0.55)
     workspace_z: tuple[float, float] = (0.005, 0.70)
-    linear_gain: float = 6.0
-    angular_gain: float = 2.5
-    linear_velocity_limit: float = 0.90
-    angular_velocity_limit: float = 1.40
-    position_damping: float = 0.04
-    orientation_damping_min: float = 0.04
-    orientation_damping_max: float = 0.16
-    ik_target_horizon: float = 0.11
-    nullspace_gain: float = 0.8
-    # NERO evaluation can use the same iterative damped pose IK as the
-    # pi0.5 path. Keep the velocity-Jacobian path available for ablations.
-    nero_pose_ik_enabled: bool = True
-    pose_ik_iterations: int = 20
-    pose_ik_damping: float = 0.025
-    pose_ik_orientation_weight: float = 1.0
-    pose_ik_max_joint_step: float = 0.25
     gripper_threshold: float = 0.0
     # ``None`` means use the selected robot's native actuator range.  Explicit
     # values remain available for reproducing older Panda experiments.
@@ -94,97 +76,13 @@ class DynamicVLATaskSpaceAdapter:
     def reset(self) -> None:
         rotation = self.env.data.xmat[self.env.hand_id].reshape(3, 3)
         self.has_model_action = False
+        self.ik_command: IKExecutionCommand | None = None
         self.last_raw_action[:] = np.nan
         self.last_pose_command[:3] = self.env.hand_position
         self.last_pose_command[3:] = rotation_to_quat(rotation)
         self.last_joint_action[:] = self.env.ready_ctrl
         self.last_position_clipped = False
         self.last_quaternion_repaired = False
-
-    @staticmethod
-    def _limit_norm(vector: np.ndarray, limit: float) -> np.ndarray:
-        norm = float(np.linalg.norm(vector))
-        return vector if norm <= limit else vector * (limit / norm)
-
-    def _pose_ik_target(
-        self,
-        desired_position: np.ndarray,
-        desired_quaternion: np.ndarray,
-    ) -> np.ndarray:
-        """Solve an absolute TCP pose into a joint-position target.
-
-        This is the NERO/Pi05-style iterative damped least-squares pose IK.
-        The environment still applies its normal joint-velocity and collision
-        limits when the returned target is stepped.
-        """
-
-        q_current = np.asarray(
-            self.env.data.qpos[self.env.arm_qpos_adr], dtype=float
-        ).copy()
-        q_candidate = q_current.copy()
-        joint_range = self.env.model.jnt_range[self.env.arm_joint_ids]
-        saved_qpos = self.env.data.qpos.copy()
-        saved_qvel = self.env.data.qvel.copy()
-        try:
-            for _ in range(int(self.config.pose_ik_iterations)):
-                self.env.data.qpos[self.env.arm_qpos_adr] = q_candidate
-                self.env.data.qvel[self.env.arm_dof_adr] = 0.0
-                mujoco.mj_forward(self.env.model, self.env.data)
-
-                position_error = (
-                    np.asarray(desired_position, dtype=float)
-                    - self.env.hand_position
-                )
-                current_rotation = self.env.data.xmat[
-                    self.env.hand_id
-                ].reshape(3, 3)
-                orientation_error = quat_error(
-                    rotation_to_quat(current_rotation), desired_quaternion
-                )
-                if (
-                    np.linalg.norm(position_error) < 2e-4
-                    and np.linalg.norm(orientation_error) < 2e-4
-                ):
-                    break
-
-                jac_pos, jac_rot = point_jacobian(
-                    self.env.model,
-                    self.env.data,
-                    self.env.hand_id,
-                    self.env.GRASP_CENTER_LOCAL,
-                )
-                jacobian = np.vstack((jac_pos, jac_rot))[
-                    :, self.env.arm_dof_adr
-                ]
-                orientation_weight = float(
-                    self.config.pose_ik_orientation_weight
-                )
-                weighted_jacobian = np.vstack((
-                    jacobian[:3], orientation_weight * jacobian[3:]
-                ) )
-                weighted_error = np.concatenate((
-                    position_error, orientation_weight * orientation_error
-                ))
-                damping = float(self.config.pose_ik_damping)
-                delta = weighted_jacobian.T @ np.linalg.solve(
-                    weighted_jacobian @ weighted_jacobian.T
-                    + damping**2 * np.eye(6),
-                    weighted_error,
-                )
-                maximum = float(np.max(np.abs(delta)))
-                max_step = float(self.config.pose_ik_max_joint_step)
-                if maximum > max_step:
-                    delta *= max_step / maximum
-                q_candidate = np.clip(
-                    q_candidate + delta,
-                    joint_range[:, 0],
-                    joint_range[:, 1],
-                )
-        finally:
-            self.env.data.qpos[:] = saved_qpos
-            self.env.data.qvel[:] = saved_qvel
-            mujoco.mj_forward(self.env.model, self.env.data)
-        return q_candidate
 
     def set_model_action(self, action: np.ndarray) -> None:
         """Accept one official server-format action ``[xyz, quat_wxyz, grip]``."""
@@ -237,133 +135,49 @@ class DynamicVLATaskSpaceAdapter:
     def action(self) -> np.ndarray:
         """Return one 8-D actuator target; hold ready pose before first output."""
 
-        if not self.has_model_action:
-            self.last_joint_action[:] = self.env.ready_ctrl
+        self.ik_command = None
+        env = self.env
+        if not self.has_model_action or not env.policy_ready:
+            self.last_joint_action[:] = env.ready_ctrl
             return self.last_joint_action.copy()
 
-        desired_position = self.last_pose_command[:3]
-        desired_quaternion = self.last_pose_command[3:]
-        if (
-            self.env.robot == "nero"
-            and self.env.config.controller_profile in FULL6_CONTROLLER_PROFILES
-        ):
-            current_rotation = self.env.data.xmat[self.env.hand_id].reshape(3, 3)
-            position_error = desired_position - self.env.hand_position
-            orientation_error = quat_error(
-                rotation_to_quat(current_rotation), desired_quaternion
+        rotation = env.data.xmat[env.hand_id].reshape(3, 3)
+        profile = scaled_full6_profile(env.config.arm_velocity_limit_scale)
+        linear_velocity, angular_velocity = absolute_pose_twist(
+            self.last_pose_command[:3] - env.hand_position,
+            quat_error(rotation_to_quat(rotation), self.last_pose_command[3:]),
+            profile,
+        )
+        jac_pos, jac_rot = env._hand_jacobian()
+        jacobian = np.vstack((jac_pos, jac_rot))[:, env.arm_dof_adr]
+        limits = env.model.jnt_range[env.arm_joint_ids]
+        actuator_limits = env.model.actuator_ctrlrange[env.arm_actuator_ids]
+        lower = np.maximum(limits[:, 0], actuator_limits[:, 0])
+        upper = np.minimum(limits[:, 1], actuator_limits[:, 1])
+        dt = env.control_dt
+        previous = env._last_applied_action[:7].copy()
+        old_velocity = env._previous_arm_command_velocity.copy()
+        speed = env._arm_velocity_limits
+        enabled = env.config.arm_velocity_limits_enabled
+        inputs = {}
+        if enabled:
+            acceleration = (env._arm_acceleration_limits
+                            if env.config.arm_acceleration_limit_enabled else None)
+            inputs = dict(previous_target=previous, previous_velocity=old_velocity,
+                          acceleration_limits=acceleration, control_dt=dt)
+        _, target, _ = solve_bounded_full6(
+            jacobian, linear_velocity, angular_velocity, env.data.qpos[env.arm_qpos_adr],
+            env.ready_qpos[:7], speed, lower, upper, profile,
+            velocity_limits_enabled=enabled, **inputs,
+        )
+        if enabled:
+            velocity = (target - previous) / dt
+            self.ik_command = IKExecutionCommand(
+                target.copy(), previous, old_velocity, velocity,
+                jacobian @ velocity, dt,
             )
-            linear_velocity, angular_velocity = absolute_pose_twist(
-                position_error, orientation_error
-            )
-            jac_pos, jac_rot = point_jacobian(
-                self.env.model, self.env.data, self.env.hand_id,
-                self.env.GRASP_CENTER_LOCAL,
-            )
-            jacobian = np.vstack((jac_pos, jac_rot))[:, self.env.arm_dof_adr]
-            q_current = self.env.data.qpos[self.env.arm_qpos_adr]
-            _, target, _ = solve_bounded_full6(
-                jacobian, linear_velocity, angular_velocity, q_current,
-                self.env.ready_qpos[:7],
-                np.asarray(self.env.config.arm_joint_velocity_limits, dtype=float),
-                self.env.model.jnt_range[self.env.arm_joint_ids, 0],
-                self.env.model.jnt_range[self.env.arm_joint_ids, 1],
-                ENHANCED7_CONTINUOUS_V1,
-            )
-            self.last_joint_action[:7] = target
-            self.last_joint_action[self.env.gripper_actuator_id] = self._gripper_ctrl
-            return self.last_joint_action.copy()
-        if self.env.robot == "nero" and self.config.nero_pose_ik_enabled:
-            self.last_joint_action[:7] = self._pose_ik_target(
-                desired_position, desired_quaternion
-            )
-            self.last_joint_action[self.env.gripper_actuator_id] = (
-                self._gripper_ctrl
-            )
-            return self.last_joint_action.copy()
-
-        current_rotation = self.env.data.xmat[self.env.hand_id].reshape(3, 3)
-        current_quaternion = rotation_to_quat(current_rotation)
-        position_error = desired_position - self.env.hand_position
-        orientation_error = quat_error(current_quaternion, desired_quaternion)
-        linear_velocity = self._limit_norm(
-            self.config.linear_gain * position_error,
-            self.config.linear_velocity_limit,
-        )
-        angular_velocity = self._limit_norm(
-            self.config.angular_gain * orientation_error,
-            self.config.angular_velocity_limit,
-        )
-
-        jac_pos, jac_rot = point_jacobian(
-            self.env.model,
-            self.env.data,
-            self.env.hand_id,
-            self.env.GRASP_CENTER_LOCAL,
-        )
-        jacobian = np.vstack([jac_pos, jac_rot])[:, self.env.arm_dof_adr]
-
-        # Position is primary. Orientation is solved only in its nullspace; this
-        # is the same posture-safe hierarchy used by the scripted baseline and
-        # prevents a pose command from pushing the fingers sideways into table.
-        position_jacobian = jacobian[:3]
-        position_inverse = np.linalg.solve(
-            position_jacobian @ position_jacobian.T
-            + self.config.position_damping**2 * np.eye(3),
-            np.eye(3),
-        )
-        position_pseudoinverse = position_jacobian.T @ position_inverse
-        position_velocity = position_pseudoinverse @ linear_velocity
-        position_nullspace = (
-            np.eye(7)
-            - np.linalg.pinv(position_jacobian, rcond=1e-5) @ position_jacobian
-        )
-
-        orientation_jacobian = jacobian[3:] @ position_nullspace
-        sigma_min = float(np.linalg.svd(orientation_jacobian, compute_uv=False)[-1])
-        singularity = float(np.clip((0.10 - sigma_min) / 0.10, 0.0, 1.0))
-        damping = (
-            self.config.orientation_damping_min
-            + (self.config.orientation_damping_max - self.config.orientation_damping_min)
-            * singularity**2
-        )
-        orientation_inverse = np.linalg.solve(
-            orientation_jacobian @ orientation_jacobian.T
-            + damping**2 * np.eye(3),
-            np.eye(3),
-        )
-        orientation_velocity = (
-            orientation_jacobian.T
-            @ orientation_inverse
-            @ (angular_velocity - jacobian[3:] @ position_velocity)
-        )
-        q_velocity = position_velocity + orientation_velocity
-
-        q_current = self.env.data.qpos[self.env.arm_qpos_adr]
-        task_nullspace = (
-            np.eye(7) - np.linalg.pinv(jacobian, rcond=1e-5) @ jacobian
-        )
-        q_velocity += task_nullspace @ (
-            self.config.nullspace_gain * (self.env.ready_qpos[:7] - q_current)
-        )
-        velocity_limits = np.asarray(
-            self.env.config.arm_joint_velocity_limits, dtype=float
-        )
-        velocity_scale = min(
-            1.0,
-            float(np.min(
-                velocity_limits / np.maximum(np.abs(q_velocity), 1e-12)
-            )),
-        )
-        q_velocity *= velocity_scale
-        q_target = q_current + self.config.ik_target_horizon * q_velocity
-        q_target = np.clip(
-            q_target,
-            self.env.model.jnt_range[self.env.arm_joint_ids, 0],
-            self.env.model.jnt_range[self.env.arm_joint_ids, 1],
-        )
-
-        self.last_joint_action[:7] = q_target
-        self.last_joint_action[self.env.gripper_actuator_id] = self._gripper_ctrl
+        self.last_joint_action[:7] = target
+        self.last_joint_action[env.gripper_actuator_id] = self._gripper_ctrl
         return self.last_joint_action.copy()
 
     def diagnostics(self) -> dict:

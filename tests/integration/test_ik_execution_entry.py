@@ -77,7 +77,9 @@ def test_invalid_ik_result_is_rejected_without_changing_history(corruption, matc
         if corruption == 'stale':
             command = replace(command, previous_velocity=command.previous_velocity+.1)
         elif corruption == 'target':
-            action[:7] += .001
+            joint = int(base.arm_actuator_ids[0])
+            lo, hi = base.model.actuator_ctrlrange[joint]
+            action[0] += .001 if action[0] < (lo + hi) / 2 else -.001
         elif corruption == 'velocity':
             command = replace(command, velocity=command.velocity+.1)
         elif corruption == 'joint':
@@ -119,7 +121,7 @@ def test_gripper_wait_and_reset_keep_their_existing_behavior():
         action = env._convert_action(np.array([1., 0., 1., 1., -1.]))
         command = env._ik_execution_command
         applied = base._limit_robot_action(action, ik_command=command)
-        max_delta = base.config.gripper_finger_velocity_limit*.02/base._gripper_ctrl_to_finger_position
+        max_delta = base.config.gripper_finger_velocity_limit*base.control_dt/base._gripper_ctrl_to_finger_position
         assert abs(applied[base.gripper_actuator_id]-previous_gripper) <= max_delta+1e-12
         assert base._last_motion_limit_flags['gripper_velocity']
         env.reset(seed=18)

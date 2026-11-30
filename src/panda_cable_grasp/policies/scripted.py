@@ -1411,6 +1411,8 @@ class DynamicCableGraspPolicy:
 
     def action(self) -> np.ndarray:
         """推进反应式状态机，并返回一个控制周期的动作。"""
+        if not self.env.policy_ready:
+            return self.env.ready_ctrl.copy()
         # 无论处于哪个阶段，策略只读取环境状态并返回动作，不直接修改线缆物理。
         self._tilt_realign_active = False
         tilt_error = self._tilt_error()
