@@ -2224,10 +2224,19 @@ class CableGraspEnv:
             self._initial_shape_entry = None
             self._initial_shape_source_seed = None
         self._single_bend_wave = None
-        if self.config.motion_regularity == MotionRegularity.SINGLE_WAVE_LOCAL_Z:
+        if self.config.motion_regularity in {
+            MotionRegularity.SINGLE_WAVE_LOCAL_Z, MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z,
+        }:
             phase_rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3A])
             phase = float(phase_rng.uniform(0., 2 * np.pi)) if randomize else 0.
-            self._single_bend_wave = two_wave_drive.SingleBendWave(len(self.cable_ball_qadr), phase)
+            angle_tracking = self.config.motion_regularity == MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z
+            self._single_bend_wave = two_wave_drive.SingleBendWave(
+                len(self.cable_ball_qadr), phase, angle_tracking=angle_tracking,
+            )
+            if angle_tracking:
+                self._single_bend_angle_dofs = self.model.jnt_dofadr[self.cable_ball_joint_ids] + 2
+                self._single_bend_angles = np.empty(len(self.cable_ball_qadr))
+                self._single_bend_rotvec = np.empty(3)
         if self.config.n_objects > 1:
             # 多对象场景：按布局逐对象摆位，车道起点取实际放置质心。
             self.initial_cable_translation[:] = [dx, dy]
@@ -3430,13 +3439,23 @@ class CableGraspEnv:
             }} if self._two_wave_phases is not None else {}),
             **({"bend_torque_axis": "child_local_z"} if self.config.motion_regularity in {
                 MotionRegularity.TWO_WAVE_LOCAL_Z, MotionRegularity.RANDOM_BEND_LOCAL_Z,
-                MotionRegularity.SINGLE_WAVE_LOCAL_Z,
+                MotionRegularity.SINGLE_WAVE_LOCAL_Z, MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z,
             } else {}),
             **({"single_bend_wave": {
                 "frequency_hz": self._single_bend_wave.frequency_hz,
-                "torque_amplitude_nm": self._single_bend_wave.torque_amplitude_nm,
                 "phase_rad": self._single_bend_wave.phase_rad,
-                "torque_phase_lead_rad": self._single_bend_wave.torque_phase_lead_rad,
+                **({
+                    "control": "angle_feedback",
+                    "target_amplitude_rad": self._single_bend_wave.target_amplitude_rad,
+                    "target_period_s": self._single_bend_wave.target_period_s,
+                    "position_gain_nm_per_rad": self._single_bend_wave.angle_stiffness_nm_per_rad,
+                    "velocity_gain_nm_s_per_rad": self._single_bend_wave.angle_damping_nm_s_per_rad,
+                    "torque_limit_nm": self._single_bend_wave.angle_torque_limit_nm,
+                } if self._single_bend_wave.angle_tracking else {
+                    "control": "open_loop_torque",
+                    "torque_amplitude_nm": self._single_bend_wave.torque_amplitude_nm,
+                    "torque_phase_lead_rad": self._single_bend_wave.torque_phase_lead_rad,
+                }),
                 "center_anchor_xy_m": self._single_bend_anchor_xy.tolist(),
                 "center_release_reason": self._single_bend_release_reason,
             }} if self._single_bend_wave is not None else {}),
@@ -4481,7 +4500,18 @@ class CableGraspEnv:
 
     def _apply_single_bend_wave(self) -> None:
         wave = self._single_bend_wave
-        self._apply_local_bend_torques(wave.torques(float(self.data.time)))
+        time_s = float(self.data.time)
+        if wave.angle_tracking:
+            mujoco.mj_kinematics(self.model, self.data)
+            for index, address in enumerate(self.cable_ball_qadr):
+                mujoco.mju_quat2Vel(self._single_bend_rotvec, self.data.qpos[address:address + 4], 1.)
+                self._single_bend_angles[index] = self._single_bend_rotvec[2]
+            dofs = self._single_bend_angle_dofs
+            error = wave.target_bends(time_s) - self._single_bend_angles
+            torque = wave.angle_stiffness_nm_per_rad * error - wave.angle_damping_nm_s_per_rad * self.data.qvel[dofs]
+            self.data.qfrc_applied[dofs] = np.clip(torque, -wave.angle_torque_limit_nm, wave.angle_torque_limit_nm)
+        else:
+            self._apply_local_bend_torques(wave.torques(time_s))
         self._last_ungated_scene_force[:] = 0.
         if self._single_bend_release_reason is not None:
             return

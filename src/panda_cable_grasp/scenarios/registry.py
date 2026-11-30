@@ -57,11 +57,13 @@ class MotionRegularity(str, Enum):
     TWO_WAVE_LOCAL_Z = "internal_bend_two_wave_local_z_v1"
     RANDOM_BEND_LOCAL_Z = "internal_bend_random_local_z_v1"
     SINGLE_WAVE_LOCAL_Z = "internal_bend_single_wave_local_z_v1"
+    SINGLE_WAVE_ANGLE_LOCAL_Z = "internal_bend_single_wave_angle_local_z_v1"
 
     @property
     def uses_internal_bend_torque(self) -> bool:
         return self in {
-            self.TWO_WAVE_PERIOD2, self.TWO_WAVE_LOCAL_Z, self.RANDOM_BEND_LOCAL_Z, self.SINGLE_WAVE_LOCAL_Z,
+            self.TWO_WAVE_PERIOD2, self.TWO_WAVE_LOCAL_Z, self.RANDOM_BEND_LOCAL_Z,
+            self.SINGLE_WAVE_LOCAL_Z, self.SINGLE_WAVE_ANGLE_LOCAL_Z,
         }
 
 
@@ -1540,7 +1542,7 @@ def _registered_scenarios() -> list[ScenarioConfig]:
                 arm_motion_start_delay=.82,
             )
         elif name == 'cable_periodic_deformation_v1':
-            overrides['regularity'] = MotionRegularity.SINGLE_WAVE_LOCAL_Z
+            overrides['regularity'] = MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z
         elif name in {'cable_two_wave_deformation_v1', 'cable_combined_motion_v1'}:
             overrides['regularity'] = MotionRegularity.TWO_WAVE_LOCAL_Z
         scenes_base = by_name[source]
