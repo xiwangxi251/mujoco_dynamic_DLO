@@ -55,7 +55,16 @@ def _ppo(config, checkpoint):
     return env, model
 
 
-POLICY_FACTORIES = {"scripted": _scripted, "ppo": _ppo}
+def _rule_v2(config, mode):
+    from ..rl.environment import make_rl_env
+    from ..policies.rule_v2 import RuleV2Policy
+    env = make_rl_env(env_config=config, action_mode="task_space_vertical_down",
+                      control_pipeline="enhanced7_continuous_v1",
+                      table_finger_collision_filter_enabled=False)
+    return env, RuleV2Policy(env, mode or "geom_timing")
+
+
+POLICY_FACTORIES = {"scripted": _scripted, "ppo": _ppo, "rule_v2": _rule_v2}
 
 
 def _collect_one(job):
@@ -69,7 +78,8 @@ def _collect_one(job):
         result = json.loads(result_file.read_text(encoding="utf-8"))
         for key, expected in (("scenario", scene.name), ("seed", seed),
                               ("policy", job["policy"]), ("robot", job["robot"]),
-                              ("model_sha256", model_sha256)):
+                              ("model_sha256", model_sha256),
+                              ("rule_mode", job.get("rule_mode") if job["policy"] == "rule_v2" else None)):
             if result.get(key) != expected:
                 raise ValueError(f"resume identity mismatch for {result_file}: {key}")
         return result
@@ -82,13 +92,13 @@ def _collect_one(job):
     config = build_env_config(scene, seed=seed, robot=job["robot"],
                               episode_seconds=6.3, record_cameras=True,
                               target_selection="middle", initial_shape_bank_dir=job.get("initial_shape_bank_dir"))
-    env, policy = POLICY_FACTORIES[job["policy"]](config, job.get("model"))
+    env, policy = POLICY_FACTORIES[job["policy"]](config, job.get("rule_mode") if job["policy"] == "rule_v2" else job.get("model"))
     base = getattr(env, "base_env", env)
     writers = []
     try:
         mujoco.mj_saveModel(base.model, str(episode_dir / "model.mjb"), None)
         observation, initial = env.reset(seed=seed)
-        if job["policy"] == "scripted":
+        if job["policy"] in ("scripted", "rule_v2"):
             policy.reset()
         for camera in ("opst", "wrist"):
             writer = cv2.VideoWriter(str(episode_dir / f"{camera}.mp4"),
@@ -111,7 +121,9 @@ def _collect_one(job):
         while not (terminated or truncated):
             if job["policy"] == "scripted" and policy.finished:
                 break
-            if job["policy"] == "scripted":
+            if job["policy"] == "rule_v2":
+                action = policy.action()
+            elif job["policy"] == "scripted":
                 action = policy.action() if base.policy_ready else base.ready_ctrl.copy()
             else:
                 action = (policy.predict(observation, deterministic=True)[0] if base.policy_ready
@@ -141,7 +153,8 @@ def _collect_one(job):
                 getattr(policy, "filtered_target", np.full(3, np.nan))).copy())
             locked = getattr(policy, "locked_segment_index", None)
             fields["locked_segment_indices"].append(-1 if locked is None else locked)
-            observation, reward, terminated, truncated, info = env.step(action)
+            observation, reward, terminated, truncated, info = (base.step(action, ik_command=policy.ik_command)
+                if job["policy"] == "rule_v2" else env.step(action))
             fields["transition_end_times"].append(float(base.data.time))
             fields["requested_actions"].append(base._last_requested_action.copy())
             fields["applied_actions"].append(base._last_applied_action.copy())
@@ -161,6 +174,7 @@ def _collect_one(job):
         np.savez_compressed(episode_dir / f"episode_{seed}.npz", **arrays)
         result = {"scenario": scene.name, "seed": seed, "policy": job["policy"],
                   "robot": job["robot"], "model_sha256": model_sha256,
+                  "rule_mode": job.get("rule_mode") if job["policy"] == "rule_v2" else None,
                   "compiled_model_sha256": _sha256_file(episode_dir / "model.mjb"),
                   "source_commit": os.environ.get("BENCHMARK_SOURCE_COMMIT"),
                   "source_dirty": (os.environ.get("BENCHMARK_SOURCE_DIRTY", "").lower() in ("1", "true")),
@@ -186,6 +200,7 @@ def _collect_one(job):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", choices=tuple(POLICY_FACTORIES), required=True)
+    parser.add_argument("--rule-mode", choices=("mid_immediate", "geom_immediate", "geom_timing"), default="geom_timing")
     parser.add_argument("--model", type=Path)
     parser.add_argument("--scenario", choices=list_scenario_names(), required=True)
     parser.add_argument("--robot", choices=("nero", "panda"), default="nero")
@@ -202,7 +217,7 @@ def main():
         parser.error("a valid --model is required for PPO")
     args.output.mkdir(parents=True, exist_ok=True)
     jobs = [dict(scenario=args.scenario, seed=args.seed + i, robot=args.robot,
-                 policy=args.policy, model=args.model, output=args.output,
+                 policy=args.policy, model=args.model, rule_mode=args.rule_mode, output=args.output,
                  initial_shape_bank_dir=args.initial_shape_bank_dir)
             for i in range(args.max_attempts)]
     rows = []

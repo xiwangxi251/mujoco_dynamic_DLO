@@ -621,6 +621,16 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         env = CableGraspEnv(replace(config, dynamicvla_cameras_enabled=True))
         base_env = env
         policy = RemotePolicy(env, method, job)
+    elif method == "rule_v2":
+        from ..rl.environment import make_rl_env
+        from ..policies.rule_v2 import RuleV2Policy
+        if int(job.get("decision_delay_steps", 0)):
+            raise ValueError("rule_v2 does not support decision delay")
+        env = make_rl_env(env_config=config, action_mode="task_space_vertical_down",
+                          control_pipeline="enhanced7_continuous_v1",
+                          table_finger_collision_filter_enabled=False)
+        base_env = env.base_env
+        policy = RuleV2Policy(env, job.get("rule_mode", "geom_timing"))
     elif method == "ppo":
         from ..rl.environment import make_rl_env
         from ..rl.evaluate import checkpoint_action_mode, evaluation_rl_config
@@ -721,7 +731,10 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                     action = (delayed if delayed is not None else
                               np.zeros(env.action_space.shape, dtype=np.float32)
                               if method == "ppo" else base_env.ready_ctrl.copy())
-            if pose_policy:
+            if method == "rule_v2":
+                observation, reward, terminated, truncated, info = base_env.step(
+                    action, ik_command=policy.ik_command)
+            elif pose_policy:
                 observation, reward, terminated, truncated, info = env.step(
                     action, ik_command=policy.adapter.ik_command)
             else:
@@ -738,6 +751,9 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                 phase = getattr(policy, "phase", None)
                 recorder.record_step(action, reward, terminated, truncated, info,
                     extras={"controller_phase": str(getattr(phase, "name", phase) or "unavailable"),
+                            "rule_raw_action": (policy.raw_action.copy() if method == "rule_v2" else np.full(5, np.nan)),
+                            "rule_target_changes": (policy.changes if method == "rule_v2" else -1),
+                            "confirmed_grasp_mask": np.asarray([int(i in base_env.confirmed_grasp_body_ids()) for i in base_env.cable_ids]),
                             "target_body_id": -1 if decision_target_body is None else decision_target_body,
                             "target_position": decision_target_position,
                             "policy_filtered_target": policy_target,
@@ -937,9 +953,10 @@ def parse_args() -> argparse.Namespace:
     add_controller_arguments(parser)
     parser.add_argument(
         "--methods", nargs="+",
-        choices=("scripted", "ppo", "diffusion_policy", "lowdim_diffusion_policy", "dynamicvla", "pi05"),
+        choices=("scripted", "rule_v2", "ppo", "diffusion_policy", "lowdim_diffusion_policy", "dynamicvla", "pi05"),
         default=("scripted",)
     )
+    parser.add_argument("--rule-mode", choices=("mid_immediate", "geom_immediate", "geom_timing"), default="geom_timing")
     parser.add_argument("--ppo-model", type=Path)
     parser.add_argument("--diffusion-policy-model", type=Path)
     parser.add_argument("--lowdim-diffusion-policy-model", type=Path)
@@ -1168,6 +1185,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             per_scenario.append([
                 {
                     "method": method,
+                    "rule_mode": getattr(args, "rule_mode", "geom_timing"),
                     "lowdim_diffusion_policy_model": getattr(args, "lowdim_diffusion_policy_model", None),
                     "policy_host": getattr(args, "policy_host", "127.0.0.1"),
                     "policy_port": getattr(args, "policy_port", 8000),

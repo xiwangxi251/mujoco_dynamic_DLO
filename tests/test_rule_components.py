@@ -3,6 +3,10 @@ import pytest
 
 from panda_cable_grasp.policies.rule_geometry import clearance, select_target
 from panda_cable_grasp.policies.rule_timing import RuleTiming
+from panda_cable_grasp.policies.base import BasePolicy
+from panda_cable_grasp.policies.rule_v2 import RuleV2Policy
+from panda_cable_grasp.policies.rule_executor import GraspExecutor
+from types import SimpleNamespace
 
 
 def line():
@@ -45,3 +49,30 @@ def test_gate_times_out_after_workspace_entry():
     assert gate.evaluate(2., 0, True) == (None, None)
     assert gate.evaluate(3.99, 0, False) == (None, None)
     assert gate.evaluate(4., 0, False)[0] == 'rule_deadline'
+
+
+def test_executor_time_limits_are_in_seconds():
+    for dt in (.02, .04):
+        xyz = line()
+        data = SimpleNamespace(xpos=xyz, geom_xpos=np.zeros((1, 3)),
+                               xmat=np.tile(np.eye(3).ravel(), (20, 1)))
+        model = SimpleNamespace(opt=SimpleNamespace(timestep=.002), geom_size=np.zeros((1, 3)))
+        base = SimpleNamespace(config=SimpleNamespace(frame_skip=round(dt/.002)),
+            table_geom_id=0, finger_aperture=.08, cable_ids=np.arange(20), hand_id=0,
+            gripper_closing_axis_local=np.array([0., 1., 0.]),
+            body_linear_velocity=lambda _: np.zeros(3), confirmed_grasp_body_ids=lambda: ())
+        env = SimpleNamespace(base_env=base, data=data, model=model,
+            _grasp_center_position=lambda: np.array([.5, 0., .11]),
+            rl_config=SimpleNamespace(translation_delta_scale=.036, yaw_delta_scale=.16))
+        executor = GraspExecutor(env)
+        executor.set_phase('DESCEND')
+        for _ in range(int((1.1 + 1e-9)/dt)):
+            executor.action(10)
+        assert executor.phase == 'DESCEND'
+        executor.action(10)
+        assert executor.phase == 'CLOSE'
+
+
+def test_rule_policy_satisfies_protocol():
+    assert all(hasattr(RuleV2Policy, key) for key in ('reset', 'action', 'policy_info', 'finished'))
+    assert getattr(BasePolicy, '_is_runtime_protocol', False)
