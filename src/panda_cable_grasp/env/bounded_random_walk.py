@@ -17,8 +17,8 @@ class RandomWalkParameters:
     tau_v: float = .22
     tau_lp_v: float = .04
     v_max: float = .72
-    sigma_omega: float = 1.85
-    tau_omega: float = .24
+    sigma_omega: float = 2.20
+    tau_omega: float = .20
     tau_lp_omega: float = .05
     omega_max: float = 3.0
 
