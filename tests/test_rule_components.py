@@ -74,5 +74,24 @@ def test_executor_time_limits_are_in_seconds():
 
 
 def test_rule_policy_satisfies_protocol():
-    assert all(hasattr(RuleV2Policy, key) for key in ('reset', 'action', 'policy_info', 'finished'))
-    assert getattr(BasePolicy, '_is_runtime_protocol', False)
+    xyz = line()
+    base = SimpleNamespace(cable_ids=np.arange(20), config=SimpleNamespace(frame_skip=20),
+        table_geom_id=0, finger_aperture=.08, policy_ready=False,
+        ready_ctrl=np.arange(8, dtype=float))
+    data = SimpleNamespace(time=0., xpos=xyz, geom_xpos=np.zeros((1, 3)))
+    base.data = data
+    model = SimpleNamespace(opt=SimpleNamespace(timestep=.002), geom_size=np.zeros((1, 3)))
+    env = SimpleNamespace(base_env=base, data=data, model=model, _action_workspace=object())
+    policy = RuleV2Policy(env)
+    assert isinstance(policy, BasePolicy)
+    np.testing.assert_array_equal(policy.action(), base.ready_ctrl)
+    assert policy.phase == 'READY'
+    assert policy.ik_command is None
+
+
+def test_gate_prioritizes_passing_rule_on_deadline():
+    gate = RuleTiming()
+    gate.evaluate(0., 10, True)
+    gate.observe(1.88, line())
+    gate.observe(2., line())
+    assert gate.evaluate(2., 10, True)[0] == 'rule'
