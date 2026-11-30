@@ -11,6 +11,11 @@ from ..env.control import IKSolveError
 MODES = ('mid_immediate', 'geom_immediate', 'geom_timing')
 
 
+def _unchanged_success(qualification):
+    """Enable per-strand contact tracking without altering task success."""
+    return qualification
+
+
 class RuleV2Policy:
     def __init__(self, env, mode='geom_timing'):
         if mode not in MODES:
@@ -19,6 +24,13 @@ class RuleV2Policy:
             raise ValueError('rule_v2 requires the PPO action workspace')
         self.env = env
         self.base = env.base_env
+        if getattr(self.base, 'task_success_filter', None) is not None:
+            raise ValueError('rule_v2 requires the unmodified public success criterion')
+        # The base environment updates independent strand contacts at each
+        # physics substep when a task filter is installed. The identity filter
+        # retains the public success predicate exactly while making the actual
+        # confirmed strands available to the controller and recorder.
+        self.base.task_success_filter = _unchanged_success
         self.mode = mode
         self.reset()
 

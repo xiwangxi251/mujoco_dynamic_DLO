@@ -84,6 +84,8 @@ def test_rule_policy_satisfies_protocol():
     env = SimpleNamespace(base_env=base, data=data, model=model, _action_workspace=object())
     policy = RuleV2Policy(env)
     assert isinstance(policy, BasePolicy)
+    assert base.task_success_filter(True) is True
+    assert base.task_success_filter(False) is False
     np.testing.assert_array_equal(policy.action(), base.ready_ctrl)
     assert policy.phase == 'READY'
     assert policy.ik_command is None
