@@ -35,15 +35,10 @@ from ..evaluation.benchmark import base_row, git_text, sha256_file, summarize, w
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
 from ..evaluation.recording import EpisodeRecorder
 from ..paths import output_path
-from ..scenarios.registry import ScenarioConfig, get_scenario, list_scenario_names
+from ..scenarios.registry import CORE_SCENARIO_NAMES, ScenarioConfig, get_scenario, list_scenario_names
 
 
-CORE_SCENARIOS = (
-    "id_static",
-    "id_rigid_l1_nominal",
-    "id_shape_nominal_current",
-    "id_combined_l1_nominal",
-)
+CORE_SCENARIOS = CORE_SCENARIO_NAMES
 DEFAULT_INSTRUCTION = "Grasp and lift the blue cable."
 
 
@@ -53,7 +48,7 @@ def _env_config(
     seed: int,
     episode_seconds: float,
     robot: str,
-    controller_profile: str = "legacy",
+    controller_profile: str = "enhanced7_continuous_v1",
     table_execution_guard_enabled: bool = False,
     control_pipeline: str | None = None,
     control_pipeline_overrides: dict | None = None,
@@ -164,7 +159,7 @@ def _run_episode(
         seed=seed,
         episode_seconds=args.episode_seconds,
         robot=args.robot,
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
     ))
@@ -309,7 +304,7 @@ def run(args: argparse.Namespace) -> Path:
             seed=args.seed,
             episode_seconds=args.episode_seconds,
             robot=args.robot,
-            controller_profile=getattr(args, "controller_profile", "legacy"),
+            controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
             **env_pipeline_kwargs(args),
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         ))
@@ -345,7 +340,7 @@ def run(args: argparse.Namespace) -> Path:
     summary = summarize(rows)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
-        "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         "control_pipeline_configs": pipeline_contracts,
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",

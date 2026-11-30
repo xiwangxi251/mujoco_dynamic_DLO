@@ -23,7 +23,7 @@ def fail_solver(*args, **kwargs):
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
 def test_failure_continues_physics_normal_reward_and_records_recovery(robot):
     env = VerticalDownRLCableGraspEnv(robot=robot, control_pipeline='enhanced7_continuous_v1',
-        scenario_names=('dev_static_x075_v1',))
+        scenario_names=('cable_two_wave_deformation_v1',))
     try:
         env.reset(seed=17)
         base = env.base_env
@@ -57,7 +57,7 @@ def test_failure_continues_physics_normal_reward_and_records_recovery(robot):
 def test_feasible_unconverged_command_executes_and_is_logged():
     from types import SimpleNamespace
     env = VerticalDownRLCableGraspEnv(robot='nero', control_pipeline='enhanced7_continuous_v1',
-        scenario_names=('dev_static_x075_v1',))
+        scenario_names=('cable_two_wave_deformation_v1',))
     try:
         env.reset(seed=17)
         env.base_env.data.time = 1.
@@ -74,7 +74,7 @@ def test_feasible_unconverged_command_executes_and_is_logged():
 
 def test_unrelated_runtime_error_is_not_hidden():
     env = VerticalDownRLCableGraspEnv(robot='nero', control_pipeline='enhanced7_continuous_v1',
-        scenario_names=('dev_static_x075_v1',))
+        scenario_names=('cable_two_wave_deformation_v1',))
     try:
         env.reset(seed=17)
         env.base_env.data.time = 1.
@@ -89,7 +89,7 @@ def test_unrelated_runtime_error_is_not_hidden():
 class FailOnceEnv(VerticalDownRLCableGraspEnv):
     def __init__(self):
         super().__init__(robot='nero', control_pipeline='enhanced7_continuous_v1',
-            scenario_names=('dev_static_x075_v1',), episode_seconds=1.12)
+            scenario_names=('cable_two_wave_deformation_v1',), episode_seconds=1.12)
         self.inject_once = True
 
     def reset(self, **kwargs):

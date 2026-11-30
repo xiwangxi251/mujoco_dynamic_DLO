@@ -16,7 +16,7 @@ import mujoco
 import numpy as np
 
 from ..env.environment import CableGraspEnv
-from ..env.control import ENHANCED6_BOUNDED_DLS_V1, absolute_pose_twist, solve_bounded_full6
+from ..env.control import ENHANCED7_CONTINUOUS_V1, absolute_pose_twist, solve_bounded_full6
 from ..env.kinematics import point_jacobian, quat_error, rotation_to_quat
 
 
@@ -267,7 +267,7 @@ class DynamicVLATaskSpaceAdapter:
                 np.asarray(self.env.config.arm_joint_velocity_limits, dtype=float),
                 self.env.model.jnt_range[self.env.arm_joint_ids, 0],
                 self.env.model.jnt_range[self.env.arm_joint_ids, 1],
-                ENHANCED6_BOUNDED_DLS_V1,
+                ENHANCED7_CONTINUOUS_V1,
             )
             self.last_joint_action[:7] = target
             self.last_joint_action[self.env.gripper_actuator_id] = self._gripper_ctrl

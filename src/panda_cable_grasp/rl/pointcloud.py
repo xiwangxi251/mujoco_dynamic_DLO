@@ -14,7 +14,7 @@ import torch
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from torch import nn
 
-from ..perception.rendering import GripperVisibilityToggle
+from .gripper_visibility import GripperVisibilityToggle
 
 
 @dataclass(frozen=True)

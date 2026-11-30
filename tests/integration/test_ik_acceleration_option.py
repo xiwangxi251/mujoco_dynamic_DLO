@@ -16,12 +16,12 @@ def saved_config(tmp_path, value):
     checkpoint = tmp_path/'model.zip'
     with zipfile.ZipFile(checkpoint, 'w') as z:
         z.writestr('data', json.dumps({'rl_interface_version': 'baseline_v6_task_space_vertical_down'}))
-    values = {'ordinary_reward_profile': 'legacy', 'arm_acceleration_limits_enabled': True}
+    values = {'ordinary_reward_profile': "session_height_v1", 'arm_acceleration_limits_enabled': True}
     if value != 'missing':
         values[FIELD] = value
     config = dict(robot='nero', action_mode='task_space_vertical_down',
         rl_interface_version='baseline_v6_task_space_vertical_down',
-        controller_profile='enhanced6_bounded_dls_v1', table_execution_guard_enabled=True,
+        controller_profile='enhanced7_continuous_v1', table_execution_guard_enabled=True,
         table_finger_collision_filter_enabled=False, rl_config=values,
         eval_freq=0, eval_workers=0, ordinary_family_curriculum=False,
         rollout_ability_curriculum=False)
@@ -69,8 +69,8 @@ def test_fresh_cli_explicit_switch(monkeypatch, enabled):
 
 def test_explicit_disable_uses_original_post_ik_acceleration_path():
     env = VerticalDownRLCableGraspEnv(robot='nero',
-        controller_profile='enhanced6_bounded_dls_v1',
-        scenario_names=('dev_static_x075_v1',),
+        controller_profile='enhanced7_continuous_v1',
+        scenario_names=('cable_two_wave_deformation_v1',),
         rl_config=RLConfig(arm_acceleration_limits_enabled=True,
                            ik_acceleration_constraints_enabled=False))
     try:
@@ -89,10 +89,10 @@ def test_explicit_disable_uses_original_post_ik_acceleration_path():
 
 
 @pytest.mark.parametrize('profile,acceleration,velocity', [
-    ('legacy', True, True), ('enhanced6_bounded_dls_v1', False, True),
-    ('enhanced6_bounded_dls_v1', True, False)])
+    ('enhanced7_continuous_v1', False, True),
+    ('enhanced7_continuous_v1', True, False)])
 def test_unsupported_execution_combination_rejected(profile, acceleration, velocity):
-    with pytest.raises(ValueError, match='require enhanced6'):
+    with pytest.raises(ValueError, match='require enhanced7'):
         VerticalDownRLCableGraspEnv(robot='nero', controller_profile=profile,
             rl_config=RLConfig(arm_acceleration_limits_enabled=acceleration,
                               arm_velocity_limits_enabled=velocity,
@@ -123,10 +123,10 @@ def test_saved_soft_mode_and_weight_restore_with_cli_override(tmp_path, monkeypa
 def test_fresh_soft_ik_reaches_real_execution_without_fourth_step_reshaping(monkeypatch, robot):
     monkeypatch.setattr(sys, 'argv', ['train', '--robot', robot,
         '--arm-acceleration-limits', '--ik-acceleration-constraints',
-        '--training-scenarios', 'id_static', '--curriculum-stage-steps', '0',
+        '--training-scenarios', 'cable_two_wave_deformation_v1', '--curriculum-stage-steps', '0',
         '--episode-seconds', '.12'])
     args = train.parse_args()
-    env = train.make_configured_env(args, seed=17, scenario_names=('id_static',))
+    env = train.make_configured_env(args, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     try:
         env.reset(seed=17)
         assert env.rl_config.ik_acceleration_constraints_enabled

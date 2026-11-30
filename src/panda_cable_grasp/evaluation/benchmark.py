@@ -1,4 +1,4 @@
-"""在冻结场景和相同 seed 上统一评估 scripted、expert 与 PPO。"""
+"""在冻结场景和相同 seed 上统一评估 scripted 与 PPO。"""
 
 from __future__ import annotations
 from ..env.recovery import RecoverySummary, recovery_fields
@@ -92,26 +92,16 @@ def _git_text(*args: str) -> str | None:
     return result.stdout.strip()
 
 
-def _legacy_config(seed: int, disturbance: float, seconds: float) -> EnvConfig:
-    return EnvConfig(
-        seed=seed,
-        disturbance_strength=disturbance,
-        episode_seconds=seconds,
-    )
-
-
 def _scenario_config(
     scenario: ScenarioConfig | None,
     *,
     seed: int,
-    disturbance: float,
+
     seconds: float,
     robot: str = "panda",
 ) -> EnvConfig:
     if scenario is None:
-        return replace(
-            _legacy_config(seed, disturbance, seconds), robot=robot,
-        )
+        return EnvConfig(robot=robot, seed=seed, episode_seconds=seconds)
     # OOD range scenarios are realized independently per paired episode.  The
     # scenario identity remains stable while concrete physical values are
     # sampled deterministically from the episode seed.
@@ -239,8 +229,8 @@ def _base_row(
     ever_candidate = bool(info.get("ever_bilateral_candidate", False))
     ever_confirmed = bool(info.get("ever_confirmed_grasp", False))
     first_breaks = confirmed_break_times(break_history)
-    scenario_name = initial_info.get("scenario_name", "legacy_shape_current")
-    scenario_id = initial_info.get("scenario_id") or "legacy-shape-current"
+    scenario_name = initial_info.get("scenario_name", "cable_two_wave_deformation_v1")
+    scenario_id = initial_info.get("scenario_id") or "cable_two_wave_deformation_v1"
     row = {
         "method": method,
         **recovery_fields(info),
@@ -248,27 +238,14 @@ def _base_row(
         "scenario_episode_id": f"{scenario_id}:seed-{seed}",
         "scenario_name": scenario_name,
         "scenario_id": scenario_id,
-        "scenario_split": initial_info.get("scenario_split", "legacy"),
+        "scenario_split": initial_info.get("scenario_split", "id"),
         "motion_type": initial_info.get("motion_mode", "shape"),
         "motion_profile_version": initial_info.get(
-            "motion_profile_version", "legacy_v1"
+            "motion_profile_version", "converged_v1"
         ),
         "motion_regularity": initial_info.get(
             "motion_regularity", "quasiperiodic"
         ),
-        "amplitude_level": (
-            None if scenario is None else scenario.amplitude_level.value
-        ),
-        "frequency_level": (
-            None if scenario is None else scenario.frequency_level.value
-        ),
-        "disturbance_strength": float(
-            initial_info.get("disturbance_strength", 1.5)
-        ),
-        "motion_frequency_scale": float(
-            initial_info.get("motion_frequency_scale", 1.0)
-        ),
-        "shape_motion_scale": float(initial_info.get("shape_motion_scale", 1.0)),
         "motion_profile_hash": initial_info.get("motion_profile_hash"),
         "rigid_motion_duration": initial_info.get("rigid_motion_duration"),
         "rigid_motion_exit_y": initial_info.get("rigid_motion_exit_y"),
@@ -337,18 +314,6 @@ def _base_row(
         "low_level_velocity_guard_fraction": float(initial_info.get(
             "low_level_velocity_guard_fraction", np.nan
         )),
-        "cable_length_ood": bool(scenario and scenario.cable_length_ood),
-        "cable_material_profile": (
-            "nominal" if scenario is None else scenario.cable_material_profile
-        ),
-        "cable_material_ood": bool(scenario and scenario.cable_material_ood),
-        "ood_factor": None if scenario is None else scenario.ood_factor,
-        "ood_level": None if scenario is None else scenario.ood_level,
-        "ood_factor_level": (
-            None
-            if scenario is None or scenario.ood_factor is None
-            else f"{scenario.ood_factor}_{scenario.ood_level}"
-        ),
         "requested_seed": seed,
         "actual_episode_seed": actual_seed,
         "base_scene_fingerprint": base_scene_fingerprint(initial_info),
@@ -454,12 +419,12 @@ def _base_row(
 def _run_scripted(
     seeds: list[int],
     scenario: ScenarioConfig | None,
-    disturbance: float,
+
     episode_seconds: float,
     robot: str = "panda",
 ) -> list[dict[str, Any]]:
     config = _scenario_config(
-        scenario, seed=seeds[0], disturbance=disturbance, seconds=episode_seconds,
+        scenario, seed=seeds[0], seconds=episode_seconds,
         robot=robot,
     )
     config = _config_for_method(config, "scripted")
@@ -513,14 +478,14 @@ def _run_scripted_episode(
     episode: int,
     seed: int,
     scenario: ScenarioConfig | None,
-    disturbance: float,
+
     episode_seconds: float,
     robot: str = "panda",
 ) -> dict[str, Any]:
     """Run one isolated scripted episode for parallel matrix evaluation."""
 
     row = _run_scripted(
-        [seed], scenario, disturbance, episode_seconds, robot,
+        [seed], scenario, episode_seconds, robot,
     )[0]
     row["episode"] = episode
     return row
@@ -529,7 +494,7 @@ def _run_scripted_episode(
 def _run_ppo(
     seeds: list[int],
     scenario: ScenarioConfig | None,
-    disturbance: float,
+
     episode_seconds: float,
     model_path: Path,
     device: str,
@@ -539,7 +504,7 @@ def _run_ppo(
     from ..rl.environment import RLCableGraspEnv
 
     config = _scenario_config(
-        scenario, seed=seeds[0], disturbance=disturbance, seconds=episode_seconds,
+        scenario, seed=seeds[0], seconds=episode_seconds,
         robot=robot,
     )
     env = RLCableGraspEnv(env_config=config)
@@ -614,14 +579,14 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
     config = _scenario_config(
         scenario,
         seed=seed,
-        disturbance=float(job["disturbance"]),
+
         seconds=float(job["episode_seconds"]),
         robot=str(job.get("robot", "panda")),
     )
-    config.replay_bank_dir = job.get("replay_bank_dir")
-    config.replay_seed_fallback = job.get("replay_seed_fallback", "resample")
+    config.initial_shape_bank_dir = job.get("initial_shape_bank_dir")
+    config.initial_shape_seed_fallback = job.get("initial_shape_seed_fallback", "resample")
     from ..env.control import configure_profile
-    config = configure_profile(config, job.get("controller_profile", "legacy"))
+    config = configure_profile(config, job.get("controller_profile", "enhanced7_continuous_v1"))
     config.table_execution_guard_enabled = bool(job.get("table_execution_guard", False))
     from ..env.control_pipeline import configure_env_from_args
     from argparse import Namespace
@@ -659,18 +624,6 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
             policy = DynamicCableGraspPolicy(
                 env,
                 _scripted_policy_config(job),
-            )
-        elif method == "expert":
-            from ..expert.formula_intercept_policy import (
-                FormulaInterceptConfig,
-                FormulaInterceptExpert,
-            )
-
-            policy = FormulaInterceptExpert(
-                env,
-                FormulaInterceptConfig(
-                    strict_vertical_gripper=bool(job["strict_vertical_gripper"])
-                ),
             )
         else:  # Defensive: argparse normally prevents this path.
             raise ValueError(f"unsupported evaluation method: {method}")
@@ -878,10 +831,10 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
             # ``by_ood_factor`` deliberately pools low/high samples, e.g.
             # amplitude total success rate across both amplitude ranges.
             "by_ood_factor": (
-                _group(ood_rows, "ood_factor") if ood_rows else {}
+                _group(ood_rows, "ood_factor") if ood_rows and "ood_factor" in ood_rows[0] else {}
             ),
             "by_ood_factor_level": (
-                _group(ood_rows, "ood_factor_level") if ood_rows else {}
+                _group(ood_rows, "ood_factor_level") if ood_rows and "ood_factor_level" in ood_rows[0] else {}
             ),
         }
     return result
@@ -908,7 +861,7 @@ def parse_args() -> argparse.Namespace:
     add_controller_arguments(parser)
     parser.add_argument(
         "--methods", nargs="+",
-        choices=("scripted", "expert", "ppo", "diffusion_policy"),
+        choices=("scripted", "ppo", "diffusion_policy"),
         default=("scripted",)
     )
     parser.add_argument("--ppo-model", type=Path)
@@ -918,7 +871,6 @@ def parse_args() -> argparse.Namespace:
         help="paired repeats per scenario",
     )
     parser.add_argument("--seed", type=int, help="first episode seed (default: first seed of the selected protocol)")
-    parser.add_argument("--disturbance", type=float, default=1.5)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)),
         help="robot model used by the MuJoCo environment",
@@ -932,7 +884,8 @@ def parse_args() -> argparse.Namespace:
     selection.add_argument("--suite", choices=SCENARIO_SUITE_NAMES)
     selection.add_argument("--scene-family", choices=tuple(ACTIVE_SCENARIO_FAMILIES),
                            help=f"registered scene family, including {CABLE_MOTION_FAMILY_LABEL}")
-    parser.add_argument("--replay-bank-dir", type=Path, help="directory containing paired shape and trajectory banks")
+    parser.add_argument("--initial-shape-bank-dir", type=Path, help="directory containing initial shape banks")
+    parser.add_argument("--initial-shape-seed-fallback", choices=("error", "resample"))
     parser.add_argument("--episode-seconds", type=float, default=15.0)
     parser.add_argument(
         "--prediction-horizon", type=float, default=None,
@@ -1024,8 +977,6 @@ def parse_args() -> argparse.Namespace:
     )
     if not positive:
         parser.error("episode, duration, FPS, and worker counts must be positive")
-    if args.disturbance < 0.0 or not math.isfinite(args.disturbance):
-        parser.error("--disturbance must be finite and non-negative")
     for name in ("prediction_horizon", "approach_prediction_horizon"):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value < 0.0):
@@ -1056,9 +1007,11 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     scenarios = _select_scenarios(args)
     family = getattr(args, "scene_family", None)
     robot = getattr(args, "robot", None) or ("nero" if family == CABLE_MOTION_FAMILY else "panda")
-    bank_dir = getattr(args, "replay_bank_dir", None)
+    bank_dir = getattr(args, "initial_shape_bank_dir", None)
     bank_dir = None if bank_dir is None else str(Path(bank_dir).resolve())
-    bank_seed_fallback = "error" if family == CABLE_MOTION_FAMILY else "resample"
+    bank_seed_fallback = getattr(args, "initial_shape_seed_fallback", None)
+    if bank_seed_fallback is None:
+        bank_seed_fallback = "error" if family == CABLE_MOTION_FAMILY else "resample"
     seeds = [args.seed + index for index in range(args.episodes)]
     strict_vertical_gripper = bool(
         getattr(args, "strict_vertical_gripper", False)
@@ -1079,14 +1032,14 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     model_paths: dict[str, str] = {}
     for scenario in scenarios:
         config = _recordable_config(_scenario_config(
-            scenario, seed=args.seed, disturbance=args.disturbance,
+            scenario, seed=args.seed,
             seconds=args.episode_seconds,
             robot=robot,
         ), args.recording or "diffusion_policy" in args.methods)
-        config.replay_bank_dir = bank_dir
-        config.replay_seed_fallback = bank_seed_fallback
+        config.initial_shape_bank_dir = bank_dir
+        config.initial_shape_seed_fallback = bank_seed_fallback
         from ..env.control import configure_profile
-        config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
+        config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
         config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
         from ..env.control_pipeline import configure_env_from_args
         configure_env_from_args(config, args)
@@ -1112,7 +1065,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         per_scenario: list[list[dict[str, Any]]] = []
         for scenario in scenario_batch:
             config = _scenario_config(
-                scenario, seed=args.seed, disturbance=args.disturbance,
+                scenario, seed=args.seed,
                 seconds=args.episode_seconds,
                 robot=robot,
             )
@@ -1123,7 +1076,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                     "episode": episode,
                     "seed": seed,
                     "scenario": scenario,
-                    "disturbance": args.disturbance,
+
                     "episode_seconds": args.episode_seconds,
                     "ppo_model": args.ppo_model,
                     "diffusion_policy_model": diffusion_policy_model,
@@ -1149,9 +1102,9 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                     "output_dir": output_dir,
                     "compiled_model": model_path,
                     "robot": robot,
-                    "replay_bank_dir": bank_dir,
-                    "replay_seed_fallback": bank_seed_fallback,
-                    "controller_profile": getattr(args, "controller_profile", "legacy"),
+                    "initial_shape_bank_dir": bank_dir,
+                    "initial_shape_seed_fallback": bank_seed_fallback,
+                    "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
                     **pipeline_job_kwargs(args),
                     "table_execution_guard": getattr(args, "table_execution_guard", False),
                 }
@@ -1220,7 +1173,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         scripted_policy_manifest.tangent_yaw_control_mode = (
             "weighted"
             if getattr(args, "robot", "panda") == "nero"
-            and getattr(args, "controller_profile", "legacy")
+            and getattr(args, "controller_profile", "enhanced7_continuous_v1")
             in FULL6_CONTROLLER_PROFILES
             else "full6"
         )
@@ -1241,7 +1194,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
            if family == CABLE_MOTION_FAMILY else {}),
         "scenarios": [
             (
-                {"name": "legacy_shape_current", "legacy": True}
+                get_scenario("cable_two_wave_deformation_v1").asdict()
                 if scenario is None else scenario.asdict()
             )
             for scenario in scenarios
@@ -1269,7 +1222,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             else str(diffusion_policy_model.resolve())
         ),
         "diffusion_policy_model_sha256": _sha256(diffusion_policy_model),
-        "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **pipeline_job_kwargs(args),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "robot": getattr(args, "robot", "panda"),
@@ -1328,11 +1281,6 @@ def run_benchmark(args: argparse.Namespace) -> Path:
     if "ppo" in args.methods:
         from ..rl.environment import RLConfig
         manifest["configs"]["rl"] = asdict(RLConfig())
-    if "expert" in args.methods:
-        from ..expert.formula_intercept_policy import FormulaInterceptConfig
-        manifest["configs"]["expert"] = asdict(FormulaInterceptConfig(
-            strict_vertical_gripper=strict_vertical_gripper
-        ))
     if "diffusion_policy" in args.methods:
         from ..diffusion_policy.config import DiffusionPolicyConfig
         manifest["configs"]["diffusion_policy"] = asdict(DiffusionPolicyConfig())

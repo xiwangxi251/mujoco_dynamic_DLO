@@ -16,7 +16,7 @@ from panda_cable_grasp.rl.target_node import warm_start_policy
 class ShapeEnv(gym.Env):
     action_space = gym.spaces.Box(-1., 1., (5,), dtype=np.float32)
     action_mode = 'task_space_vertical_down'
-    rl_config = RLConfig(target_node_task=True)
+    rl_config = RLConfig(target_node_task=True, lift_only_mode_enabled=True)
 
     def __init__(self, dimensions):
         self.observation_space = gym.spaces.Box(-10., 10., (dimensions,), dtype=np.float32)

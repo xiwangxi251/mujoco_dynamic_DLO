@@ -58,10 +58,10 @@ class ContactBoundaryReward:
             contact = base.data.contact[contact_id]
             g1, g2 = int(contact.geom1), int(contact.geom2)
             gripper_cable = (
-                g1 in base.replay_gripper_geom_ids
+                g1 in base.gripper_contact_geom_ids
                 and int(base.model.geom_bodyid[g2]) in base.cable_set
             ) or (
-                g2 in base.replay_gripper_geom_ids
+                g2 in base.gripper_contact_geom_ids
                 and int(base.model.geom_bodyid[g1]) in base.cable_set
             )
             if gripper_cable and contact.efc_address >= 0:

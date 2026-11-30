@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import mujoco
 
-from panda_cable_grasp.rl.environment import VerticalDownRLCableGraspEnv
+from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspEnv
 from panda_cable_grasp.env.recovery import RecoveryLog
 from panda_cable_grasp.evaluation.control_recovery import RecoveryReportWriter, write_recovery_page
 
@@ -14,7 +14,7 @@ from panda_cable_grasp.evaluation.control_recovery import RecoveryReportWriter, 
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
 def test_conflict_after_partial_step_keeps_time_history_and_episode(robot):
     env = VerticalDownRLCableGraspEnv(robot=robot, control_pipeline='enhanced7_continuous_v1',
-                                     scenario_names=('dev_static_x075_v1',))
+                                     scenario_names=('cable_static_v1',))
     try:
         env.reset(seed=17)
         base = env.base_env
@@ -77,8 +77,14 @@ def test_csv_summary_resume_and_page_keep_recovery_distinct(tmp_path):
 
 
 def test_invalid_ik_history_is_repaired_once_then_normal_solver_can_continue():
-    env = VerticalDownRLCableGraspEnv(robot='nero', control_pipeline='enhanced7_continuous_v1',
-                                     scenario_names=('dev_static_x075_v1',))
+    env = VerticalDownRLCableGraspEnv(
+        robot='nero', control_pipeline='enhanced7_continuous_v1',
+        scenario_names=('cable_static_v1',),
+        rl_config=RLConfig(
+            arm_acceleration_limits_enabled=True,
+            ik_acceleration_constraints_enabled=True,
+        ),
+    )
     try:
         env.reset(seed=17)
         env.data.time = 1.
@@ -114,7 +120,7 @@ class EvaluationRecoveryEnv(VerticalDownRLCableGraspEnv):
 class RecoveryWorkerEnv(EvaluationRecoveryEnv):
     def __init__(self):
         super().__init__(robot='nero', control_pipeline='enhanced7_continuous_v1',
-                         scenario_names=('dev_static_x075_v1',), episode_seconds=1.12)
+                         scenario_names=('cable_static_v1',), episode_seconds=1.12)
 
 
 def test_real_ppo_callback_reports_worker_recovery_without_early_episode_end(tmp_path):
@@ -143,7 +149,7 @@ def test_real_ppo_callback_reports_worker_recovery_without_early_episode_end(tmp
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
 def test_real_joint_motion_brakes_while_recovery_keeps_integrating(robot):
     env = VerticalDownRLCableGraspEnv(robot=robot, control_pipeline='enhanced7_continuous_v1',
-                                     scenario_names=('dev_static_x075_v1',))
+                                     scenario_names=('cable_static_v1',))
     try:
         env.reset(seed=17)
         base = env.base_env
@@ -172,7 +178,7 @@ def test_train_and_video_evaluation_persist_complete_recovery_reports(tmp_path, 
     first = tmp_path/'train'
     monkeypatch.setattr(sys, 'argv', ['train', '--output', str(first), '--workers', '2',
         '--n-steps', '2', '--batch-size', '2', '--n-epochs', '1', '--timesteps', '8',
-        '--episode-seconds', '.04', '--training-scenarios', 'id_static',
+        '--episode-seconds', '.04', '--training-scenarios', 'cable_static_v1',
         '--curriculum-stage-steps', '0'])
     train.main()
     training = json.loads((first/'control_recovery_summary.json').read_text())
@@ -184,7 +190,7 @@ def test_train_and_video_evaluation_persist_complete_recovery_reports(tmp_path, 
     monkeypatch.setattr(evaluate, 'make_rl_env', evaluation_env)
     videos = tmp_path/'videos'
     monkeypatch.setattr(sys, 'argv', ['evaluate', '--model', str(first/'final_model.zip'),
-        '--headless', '--episodes', '2', '--episode-seconds', '1.08', '--scenario', 'id_static',
+        '--headless', '--episodes', '2', '--episode-seconds', '1.08', '--scenario', 'cable_static_v1',
         '--video-dir', str(videos), '--video-fps', '10'])
     evaluate.main()
     output = next(videos.iterdir())

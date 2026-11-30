@@ -65,14 +65,14 @@ def test_manifest_matches_episode_adapter_contract(tmp_path, monkeypatch, robot,
     monkeypatch.setattr(run_pi05, "_observation", lambda env, instruction: {})
     with patch("sys.argv", [
         "run_pi05", "--checkpoint", "test-only", "--robot", robot,
-        "--control-pipeline", pipeline, "--scenarios", "id_static",
+        "--control-pipeline", pipeline, "--scenarios", "cable_two_wave_deformation_v1",
         "--trials", "1", "--episode-seconds", ".04", "--max-steps", "1",
         "--output", str(tmp_path), "--run-name", "manifest-test",
     ]):
         args = run_pi05.parse_args()
     run_dir = run_pi05.run(args)
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-    contract = manifest["control_pipeline_configs"]["id_static"]
+    contract = manifest["control_pipeline_configs"]["cable_two_wave_deformation_v1"]
 
     assert len(snapshots) == 2  # Model export and the real episode constructor.
     assert contract == snapshots[0] == snapshots[1]
@@ -80,4 +80,4 @@ def test_manifest_matches_episode_adapter_contract(tmp_path, monkeypatch, robot,
     expected_adapter = json.loads(json.dumps(asdict(run_pi05.DynamicVLAAdapterConfig())))
     assert contract["layers"]["adapter"] == expected_adapter
     assert validate_snapshot(contract) == contract
-    assert (run_dir / "models" / "id_static.mjb").is_file()
+    assert (run_dir / "models" / "cable_two_wave_deformation_v1.mjb").is_file()

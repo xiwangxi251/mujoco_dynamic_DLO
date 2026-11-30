@@ -16,7 +16,7 @@ from panda_cable_grasp.rl.train import (
 class RLBaselineContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.env = RLCableGraspEnv(seed=17, episode_seconds=0.20,
-                                  rl_config=RLConfig(ordinary_reward_profile='legacy'))
+                                  rl_config=RLConfig(ordinary_reward_profile='session_height_v1'))
 
     def tearDown(self) -> None:
         self.env.close()
@@ -197,19 +197,6 @@ class RLBaselineContractTests(unittest.TestCase):
         self.assertAlmostEqual(perpendicular, 1.0)
         self.assertAlmostEqual(parallel, 0.0)
 
-    def test_pinch_disables_reach_and_alignment_rewards(self) -> None:
-        self.env.reset(seed=25)
-        grasp_status = {
-            "pinch_confirmed": True,
-            "secured_grasp": False,
-            "grasp_lift_delta": 0.0,
-            "strict_success_hold": 0.0,
-        }
-        _, components = self.env._reward(
-            np.zeros(5), False, {"lifted_fraction": 0.0}, grasp_status
-        )
-        self.assertEqual(components["reward_reach_progress"], 0.0)
-        self.assertEqual(components["reward_alignment_progress"], 0.0)
 
     def test_lift_shaping_penalizes_downward_motion_and_cannot_be_farmed(self) -> None:
         self.env.reset(seed=31)
@@ -506,48 +493,6 @@ class RLBaselineContractTests(unittest.TestCase):
             self.env.rl_config.reward_lift_progress * 0.07,
         )
 
-    def test_height_band_disabled_restores_legacy_lift_reward(self) -> None:
-        legacy_env = RLCableGraspEnv(
-            seed=41,
-            episode_seconds=0.20,
-            rl_config=RLConfig(ordinary_reward_profile='legacy', height_band_reward_enabled=False),
-        )
-        try:
-            legacy_env.reset(seed=41)
-            legacy_env._total_env_steps = (
-                legacy_env.rl_config.height_penalty_ramp_env_steps
-            )
-            grasp_status = {
-                "pinch_confirmed": True,
-                "secured_grasp": False,
-                "grasp_lift_delta": 0.04,
-                "grasp_body_height_above_table": 0.34,
-                "strict_success_hold": 0.4,
-                "height_band_hold": 0.0,
-            }
-            _, components = legacy_env._reward(
-                np.zeros(5), False, {"lifted_fraction": 0.0}, grasp_status
-            )
-            # The legacy one-sided potential credits the capped lift on the
-            # acquiring step and ignores absolute tabletop height entirely.
-            self.assertAlmostEqual(
-                components["reward_lift_progress"],
-                legacy_env.rl_config.reward_lift_progress * 0.04,
-            )
-            self.assertEqual(components["reward_overheight_progress"], 0.0)
-            self.assertEqual(components["reward_overheight_step"], 0.0)
-            self.assertEqual(components["reward_success_overheight"], 0.0)
-            self.assertEqual(legacy_env._last_height_penalty_scale, 0.0)
-            # Strict-hold credit follows the raw strict timer, not the band.
-            self.assertGreater(components["reward_strict_hold"], 0.0)
-
-            grasp_status["strict_success_hold"] = 0.0
-            _, terminal = legacy_env._reward(
-                np.zeros(5), True, {"lifted_fraction": 0.0}, grasp_status
-            )
-            self.assertEqual(terminal["reward_success_overheight"], 0.0)
-        finally:
-            legacy_env.close()
 
     def test_height_band_hold_drives_strict_hold_credit_when_enabled(self) -> None:
         self.env.reset(seed=42)
@@ -628,45 +573,6 @@ class RLBaselineContractTests(unittest.TestCase):
         self.env._locked_body_id = self.env.base_env.cable_ids[10]
         np.testing.assert_array_equal(self.env._episode_initial_cable_z, reference)
 
-    def test_l1_curriculum_switches_scenes_and_motion_intensity(self) -> None:
-        curriculum_env = RLCableGraspEnv(
-            seed=21,
-            episode_seconds=0.20,
-            scenario_names=(
-                "id_static",
-                "id_shape_nominal_current",
-                "id_rigid_l1_nominal",
-                "id_combined_l1_nominal",
-            ),
-        )
-        try:
-            curriculum_env.set_training_scenarios(("id_static",))
-            curriculum_env.set_motion_difficulty(0.0)
-            _, info = curriculum_env.reset(seed=21)
-            self.assertEqual(info["scenario_name"], "id_static")
-
-            curriculum_env.set_training_scenarios(
-                ("id_shape_nominal_current",)
-            )
-            _, info = curriculum_env.reset(seed=22)
-            self.assertEqual(info["scenario_name"], "id_shape_nominal_current")
-            self.assertAlmostEqual(
-                curriculum_env.base_env.config.disturbance_strength, 0.75
-            )
-            self.assertAlmostEqual(
-                curriculum_env.base_env.config.motion_frequency_scale, 2.0 / 3.0
-            )
-
-            curriculum_env.set_motion_difficulty(1.0)
-            curriculum_env.reset(seed=23)
-            self.assertAlmostEqual(
-                curriculum_env.base_env.config.disturbance_strength, 1.5
-            )
-            self.assertAlmostEqual(
-                curriculum_env.base_env.config.motion_frequency_scale, 1.0
-            )
-        finally:
-            curriculum_env.close()
 
     def test_curriculum_training_distribution_supports_weighted_rehearsal(
         self,
@@ -674,11 +580,11 @@ class RLBaselineContractTests(unittest.TestCase):
         curriculum_env = RLCableGraspEnv(
             seed=24,
             episode_seconds=0.20,
-            scenario_names=("id_static", "id_shape_nominal_current"),
+            scenario_names=("cable_static_v1", "cable_two_wave_deformation_v1"),
         )
         try:
             curriculum_env.set_training_scenario_distribution(
-                ("id_static", "id_shape_nominal_current"),
+                ("cable_static_v1", "cable_two_wave_deformation_v1"),
                 (0.20, 0.80),
             )
             self.assertEqual(
@@ -689,11 +595,11 @@ class RLBaselineContractTests(unittest.TestCase):
                 curriculum_env._select_training_scenario().name
                 for _ in range(2_000)
             ]
-            static_rate = selections.count("id_static") / len(selections)
+            static_rate = selections.count("cable_static_v1") / len(selections)
             self.assertAlmostEqual(static_rate, 0.20, delta=0.04)
 
             curriculum_env.set_training_scenarios(
-                ("id_static", "id_shape_nominal_current")
+                ("cable_static_v1", "cable_two_wave_deformation_v1")
             )
             self.assertEqual(
                 curriculum_env._active_scenario_probabilities,
@@ -738,43 +644,43 @@ class RLBaselineContractTests(unittest.TestCase):
         self.assertEqual(
             callback.current_training_mix,
             (
-                ("id_static", 0.20),
-                ("id_shape_nominal_current", 0.40),
-                ("id_rigid_l1_nominal", 0.40),
+                ("cable_static_v1", 0.20),
+                ("cable_two_wave_deformation_v1", 0.40),
+                ("cable_directed_motion_v1", 0.40),
             ),
         )
         self.assertEqual(
             callback.current_scenarios,
-            ("id_shape_nominal_current", "id_rigid_l1_nominal"),
+            ("cable_two_wave_deformation_v1", "cable_directed_motion_v1"),
         )
 
         callback.phase_index = 4
         self.assertEqual(
             callback.current_training_mix,
             (
-                ("id_static", 0.10),
-                ("id_shape_nominal_current", 0.10),
-                ("id_rigid_l1_nominal", 0.10),
-                ("id_combined_l1_nominal", 0.70),
+                ("cable_static_v1", 0.10),
+                ("cable_two_wave_deformation_v1", 0.10),
+                ("cable_directed_motion_v1", 0.10),
+                ("cable_combined_motion_v1", 0.70),
             ),
         )
-        self.assertEqual(callback.current_scenarios, ("id_combined_l1_nominal",))
+        self.assertEqual(callback.current_scenarios, ("cable_combined_motion_v1",))
 
         evaluation_env = RLCableGraspEnv(
             seed=25,
             episode_seconds=0.20,
             scenario_names=(
-                "id_static",
-                "id_shape_nominal_current",
-                "id_rigid_l1_nominal",
-                "id_combined_l1_nominal",
+                "cable_static_v1",
+                "cable_two_wave_deformation_v1",
+                "cable_directed_motion_v1",
+                "cable_combined_motion_v1",
             ),
         )
         try:
             callback.configure_evaluation_env(evaluation_env)
             self.assertEqual(
                 evaluation_env._active_scenario_names,
-                ("id_combined_l1_nominal",),
+                ("cable_combined_motion_v1",),
             )
             self.assertEqual(
                 evaluation_env._active_scenario_probabilities,

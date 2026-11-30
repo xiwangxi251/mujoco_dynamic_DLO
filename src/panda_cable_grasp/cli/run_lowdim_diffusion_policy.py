@@ -72,7 +72,7 @@ def run(args: argparse.Namespace) -> Path:
             "dynamicvla_cameras_enabled": bool(args.record_video),
         }
     )
-    config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
+    config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
     config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
     from ..env.control_pipeline import configure_env_from_args
     configure_env_from_args(config, args)
@@ -176,7 +176,7 @@ def run(args: argparse.Namespace) -> Path:
     summary = summarize(rows)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
-        "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         "control_pipeline_config": env.control_pipeline_configuration(),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",

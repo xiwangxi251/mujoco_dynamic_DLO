@@ -9,7 +9,7 @@ from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 def sequence(monkeypatch, request):
     profile = getattr(request, 'param', 'session_height_v1')
     env = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-                     scenario_names=['id_static'],
+                     scenario_names=['cable_static_v1'],
                      rl_config=RLConfig(ordinary_reward_profile=profile))
     state = dict(distance=.04, alignment=.2)
     monkeypatch.setattr(env, '_nearest_graspable_segment', lambda point:
@@ -75,11 +75,3 @@ def test_reset_uses_new_initial_geometry_and_records_version(sequence):
     assert info['approach_progress_accounting_version'] == 'continuous_geometric_potential_v1'
     assert step(.09, .3, True) == pytest.approx([0., 0.])
     assert step(.08, .4, True) == pytest.approx([.06, .2])
-
-
-@pytest.mark.parametrize('sequence', ['legacy', 'physical_progress_v1', 'physical_progress_v2'], indirect=True)
-def test_other_ordinary_profiles_keep_pregrasp_only_shaping(sequence):
-    _, step, _ = sequence
-    assert step(.01, .8) == pytest.approx([.18, 1.2])
-    assert step(.02, .4, True) == pytest.approx([0., 0.])
-    assert step(.01, .8) == pytest.approx([.06, 0.])

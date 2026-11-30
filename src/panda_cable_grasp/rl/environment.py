@@ -7,7 +7,7 @@
 from __future__ import annotations
 from ..env.control import FULL6_CONTROLLER_PROFILES, DEFAULT_CONTROLLER_PROFILE
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from collections.abc import Sequence
@@ -27,7 +27,7 @@ from ..env.environment import (
 )
 from ..env.contact_cache import cached_contact_reads
 from ..env.control import (
-    ENHANCED6_BOUNDED_DLS_V1, configure_profile, delta_pose_twist, scaled_full6_profile,
+    ENHANCED7_CONTINUOUS_V1, configure_profile, delta_pose_twist, scaled_full6_profile,
     solve_bounded_full6, IKExecutionCommand, IKSolveError,
 )
 from ..env.kinematics import quat_error, rotation_to_quat
@@ -49,13 +49,13 @@ class RLConfig:
     target_u_max: float = 5.0 / 6.0
     target_node_tolerance: int = 2
     ordinary_reward_profile: str | None = None
-    lift_only_mode_enabled: bool = False
+    lift_only_mode_enabled: bool | None = None
     action_workspace_path: str | None = None
     action_workspace_sha256: str | None = None
     contact_boundary_reward_per_m: float = 0.
     contact_boundary_memory_seconds: float = .3
     contact_boundary_scene_names: tuple[str, ...] = ()
-    target_reward_profile: str = "legacy"
+    target_reward_profile: str | None = None
     target_position_reward_radius: int = 4
     target_wrong_event_penalty: float = 2.0
     target_wrong_event_cap: float = 8.0
@@ -153,7 +153,6 @@ class RLConfig:
     reward_time_step: float = -0.0005
     reward_action_magnitude: float = -0.0005
     reward_action_rate: float = -0.01
-    reward_geometric_safety_violation: float = -5.0
     # Optional late-stage safety shaping.  The table filter remains the hard
     # execution backstop; these bounded penalties teach the policy not to rely
     # on it and not to settle in poorly conditioned arm postures.
@@ -187,11 +186,15 @@ class RLConfig:
         if self.arm_acceleration_limits_enabled is not None and not isinstance(self.arm_acceleration_limits_enabled, bool):
             raise ValueError("arm_acceleration_limits_enabled must be boolean or None")
         if self.ordinary_reward_profile is None:
-            self.ordinary_reward_profile = "legacy" if self.target_node_task else "session_height_v1"
+            self.ordinary_reward_profile = "session_height_v1"
+        if self.lift_only_mode_enabled is None:
+            self.lift_only_mode_enabled = self.target_node_task
+        if self.target_node_task and self.target_reward_profile is None:
+            self.target_reward_profile = "session_target_e7_v1"
         if self.reward_slip is None:
             self.reward_slip = (0.0 if (not self.target_node_task or self.target_reward_profile == "session_target_e7_v1")
                                 and self.ordinary_reward_profile == "session_height_v1" else -3.0)
-        if self.ordinary_reward_profile not in {"legacy", "physical_progress_v1", "physical_progress_v2", "session_height_v1"}:
+        if self.ordinary_reward_profile != "session_height_v1":
             raise ValueError("Unknown ordinary reward profile")
         if self.ordinary_reward_profile == "session_height_v1" and not self.height_band_reward_enabled:
             raise ValueError("session_height_v1 requires height-band rewards")
@@ -207,8 +210,8 @@ class RLConfig:
         if session_target and (not self.target_node_task or self.ordinary_reward_profile != "session_height_v1"
                                or not self.lift_only_mode_enabled or self.target_node_tolerance != 2):
             raise ValueError("session_target_e7_v1 requires target task, session height, lift geometry and tolerance 2")
-        if self.ordinary_reward_profile != "legacy" and self.target_node_task and not session_target:
-            raise ValueError("Ordinary reward profile cannot enable target-node task")
+        if self.target_node_task and not session_target:
+            raise ValueError("Target-node task requires the E7 reward profile")
         if not isinstance(self.lift_only_mode_enabled, bool):
             raise ValueError("lift_only_mode_enabled must be boolean")
         if self.lift_only_mode_enabled and (
@@ -227,14 +230,8 @@ class RLConfig:
                 or not isinstance(self.target_node_tolerance, int)
                 or self.target_node_tolerance < 0):
             raise ValueError("target_node_tolerance must be a nonnegative integer")
-        if self.target_reward_profile not in {"legacy", "session_target_e7_v1", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
+        if self.target_reward_profile not in {None, "session_target_e7_v1"}:
             raise ValueError("unknown target reward profile")
-        if self.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
-            if not self.target_node_task or self.target_node_tolerance != 2 or self.target_position_reward_radius != 4:
-                raise ValueError("tolerance_progress_v2/v3/v4/v5 requires target-node task, success radius 2 and reward radius 4")
-            for value in (self.target_wrong_event_penalty, self.target_wrong_event_cap):
-                if not np.isfinite(value) or value < 0:
-                    raise ValueError("target wrong-event penalties must be finite and nonnegative")
         if (not np.isfinite(self.contact_boundary_reward_per_m)
                 or self.contact_boundary_reward_per_m < 0
                 or not np.isfinite(self.contact_boundary_memory_seconds)
@@ -316,7 +313,6 @@ class RLConfig:
         for name in (
             "reward_capture_ready_open_step", "reward_premature_close_event",
             "reward_premature_close_step",
-            "reward_geometric_safety_violation",
             "reward_table_filter_step", "reward_table_contact_step",
             "reward_singularity_step", "reward_overheight_step",
         ):
@@ -397,13 +393,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         *,
         robot: str = "panda",
         seed: int = 20260804,
-        disturbance_strength: float = 1.5,
         episode_seconds: float = 15.0,
         dynamicvla_cameras_enabled: bool = False,
         env_config: EnvConfig | None = None,
         scenario_names: Sequence[str] | None = None,
         rl_config: RLConfig | None = None,
-        geometric_safety_enabled: bool | None = None,
         table_finger_collision_filter_enabled: bool | None = None,
         frame_skip: int | None = None,
         controller_profile: str | None = None,
@@ -417,8 +411,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         workspace_start_protocol: str = "policy_from_initial_v2",
         workspace_reset_attempts: int = 50,
         workspace_reset_seed_pool: tuple[int, int] | None = None,
-        replay_bank_dir: str | Path | None = None,
-        replay_seed_fallback: str | None = None,
+        initial_shape_bank_dir: str | Path | None = None,
+        initial_shape_seed_fallback: str | None = None,
     ):
         super().__init__()
         from ..env.control_pipeline import pipeline_defaults, validate_snapshot
@@ -450,13 +444,14 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             env_config.controller_profile if env_config is not None else DEFAULT_CONTROLLER_PROFILE)
         if rl_config is None:
             values = dict(saved_pipeline['rl'] if saved_pipeline is not None else defaults['rl'])
-            # Historical direct enhanced6 constructors used None for this field.
-            if control_pipeline is None and controller_profile != DEFAULT_CONTROLLER_PROFILE:
-                values['arm_acceleration_limits_enabled'] = None
             if control_pipeline is None and saved_pipeline is None:
                 values.pop('action_workspace_path', None)
                 values.pop('action_workspace_sha256', None)
             rl_config = RLConfig(**values)
+        if rl_config.target_node_task and rl_config.action_workspace_path is None:
+            workspace = defaults["rl"]
+            rl_config = replace(rl_config, action_workspace_path=workspace["action_workspace_path"],
+                                action_workspace_sha256=workspace["action_workspace_sha256"])
         self.rl_config = rl_config
         self._action_workspace = None
         if self.rl_config.action_workspace_path:
@@ -502,25 +497,15 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             if self._active_scenario_names
             else ()
         )
-        self._final_disturbance_scale = float(disturbance_strength) / 1.5
         self._motion_difficulty = 1.0
         if self._scenario_configs and env_config is not None:
             raise ValueError("env_config and scenario_names are mutually exclusive")
         if self._scenario_configs:
             # 一个 Gym 环境只编译一次模型；训练分布可切换运动规律，但不能在
             # episode 间偷换需要重新编译的线缆材质/长度。
-            use_registered_cable_models = any(
-                CABLE_MOTION_FAMILY in scenario.tags for scenario in self._scenario_configs
-            )
             physical_scales = {
-                (
-                    scenario.cable_length_scale,
-                    scenario.cable_density_scale,
-                    scenario.cable_stiffness_scale,
-                    scenario.cable_damping_scale,
-                    scenario.cable_friction_scale,
-                    scenario.cable_discretization if use_registered_cable_models else None,
-                )
+                (scenario.cable_length_scale, scenario.cable_stiffness_scale,
+                 scenario.to_env_overrides()["table_half_size"])
                 for scenario in self._scenario_configs
             }
             if len(physical_scales) != 1:
@@ -532,10 +517,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             first_overrides = first_scenario.to_env_overrides()
             if frame_skip is not None:
                 first_overrides["frame_skip"] = int(frame_skip)
-            first_overrides["disturbance_strength"] = (
-                first_scenario.disturbance_strength
-                * self._final_disturbance_scale
-            )
             env_config = EnvConfig(
                 robot=robot,
                 seed=seed,
@@ -548,7 +529,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             )
         if env_config is None:
             env_config = EnvConfig(
-                robot=robot, seed=seed, disturbance_strength=disturbance_strength,
+                robot=robot, seed=seed,
                 episode_seconds=episode_seconds,
                 dynamicvla_cameras_enabled=dynamicvla_cameras_enabled,
             )
@@ -557,14 +538,14 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             apply_env_pipeline(env_config, control_pipeline, control_pipeline_overrides,
                                saved=saved_pipeline)
             env_config.__post_init__()
-        # CableGraspEnv initializes the first scene in its constructor, so replay
+        # CableGraspEnv initializes the first scene in its constructor, so shape-bank
         # paths and seed policy must be configured before that initial reset.
-        if replay_bank_dir is not None:
-            env_config.replay_bank_dir = str(replay_bank_dir)
-        if replay_seed_fallback is not None:
-            if replay_seed_fallback not in {"resample", "error"}:
-                raise ValueError("Invalid replay seed fallback")
-            env_config.replay_seed_fallback = replay_seed_fallback
+        if initial_shape_bank_dir is not None:
+            env_config.initial_shape_bank_dir = str(initial_shape_bank_dir)
+        if initial_shape_seed_fallback is not None:
+            if initial_shape_seed_fallback not in {"resample", "error"}:
+                raise ValueError("Invalid initial shape seed fallback")
+            env_config.initial_shape_seed_fallback = initial_shape_seed_fallback
         if self.rl_config.lift_only_mode_enabled:
             env_config.public_success_version = PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
         if not isinstance(self.rl_config.arm_velocity_limits_enabled, bool):
@@ -581,33 +562,22 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self.base_env.config.arm_motion_start_immediate = bool(
             target_workspace is not None and workspace_start_protocol == "policy_from_initial_v3")
         self._workspace_episode_seconds = self.base_env.config.episode_seconds
-        if controller_profile != "legacy":
-            configure_profile(self.base_env.config, controller_profile)
-            self.base_env.configure_controller_profile(controller_profile)
-            if self.base_env.config.frame_skip != 10:
-                raise ValueError("Full6 controllers require a 20 ms control period")
+        if self.base_env.config.frame_skip != 10:
+            raise ValueError("Full6 controllers require a 20 ms control period")
         if table_execution_guard_enabled is not None:
             self.base_env.config.table_execution_guard_enabled = bool(table_execution_guard_enabled)
-        if self.base_env.config.table_execution_guard_enabled and self.base_env.config.controller_profile == "legacy":
-            raise ValueError("Table execution guard requires an enhanced6/enhanced7 controller")
-        if geometric_safety_enabled is not None:
-            self.base_env.config.geometric_safety_enabled = bool(
-                geometric_safety_enabled
-            )
         self.table_finger_collision_filter_enabled = (
             bool(table_finger_collision_filter_enabled) if table_finger_collision_filter_enabled is not None
-            else (control_pipeline in (None, 'legacy')))
+            else False)
         # The PPO training/evaluation interface uses the shared target limiter
         # plus the configured joint acceleration limiter.
         self.base_env.config.arm_acceleration_limit_enabled = (
             self.rl_config.arm_velocity_limits_enabled
-            and (self.base_env.config.controller_profile == "legacy"
-                 if self.rl_config.arm_acceleration_limits_enabled is None
-                 else self.rl_config.arm_acceleration_limits_enabled))
+            and bool(self.rl_config.arm_acceleration_limits_enabled))
         if self.rl_config.ik_acceleration_constraints_enabled and (
                 self.base_env.config.controller_profile not in FULL6_CONTROLLER_PROFILES
                 or not self.base_env.config.arm_acceleration_limit_enabled):
-            raise ValueError("IK acceleration constraints require enhanced6 and enabled joint acceleration limits")
+            raise ValueError("IK acceleration constraints require enhanced7 and enabled joint acceleration limits")
         # The wrapper converts task-space actions to joint targets, while the
         # shared environment remains the final authority on robot capability.
         # Reapplying a controller must honor the serialized arm-limit switch.
@@ -662,10 +632,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._last_grasp_body_height_above_table = 0.0
         self._last_lift_reward_grasp_gate_bypassed = False
         self._episode_initial_cable_z = np.zeros(len(self.base_env.cable_ids))
-        self._lift_progress_credit = None
         self._session_lift_credit = None
         self._cable_fraction_credit = None
-        self._approach_progress_credit = None
         self._secured_candidate_hold = 0.0
         self._secured_contact_loss_hold = 0.0
         self._strict_success_hold = 0.0
@@ -771,34 +739,9 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 self.np_random.choice(len(active_configs), p=probabilities)
             )
         scenario = active_configs[index]
-        if hasattr(self, '_rollout_difficulties'):
-            self.set_motion_difficulty(self._rollout_difficulties[scenario.name])
-            self._rollout_episode_phase = self._rollout_pending_phase
-            self._rollout_episode_difficulty = self._motion_difficulty
-        overrides = scenario.to_env_overrides()
-        amplitude_scale = 0.5 + (
-            self._final_disturbance_scale - 0.5
-        ) * self._motion_difficulty
-        frequency_scale = (2.0 + self._motion_difficulty) / 3.0
-        scale_motion = not scenario.regularity.uses_internal_bend_torque
-        for name, value in overrides.items():
-            if name.startswith("cable_"):
-                # 已在构造时验证并编译；重复赋值仅会掩盖意外的模型/配置差异。
-                continue
-            if scale_motion and name == "disturbance_strength":
-                value = scenario.disturbance_strength * amplitude_scale
-            elif scale_motion and name == "motion_frequency_scale":
-                value = scenario.frequency_scale * frequency_scale
-            setattr(self.base_env.config, name, value)
-        if hasattr(self, '_range_specs'):
-            from .range_curriculum import sample_episode
-            self._range_episode = sample_episode(scenario, self.np_random,
-                self._range_specs[scenario.name], self._range_pending_phase)
-            for name, value in self._range_episode['overrides'].items():
+        for name, value in scenario.to_env_overrides().items():
+            if name not in {"table_half_size", "cable_length_scale", "cable_stiffness_scale"}:
                 setattr(self.base_env.config, name, value)
-            self._range_speed_sum = 0.0
-            self._range_speed_samples = 0
-            self._range_contact_seen = False
         self.base_env.config.scenario_name = scenario.name
         self.base_env.config.scenario_id = scenario.scenario_id
         self.base_env.config.scenario_split = scenario.split.value
@@ -850,17 +793,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         return result
 
     def _target_object_slice(self) -> slice:
-        """当前抓取目标对象在扁平 cable_ids 中的节点切片。
-
-        多对象场景的观测与最近段搜索都限定在目标对象内，避免跨对象
-        边界插值产生不存在的幻影节点/切线。
-        """
-
-        env = self.base_env
-        objects = getattr(env, "_objects", None)
-        if objects is not None and len(objects) > 1:
-            return env._object_slices[env._target_object]
-        return slice(0, len(env.cable_ids))
+        return slice(0, len(self.base_env.cable_ids))
 
     def _sample_cable_state(self) -> tuple[np.ndarray, np.ndarray]:
         node_slice = self._target_object_slice()
@@ -1399,7 +1332,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             residual = jacobian @ solved_velocity - np.r_[linear_velocity, angular_velocity]
             self._last_ik_linear_residual = float(np.linalg.norm(residual[:3]))
             self._last_ik_angular_residual = float(np.linalg.norm(residual[3:]))
-            self._last_ik_singularity_damping = ENHANCED6_BOUNDED_DLS_V1.damping
+            self._last_ik_singularity_damping = ENHANCED7_CONTINUOUS_V1.damping
             self._last_ik_singularity_target_clipped = False
             mujoco_action = np.empty(8)
             mujoco_action[:7] = target_qpos
@@ -1515,8 +1448,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # grace during BOTH initial loaded confirmation and subsequent retention.
         # Raw-contact continuity remains a separate strict diagnostic.
         grace_secured_candidate = bool(
-            self._contact_grace_rewards
-            and secured_geometry_valid
+            secured_geometry_valid
         )
         secured_was_confirmed = bool(
             self._secured_candidate_hold >= self.rl_config.secured_confirm_seconds
@@ -1769,11 +1701,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         lift_only_profile = bool(self.rl_config.lift_only_mode_enabled)
         goal_match = self.goal is None or self.goal.matches()
         pinch_confirmed = physical_pinch and goal_match
-        revised_progress = self._ordinary_progress or self.rl_config.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
-        lift_scale = self.goal.lift_reward_scale() if revised_progress and self.goal is not None else float(goal_match)
-        height_pinched = physical_pinch and lift_scale > 0. if revised_progress else pinch_confirmed
-        if self.rl_config.ordinary_reward_profile == "session_height_v1":
-            height_pinched = self._current_lift_reward_holding(grasp_status)
+        height_pinched = self._current_lift_reward_holding(grasp_status)
         if lift_only_profile:
             height_pinched = (self.goal.reward_holding() if self._target_e7 else True)
         self._last_lift_reward_grasp_gate_bypassed = lift_only_profile
@@ -1782,13 +1710,11 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         # Continuous deltas settle retreats without introducing a credit cap.
         approach_eligible = pregrasp or self._continuous_approach_rewards
         progress = self._previous_distance - distance if approach_eligible else 0.0
-        previous_distance = self._previous_distance
         self._previous_distance = distance
 
         alignment_score, alignment_potential = self._alignment_terms(
             distance, tangent
         )
-        previous_alignment_potential = self._previous_alignment_potential
         if approach_eligible and self._previous_alignment_potential is not None:
             alignment_progress = (
                 alignment_potential - self._previous_alignment_potential
@@ -1798,15 +1724,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._previous_alignment_potential = (
             alignment_potential if approach_eligible else None
         )
-        if self.rl_config.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}:
-            from .approach_credit import ApproachProgressCredit
-            if self._approach_progress_credit is None:
-                self._approach_progress_credit = ApproachProgressCredit(
-                    previous_distance, alignment_potential if previous_alignment_potential is None
-                    else previous_alignment_potential)
-            progress, alignment_progress = self._approach_progress_credit.update(
-                distance, alignment_potential, eligible=pregrasp)
-
         self._nearest_graspable_distance = distance
         self._nearest_graspable_segment_index = segment_index
         self._alignment_score = alignment_score
@@ -2021,19 +1938,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             cable_lift_progress = self._cable_fraction_credit.update(
                 capped_lifted_fraction,
                 self.goal.reward_holding() if self._target_e7 else lift_only_profile or pinch_confirmed)
-        elif revised_progress:
-            heights = self._lift_credit_heights()
-            lift_holding = physical_pinch
-            if self._ordinary_progress or self.rl_config.target_reward_profile in {"tolerance_progress_v5", "tolerance_progress_v6"}:
-                lift_holding = self._current_lift_reward_holding(grasp_status)
-            held_index = (self.goal.actual_index() if self.goal is not None else
-                          self.base_env.cable_index[self.base_env.grasp_state.body_id]) if lift_holding else None
-            lift_progress, cable_lift_progress = self._lift_progress_credit.update(
-                heights, capped_lifted_fraction, held_index, lift_scale,
-            )
-            lift_progress_reward = self.rl_config.reward_lift_progress * lift_progress
-            self._lift_credit_high_water = self._lift_progress_credit.height_high_water
-            self._cable_lift_credit_high_water = self._lift_progress_credit.fraction_high_water
+
 
         if self._session_lift_credit is not None:
             if lift_only_profile:
@@ -2058,7 +1963,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if secured_grasp and goal_match:
             self._secured_session_target_match = True
         penalty_target_match = self.goal is None or (
-            self._secured_session_target_match if revised_progress or self._target_e7
+            self._secured_session_target_match if self._target_e7
             else self.goal.previous_secured
         )
         active_open, physical_slip, ambiguous_release = (
@@ -2083,7 +1988,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             self._contact_loss_penalty_applied = True
         penalize_physical_slip = bool(penalize_contact_loss)
 
-        if self._contact_grace_rewards and not lift_only_profile:
+        if not lift_only_profile:
             # The task's 500 Hz timer already includes goal matching, lift
             # geometry and confirmed physical retention with contact grace.
             # Raw bilateral/height-band timers remain diagnostics only.
@@ -2164,13 +2069,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 * float(np.mean(np.square(action)))
             ),
             "reward_action_rate": self.rl_config.reward_action_rate * action_rate,
-            "reward_geometric_safety_violation": (
-                self.rl_config.reward_geometric_safety_violation
-                * float(
-                    info.get("termination_reason")
-                    == "geometric_safety_violation"
-                )
-            ),
             **safety_components,
         }
         if self.goal is not None:
@@ -2186,15 +2084,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
     def _target_e7(self):
         return self.rl_config.target_reward_profile == "session_target_e7_v1"
 
-    @property
-    def _ordinary_progress(self):
-        return self.rl_config.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"}
-
-    @property
-    def _contact_grace_rewards(self):
-        return (self._ordinary_progress or self.rl_config.ordinary_reward_profile == "session_height_v1"
-                or self.rl_config.target_reward_profile == "tolerance_progress_v6")
-
     def _lift_reward_contact_grace_seconds(self):
         return float(self.base_env.config.grasp_loss_seconds)
 
@@ -2203,10 +2092,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         state = self.base_env.grasp_state
         if state is None or not grasp_status["pinch_confirmed"]:
             return False
-        if self._contact_grace_rewards:
-            if not self.base_env.grasp_confirmed:
-                return False
-        elif not grasp_status.get("raw_bilateral_contact", False):
+        if not self.base_env.grasp_confirmed:
             return False
         return bool(
             np.linalg.norm(self.data.xpos[state.body_id]-self._grasp_center_position())
@@ -2223,10 +2109,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _target_peak_lift_reward_height(self) -> np.ndarray:
         heights = self._lift_credit_heights()
-        target_slice = self.base_env._object_slices[
-            self.base_env._target_object
-        ]
-        return np.asarray([float(np.max(heights[target_slice]))])
+        return np.asarray([float(np.max(heights))])
 
     def _safety_reward_components(self) -> dict[str, float]:
         """Return bounded shaping terms without changing termination semantics."""
@@ -2395,7 +2278,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._gripper_closed = False
         self._previous_action = np.zeros(5)
         self._previous_alignment_potential = None
-        self._approach_progress_credit = None
         self._nearest_graspable_distance = 0.0
         self._nearest_graspable_segment_index = -1
         self._alignment_score = 0.0
@@ -2456,14 +2338,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         from .cable_fraction_credit import CableFractionCredit
         self._cable_fraction_credit = (CableFractionCredit(self._cable_lift_credit_previous)
             if (not self.rl_config.target_node_task or self._target_e7) and self.rl_config.ordinary_reward_profile
-            in {"legacy", "session_height_v1"} else None)
-        from .lift_credit import HighWaterLiftCredit
-        self._lift_progress_credit = (HighWaterLiftCredit(
-            self._lift_credit_heights(), self._cable_lift_credit_high_water,
-            bounded_debits=self._ordinary_progress or self.rl_config.target_reward_profile in {"tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"},
-            release_debits=self._contact_grace_rewards,
-            first_holding_baseline=self.rl_config.ordinary_reward_profile == "physical_progress_v2",
-        ) if self._ordinary_progress or self.rl_config.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} else None)
+            == "session_height_v1" else None)
         from .session_lift import SessionLiftCredit
         session_lift_baseline = (
             self._target_peak_lift_reward_height()
@@ -2556,12 +2431,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             info.update(recovery_log(self.base_env).info())
         self._total_env_steps += 1
         grasp_status = self._update_grasp_status(info)
-        if hasattr(self, '_range_episode'):
-            self._range_contact_seen = self._range_contact_seen or bool(self.base_env.finger_contacts())
-            if not self._range_contact_seen and self.data.time >= .82:
-                speeds = np.linalg.norm(self._cable_body_velocities(), axis=1)
-                self._range_speed_sum += float(np.average(speeds, weights=self.base_env.cable_mass))
-                self._range_speed_samples += 1
         # RL 的原始双侧接触/secured进度在50 Hz动作边界检查，作为训练漏斗
         # 和过程奖励诊断。跨方法共享的底层任务成功是唯一终止条件与终点奖励
         # 来源；PPO不能用额外条件改变任务定义。
@@ -2756,16 +2625,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         result["commanded_world_translation"] = (
             self._last_commanded_world_translation.copy()
         )
-        if hasattr(self, '_rollout_episode_phase'):
-            result['rollout_episode_phase'] = self._rollout_episode_phase
-            result['rollout_episode_difficulty'] = self._rollout_episode_difficulty
         result["motion_curriculum_difficulty"] = self._motion_difficulty
-        if hasattr(self, '_range_episode'):
-            result['range_episode'] = dict(self._range_episode,
-                precontact_mean_speed=(self._range_speed_sum / self._range_speed_samples
-                    if self._range_speed_samples else None),
-                precontact_speed_samples=self._range_speed_samples,
-                speed_measurement='mass-weighted node speed at 50Hz from .82s until first finger contact')
         result["motion_curriculum_scenarios"] = self._active_scenario_names
         result["motion_curriculum_scenario_probabilities"] = (
             self._active_scenario_probabilities
@@ -2844,8 +2704,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         )
         result["lift_reward_holding_qualified"] = (
             self._current_lift_reward_holding(self._last_grasp_status)
-            if self._ordinary_progress or self.rl_config.ordinary_reward_profile == "session_height_v1" or self.rl_config.target_reward_profile in {"tolerance_progress_v5", "tolerance_progress_v6"}
-            else bool(self._last_grasp_status["pinch_confirmed"]))
+        )
         result["session_lift_balance_m"] = self._session_lift_credit.balance if self._session_lift_credit else 0.0
         result["session_lift_sessions"] = self._session_lift_credit.sessions if self._session_lift_credit else 0
         result["height_penalty_scale"] = self._last_height_penalty_scale
@@ -2897,16 +2756,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             result.update(self.goal.info())
         return result
 
-    def set_disturbance_strength(self, strength: float) -> None:
-        """Set the final shape-force level used at curriculum difficulty 1."""
-        strength = float(strength)
-        if not np.isfinite(strength) or strength < 0.0:
-            raise ValueError("disturbance strength must be finite and non-negative")
-        if self._scenario_configs:
-            self._final_disturbance_scale = strength / 1.5
-        else:
-            self.base_env.config.disturbance_strength = strength
-
     def set_training_scenarios(self, scenario_names: Sequence[str]) -> None:
         """Restrict future resets to a curriculum subset of compiled scenarios."""
         names = tuple(str(name) for name in scenario_names)
@@ -2947,21 +2796,6 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         self._active_scenario_probabilities = tuple(
             float(value) for value in weights / total
         )
-
-    def set_range_curriculum(self, phase, names, probabilities, specs):
-        self.set_training_scenario_distribution(names, probabilities)
-        self._range_pending_phase = int(phase)
-        self._range_specs = specs
-        self.set_motion_difficulty(1.0)
-
-    def set_rollout_curriculum(self, phase, names, probabilities, difficulties):
-        """Set future-reset curriculum without relabelling an active episode."""
-        values = {name: float(difficulties[name]) for name in names}
-        if any(not np.isfinite(v) or not 0 <= v <= 1 for v in values.values()):
-            raise ValueError('Scene difficulties must be finite and in [0, 1]')
-        self.set_training_scenario_distribution(names, probabilities)
-        self._rollout_pending_phase = int(phase)
-        self._rollout_difficulties = values
 
     def set_target_selection_phase(self, phase):
         if not self.rl_config.target_selection_course or int(phase) not in range(4):
@@ -3124,7 +2958,6 @@ class VerticalDownRLCableGraspEnv(RLCableGraspEnv):
         mujoco_action = super()._convert_action(action)
         if (
             not self.table_finger_collision_filter_enabled
-            or self.base_env.config.geometric_safety_enabled
         ):
             return mujoco_action
         safe_target = self._project_table_safe_target(mujoco_action[:7])

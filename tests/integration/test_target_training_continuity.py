@@ -17,8 +17,8 @@ from panda_cable_grasp.rl.evaluate import parse_args, configure_target_evaluatio
 @pytest.fixture
 def env():
     instance = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-        scenario_names=['id_static'], rl_config=RLConfig(target_node_task=True,
-            target_reward_profile='tolerance_progress_v6', safety_reward_enabled=True))
+        scenario_names=['cable_static_v1'], rl_config=RLConfig(target_node_task=True,
+            target_reward_profile='session_target_e7_v1', lift_only_mode_enabled=True, safety_reward_enabled=True))
     instance.reset(seed=81)
     yield instance
     instance.close()
@@ -68,11 +68,11 @@ def test_old_checkpoint_migrates_using_saved_parallelism_and_eval_is_fixed(env):
 
 def saved_args(tmp_path, monkeypatch, extra=()):
     names = ['a','b','c','d','e','f']
-    config = dict(target_node_task=True, workspace_scene_family='cable_x075_v1',
+    config = dict(target_node_task=True, workspace_scene_family='cable_motion_v1',
         target_workspace=WorkspaceMask(DEFAULT_TARGET_WORKSPACE).manifest(),
         workspace_curriculum=True, training_scenario_names=names, workers=48,
-        rl_config=asdict(RLConfig(target_node_task=True)),
-        controller_profile='enhanced6_bounded_dls_v1', table_execution_guard_enabled=True,
+        rl_config=asdict(RLConfig(target_node_task=True, lift_only_mode_enabled=True)),
+        controller_profile='enhanced7_continuous_v1', table_execution_guard_enabled=True,
         table_finger_collision_filter_enabled=False)
     (tmp_path/'training_config.json').write_text(json.dumps(config))
     (tmp_path/'evaluation').mkdir()
@@ -98,12 +98,12 @@ def test_saved_stage_defaults_use_checkpoint_stage_not_later_run_stage(tmp_path,
     assert calls['ramp'][1] == 0
 
 
-@pytest.mark.parametrize('family', ['cable_x075_v1', 'cable_x075_force_v1', 'historical'])
-def test_saved_seven_scene_curriculum_restores_its_original_list(tmp_path, monkeypatch, family):
-    from panda_cable_grasp.scenarios.registry import CABLE_X075_REPLAY_SCENARIO_NAMES
+@pytest.mark.parametrize('family', ['cable_motion_v1'])
+def test_saved_core_scene_curriculum_restores_its_original_list(tmp_path, monkeypatch, family):
+    from panda_cable_grasp.scenarios.registry import CORE_SCENARIO_NAMES
     args, config = saved_args(tmp_path, monkeypatch)
-    names = CABLE_X075_REPLAY_SCENARIO_NAMES if family == 'historical' else WORKSPACE_SCENE_FAMILIES[family]
-    config['workspace_scene_family'] = 'cable_x075_v1' if family == 'historical' else family
+    names = CORE_SCENARIO_NAMES if family == 'historical' else WORKSPACE_SCENE_FAMILIES[family]
+    config['workspace_scene_family'] = 'cable_motion_v1' if family == 'historical' else family
     config['training_scenario_names'] = list(names)
     if family != 'historical':
         config['workspace_stages'] = workspace_stages(names)
@@ -120,7 +120,7 @@ def test_saved_seven_scene_curriculum_restores_its_original_list(tmp_path, monke
     assert calls['difficulty'] == 1.
 
 
-@pytest.mark.parametrize('extra', [('--evaluation-protocol', 'six-scenes'), ('--scenario', 'id_static')])
+@pytest.mark.parametrize('extra', [('--evaluation-protocol', 'six-scenes'), ('--scenario', 'cable_static_v1')])
 def test_explicit_scenario_protocol_does_not_apply_saved_curriculum(tmp_path, monkeypatch, extra):
     args, _ = saved_args(tmp_path, monkeypatch, extra)
     assert not args.saved_stage_evaluation

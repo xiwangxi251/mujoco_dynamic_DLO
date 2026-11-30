@@ -37,7 +37,7 @@ from ..env.environment import (
 )
 from ..scenarios.registry import (
     ACTIVE_SCENARIO_FAMILIES,
-    CABLE_MOTION_EPISODE_SECONDS,
+    CABLE_MOTION_EPISODE_SECONDS, CABLE_MOTION_VERSION,
     INTERNAL_BEND_REGULARITIES,
     SCENARIO_SUITE_NAMES,
     ScenarioConfig,
@@ -231,20 +231,16 @@ def diagnose_scenario(
     seconds: float,
     sample_hz: float,
     robot: str | None = None,
-    replay_bank_dir: Path | None = None,
+    initial_shape_bank_dir: Path | None = None,
     control_pipeline: str | None = None,
     trajectory_root: Path | None = None,
 ) -> dict[str, Any]:
     scenario = scenario.sample_for_episode(seed)
-    converged = scenario.cable_motion_version is not None
-    robot = robot or ("nero" if converged else "panda")
-    pipeline = control_pipeline or (DEFAULT_CONTROL_PIPELINE if converged else None)
-    if converged and pipeline == "legacy":
-        raise ValueError(f"{scenario.name} requires an enhanced control pipeline")
+    robot = robot or "nero"
+    pipeline = control_pipeline or DEFAULT_CONTROL_PIPELINE
     config = env_config_for_scenario(scenario, seed=seed, episode_seconds=seconds, robot=robot)
-    config.replay_bank_dir = str(replay_bank_dir) if replay_bank_dir else None
-    if converged:
-        config.replay_seed_fallback = "error"
+    config.initial_shape_bank_dir = str(initial_shape_bank_dir) if initial_shape_bank_dir else None
+    config.initial_shape_seed_fallback = "error"
     if pipeline is not None:
         apply_env_pipeline(config, pipeline)
         config.__post_init__()
@@ -295,21 +291,19 @@ def diagnose_scenario(
             "scenario_name": scenario.name, "scenario_id": scenario.scenario_id,
             "scenario_hash": scenario.scenario_hash, "split": scenario.split.value,
             "motion_type": scenario.motion_type.value, "regularity": scenario.regularity.value,
-            "cable_motion_version": scenario.cable_motion_version,
-            "amplitude_level": scenario.amplitude_level.value,
-            "frequency_level": scenario.frequency_level.value,
+            "cable_motion_version": CABLE_MOTION_VERSION,
             "seed": seed, "motion_profile_hash": initial_info["motion_profile_hash"],
             "elapsed_seconds": float(env.data.time), "termination_reason": info["termination_reason"],
             "unlock_com_speed_m_s": unlock_speed, "unlock_com_xy_m": unlock_com,
-            "nominal_l1_speed_m_s": config.rigid_motion_nominal_speed if env._uses_l12_motion else None,
+            "nominal_l1_speed_m_s": config.rigid_motion_nominal_speed if env._uses_directed_motion else None,
             "robot_base_xyzm": env.data.xpos[env.model.body(env.robot_spec.base_body_name).id].tolist(),
-            **tracker.summary(unlock if converged else 0.),
+            **tracker.summary(unlock),
             **{f"full_{key}": value for key, value in tracker.summary().items()},
         }
         if trajectory_root is not None:
             model_key = hashlib.sha256(json.dumps({
                 "robot": robot, "pipeline": pipeline,
-                "scenario": None if converged else scenario.name,
+                "scenario": scenario.name,
                 "discretization": config.cable_discretization,
                 "table_half_size": config.table_half_size,
                 "physical_scales": [getattr(config, f"cable_{key}_scale")
@@ -377,7 +371,7 @@ def validate_force_decomposition(rows: list[dict[str, Any]]) -> list[str]:
 
 
 def validate_core_motion_semantics(rows: list[dict[str, Any]]) -> list[str]:
-    """用保守阈值检查正式L1/L2场景的实际响应，而不只检查施力标签。"""
+    """用保守阈值检查正式directed场景的实际响应，而不只检查施力标签。"""
 
     errors: list[str] = []
     for row in rows:
@@ -386,7 +380,6 @@ def validate_core_motion_semantics(rows: list[dict[str, Any]]) -> list[str]:
         rotation_max = float(row["rigid_rotation_max_rad"])
         shape_rms = float(row["shape_change_rms_m"])
         motion_type = str(row["motion_type"])
-        converged = row.get("cable_motion_version") is not None
         if motion_type == "static":
             if com_max >= 0.002 or rotation_max >= 0.02 or shape_rms >= 0.002:
                 errors.append(f"{name}: actual motion exceeds static tolerance")
@@ -395,18 +388,14 @@ def validate_core_motion_semantics(rows: list[dict[str, Any]]) -> list[str]:
                 errors.append(f"{name}: actual shape change is too small")
         elif motion_type == "rigid":
             if float(row["com_speed_rms_m_s"]) < 0.10:
-                errors.append(f"{name}: L1/L2 translation is still too slow")
-            if not converged and rotation_max < 0.25:
-                errors.append(f"{name}: commanded L1/L2 rotation is too small")
+                errors.append(f"{name}: directed translation is still too slow")
             if shape_rms >= 0.002:
                 errors.append(f"{name}: fixed-shape rigid motion deforms too much")
         elif motion_type == "combined":
             if float(row["com_speed_rms_m_s"]) < 0.10:
-                errors.append(f"{name}: combined L1/L2 translation is too slow")
-            if not converged and rotation_max < 0.25:
-                errors.append(f"{name}: combined L1/L2 rotation is too small")
+                errors.append(f"{name}: combined directed translation is too slow")
             if shape_rms < 0.02:
-                errors.append(f"{name}: combined L1/L2 lacks actual shape change")
+                errors.append(f"{name}: combined directed lacks actual shape change")
             if float(row.get(
                 "rigid_shape_hold_acceleration_rms_m_s2", 0.0
             )) > 1e-10:
@@ -428,7 +417,7 @@ def parse_args() -> argparse.Namespace:
     selection.add_argument("--suite", choices=SCENARIO_SUITE_NAMES, default="core")
     selection.add_argument("--scenarios", nargs="+")
     selection.add_argument("--scene-family", choices=tuple(ACTIVE_SCENARIO_FAMILIES))
-    parser.add_argument("--replay-bank-dir", type=Path)
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument("--control-pipeline", choices=CONTROL_PIPELINES)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--trajectory-root", type=Path, help="optional separate root for original episodes")
@@ -451,17 +440,16 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     names = args.scenarios or (ACTIVE_SCENARIO_FAMILIES[args.scene_family] if args.scene_family else None)
     args.selected_scenarios = tuple(get_scenario(name) for name in names) if names else list_suite_scenarios(args.suite)
-    converged = any(scenario.cable_motion_version for scenario in args.selected_scenarios)
     if args.robot is None:
-        args.robot = "nero" if converged else "panda"
-    if args.control_pipeline is None and converged:
+        args.robot = "nero"
+    if args.control_pipeline is None:
         args.control_pipeline = DEFAULT_CONTROL_PIPELINE
     if args.seconds is None:
-        args.seconds = CABLE_MOTION_EPISODE_SECONDS if converged else 4.
+        args.seconds = CABLE_MOTION_EPISODE_SECONDS
     if args.sample_hz is None:
-        args.sample_hz = 50. if converged else 10.
+        args.sample_hz = 50.
     if args.seed is None:
-        args.seed = 20260804 if converged else DEFAULT_EVALUATION_SEED
+        args.seed = 20260804
     if args.seconds <= 0.0 or args.sample_hz <= 0.0 or min(args.seeds, args.workers) < 1:
         parser.error("--seconds, --sample-hz, --seeds and --workers must be positive")
     return args
@@ -482,7 +470,7 @@ def main() -> None:
         trajectory_root = (args.trajectory_root / output.name if args.trajectory_root else output / "trajectories")
         trajectory_root.mkdir(parents=True)
     worker = partial(_diagnostic_job, seconds=args.seconds, sample_hz=args.sample_hz, robot=args.robot,
-                     replay_bank_dir=args.replay_bank_dir, control_pipeline=args.control_pipeline,
+                     initial_shape_bank_dir=args.initial_shape_bank_dir, control_pipeline=args.control_pipeline,
                      trajectory_root=trajectory_root)
     jobs = [(scenario, seed) for scenario in scenarios for seed in seeds]
     print(f"motion_diagnostics_output={output.resolve()}", flush=True)
@@ -509,9 +497,9 @@ def main() -> None:
         "scene_family": args.scene_family,
         "control_pipeline": args.control_pipeline,
         "trajectory_root": str(trajectory_root.resolve()) if trajectory_root else None,
-        "replay_bank_dir": str((args.replay_bank_dir or output_path("motion_banks")).resolve()),
-        "banks": {name: _sha256((args.replay_bank_dir or output_path("motion_banks")) / f"{name}.npz")
-                  for scene in scenarios for name in (scene.initial_shape_bank, scene.replay_bank)
+        "initial_shape_bank_dir": str((args.initial_shape_bank_dir or output_path("motion_banks")).resolve()),
+        "banks": {name: _sha256((args.initial_shape_bank_dir or output_path("motion_banks")) / f"{name}.npz")
+                  for scene in scenarios for name in (scene.initial_shape_bank,)
                   if name is not None},
         "scenario_names": [scenario.name for scenario in scenarios],
         "scenario_configs": [scenario.asdict() for scenario in scenarios],

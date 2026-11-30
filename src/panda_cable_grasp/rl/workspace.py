@@ -8,31 +8,15 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 from .target_node import TargetNodeTask
 from ..env.workspace_geometry import AnnularSector, DEFAULT_TARGET_WORKSPACE
-from ..scenarios.registry import (
-    CABLE_MOTION_FAMILY, CABLE_X075_REPLAY_SCENARIO_NAMES, LEGACY_PPO_SIX_SOURCE_NAMES, SCENARIO_FAMILIES,
-    ACTIVE_SCENARIO_FAMILIES as REGISTERED_ACTIVE_FAMILIES,
-)
+from ..scenarios.registry import SCENARIO_FAMILIES
 
-WORKSPACE_SCENE_FAMILIES = {
-    "legacy_ppo_six": LEGACY_PPO_SIX_SOURCE_NAMES,
-    # This family is evaluated with one compiled model per scene in benchmark.py.
-    **{name: scenes for name, scenes in SCENARIO_FAMILIES.items() if name != CABLE_MOTION_FAMILY},
-}
-ACTIVE_SCENARIO_FAMILIES = {
-    name: scenes for name, scenes in REGISTERED_ACTIVE_FAMILIES.items() if name in WORKSPACE_SCENE_FAMILIES
-}
+WORKSPACE_SCENE_FAMILIES = SCENARIO_FAMILIES
+ACTIVE_SCENARIO_FAMILIES = SCENARIO_FAMILIES
 
 
 def scene_family_argument(value):
-    # Historical names remain accepted for exact old-config reproduction, but
-    # are absent from the normal help/menu. No remapping of saved identities.
     if value not in WORKSPACE_SCENE_FAMILIES:
         import argparse
-        if value == CABLE_MOTION_FAMILY:
-            raise argparse.ArgumentTypeError(
-                f'{value} is a benchmark scene family; select it with '
-                f'panda-cable-benchmark --scene-family {value}'
-            )
         raise argparse.ArgumentTypeError('Unknown scene family: ' + value)
     return value
 
@@ -49,16 +33,9 @@ WORKSPACE_STAGES = (
 
 
 def workspace_stages(scene_names):
-    """Keep archived mixes; share the final comparison mass across seven scenes."""
-    if len(scene_names) == 6:
-        return WORKSPACE_STAGES
-    if tuple(scene_names) not in (*SCENARIO_FAMILIES.values(), CABLE_X075_REPLAY_SCENARIO_NAMES):
-        raise ValueError("Workspace curriculum requires six ordered scenes or a registered seven-scene family")
-    return tuple(
-        (name.replace("six_scenes", "seven_scenes"),
-         weights[:5] + (weights[5] / 2, weights[5] / 2), difficulty)
-        for name, weights, difficulty in WORKSPACE_STAGES
-    )
+    if tuple(scene_names) not in SCENARIO_FAMILIES.values():
+        raise ValueError("Workspace curriculum requires the registered scene order")
+    return WORKSPACE_STAGES
 
 
 class NoWorkspaceTarget(ValueError):
@@ -292,5 +269,5 @@ def add_workspace_arguments(parser):
                         help="legacy physical_entry_v1 only; initial-state protocols never perform an entry wait")
     parser.add_argument("--workspace-reset-attempts", type=int, default=50,
                         help="maximum conditioned reset attempts; use 1 to prohibit seed fallback")
-    parser.add_argument("--replay-bank-dir", type=Path)
-    parser.add_argument("--replay-seed-fallback", choices=("error", "resample"), default="resample")
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
+    parser.add_argument("--initial-shape-seed-fallback", choices=("error", "resample"), default="resample")

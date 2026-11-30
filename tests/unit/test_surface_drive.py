@@ -51,30 +51,6 @@ def test_all_airborne_is_zero_and_one_supported_node_has_no_spin():
     np.testing.assert_array_equal(rotation,0.);np.testing.assert_array_equal(hold,0.)
 
 
-def test_family_is_separate_and_preserves_old_and_force_scene_ids():
-    new=SCENARIO_FAMILIES['cable_x075_surface_v1']
-    assert len(new)==7
-    assert not set(new)&set(SCENARIO_FAMILIES['cable_x075_v1'])
-    assert not set(new)&set(SCENARIO_FAMILIES['cable_x075_force_v1'])
-    for old_name,new_name in zip(SCENARIO_FAMILIES['cable_x075_v1'],new):
-        old,scene=get_scenario(old_name),get_scenario(new_name)
-        assert old.rigid_drive_version=='feedback_v1'
-        assert scene.arm_motion_start_delay==.82
-        config=EnvConfig(**scene.to_env_overrides())
-        if scene.motion_type.value in {'rigid','combined'}:
-            assert config.rigid_drive_version=='surface_velocity_v1'
-        else:assert config.rigid_drive_version=='feedback_v1'
-    assert get_scenario('dev_rigid_l1_nominal_x075_force_v1').scenario_id=='scenario-v1-5b62e984d48957ad'
-    assert get_scenario('dev_rigid_replay_shape_nominal_x075_force_v1').scenario_id=='scenario-v1-5326fe3c5575a9f1'
-
-
-def test_surface_configuration_rejects_unsupported_drivers():
-    with pytest.raises(ValueError,match='surface_velocity_v1'):EnvConfig(rigid_drive_version='surface_velocity_v1')
-    replay=EnvConfig(**get_scenario('dev_rigid_replay_shape_nominal_x075_surface_v1').to_env_overrides())
-    with pytest.raises(ValueError,match='surface_velocity_v1'):replace(replay,replay_controller_version='force_tape_v5')
-    with pytest.raises(ValueError,match='surface_velocity_v1'):replace(replay,motion_profile_version='rigid_level2_single_pass_v2',replay_bank=None)
-
-
 def test_table_support_hysteresis_distinguishes_near_table_from_lifted():
     gaps = np.array([-.0001, .0008, .002, .004, np.inf])
     np.testing.assert_array_equal(table_support_mask(gaps, np.zeros(5, dtype=bool)),

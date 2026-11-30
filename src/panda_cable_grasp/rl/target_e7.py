@@ -113,11 +113,15 @@ def curriculum_layout(family, phase, weights=None):
     scenes = tuple(n for group in groups for n in group)
     static = tuple(n for n in scenes if get_scenario(n).motion_type is MotionType.STATIC)
     if phase == 0:
-        mix = {static[0]: .8, static[1]: .2}
+        mix = {name: 1. / len(static) for name in static}
     elif phase == 1:
-        mix = {n: .2 if n in static else .6/(len(scenes)-len(static)) for n in scenes}
+        mix = {n: .4 / len(static) if n in static else .6 / (len(scenes) - len(static))
+               for n in scenes}
     else:
-        mix = dict(weights) if weights else {n: .3 if n in (groups[1][0], groups[3][0]) else .08 for n in scenes}
+        mix = dict(weights) if weights else {
+            n: .30 if n in (groups[1][0], groups[3][0]) else .40 / (len(scenes) - 2)
+            for n in scenes
+        }
     difficulty = {n: 0. if n in static else 1. for n in mix}
     return mix, difficulty
 
@@ -134,9 +138,9 @@ def saved_state(checkpoint):
 
 def configure_initial(env, checkpoint, family):
     state = saved_state(checkpoint)
-    mix, difficulty = curriculum_layout(family, state['phase'] if state else 0,
+    mix, _ = curriculum_layout(family, state['phase'] if state else 0,
                                        state.get('weights') if state else None)
-    env.set_rollout_curriculum(state['phase'] if state else 0, tuple(mix), tuple(mix.values()), difficulty)
+    env.set_training_scenario_distribution(tuple(mix), tuple(mix.values()))
 
 
 class TargetAdaptationCurriculum(BaseCallback):
@@ -145,9 +149,9 @@ class TargetAdaptationCurriculum(BaseCallback):
         self.output, self.family = Path(output), family
 
     def _apply(self):
-        mix, difficulty = curriculum_layout(self.family, self.phase, self.weights)
+        mix, _ = curriculum_layout(self.family, self.phase, self.weights)
         self.weights = mix
-        self.training_env.env_method('set_rollout_curriculum', self.phase, tuple(mix), tuple(mix.values()), difficulty)
+        self.training_env.env_method('set_training_scenario_distribution', tuple(mix), tuple(mix.values()))
         self.model.ordinary_evaluation_phase = self.phase
         self.model.ordinary_evaluation_scenarios = tuple(mix)
         self.model.ordinary_evaluation_difficulty = 0. if self.phase == 0 else 1.

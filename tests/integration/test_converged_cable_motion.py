@@ -23,7 +23,7 @@ NAMES = tuple(row[0] for row in CABLE_MOTION_SCENES)
 def make_env(name, bank_dir=None, robot="nero", *, scenario=None):
     scenario = scenario or get_scenario(name)
     config = EnvConfig(robot=robot, seed=SEED, episode_seconds=2.,
-                       replay_bank_dir=str(bank_dir) if bank_dir else None,
+                       initial_shape_bank_dir=str(bank_dir) if bank_dir else None,
                        **scenario.to_env_overrides())
     apply_env_pipeline(config, DEFAULT_CONTROL_PIPELINE)
     config.__post_init__()
@@ -71,7 +71,6 @@ def test_ou_clock_and_sector_boundaries():
 def test_ou_preserves_shape_and_reproduces_without_a_motion_bank(shape_bank):
     env = make_env(RANDOM, shape_bank)
     try:
-        assert env.config.replay_bank is None
         assert env.config.motion_profile_version == BOUNDED_OU_PROFILE
         traces = []
         for _ in range(2):
@@ -92,11 +91,10 @@ def test_ou_preserves_shape_and_reproduces_without_a_motion_bank(shape_bank):
         env.close()
 
 
-def test_single_wave_reset_matches_target_and_keeps_legacy_defaults():
-    legacy = SingleBendWave(39, .7, angle_tracking=True)
-    wave = SingleBendWave(39, .7, angle_tracking=True, match_initial_target=True)
+def test_single_wave_reset_matches_target():
+    wave = SingleBendWave(39, .7)
     np.testing.assert_array_equal(wave.initial_bends(), wave.target_bends(0.))
-    assert legacy.initial_bend_amplitude_rad == .128 and legacy.frequency_hz == .53
+    assert wave.frequency_hz == .49
 
 
 def test_periodic_restoration_reenables_after_touch_and_lift():
@@ -133,6 +131,7 @@ def test_robots_use_calibrated_base_and_step(shape_bank, robot, scenario):
         robot_base = env.model.body(env.robot_spec.base_body_name).id
         np.testing.assert_allclose(env.data.xpos[robot_base], [.35, 0., 0.], atol=1e-12)
         env.reset(seed=SEED)
+        assert not any(env.model.eq_type == mujoco.mjtEq.mjEQ_WELD)
         env.step(env.ready_ctrl)
         assert np.all(np.isfinite(env.data.qpos))
     finally:
@@ -162,34 +161,5 @@ def test_directed_l1_reaches_speed_at_robot_unlock(shape_bank):
         assert np.average(velocity[:, 1], weights=env.cable_mass) >= .95 * env._rigid_motion_speed()
         assert -.74 < env.rigid_motion_com_y < -.66
         env._check_directed_spawn()
-    finally:
-        env.close()
-
-
-def test_panda_legacy_rejects_wrong_base():
-    config = EnvConfig(robot="panda", controller_profile="legacy", **get_scenario(TWO_WAVE).to_env_overrides())
-    with pytest.raises(ValueError, match="calibrated base"):
-        CableGraspEnv(config)
-
-
-
-@pytest.mark.parametrize("name", [RANDOM, PERIODIC, TWO_WAVE, COMBINED])
-def test_converged_drives_ignore_legacy_amplitude_and_frequency(name, shape_bank):
-    env = make_env(name, shape_bank)
-    try:
-        def forces_at_matching_time():
-            _, info = env.reset(seed=SEED)
-            env.data.time = .32
-            env._apply_cable_disturbance()
-            return (info["motion_profile_hash"], env.data.qfrc_applied.copy(),
-                    env.data.xfrc_applied.copy())
-
-        nominal = forces_at_matching_time()
-        env.config.disturbance_strength = 3.
-        env.config.motion_frequency_scale = 1.5
-        varied = forces_at_matching_time()
-        assert nominal[0] == varied[0]
-        np.testing.assert_array_equal(nominal[1], varied[1])
-        np.testing.assert_array_equal(nominal[2], varied[2])
     finally:
         env.close()

@@ -1,11 +1,11 @@
 """Actual-state 5D pose control with either weighted or lower-priority yaw."""
 import numpy as np
 from scipy.optimize import lsq_linear, minimize
-from .control import ENHANCED6_BOUNDED_DLS_V1, limit_norm
+from .control import ENHANCED7_CONTINUOUS_V1, limit_norm
 
 
 def pose_tasks(jacobian, position_error, actual_rotation, desired_rotation,
-               approach_local, closing_local, profile=ENHANCED6_BOUNDED_DLS_V1):
+               approach_local, closing_local, profile=ENHANCED7_CONTINUOUS_V1):
     """XYZ + two tilt components are independent of the desired tangent yaw.
 
     The remaining component is rotation about the desired approach axis. For
@@ -57,7 +57,7 @@ def bounded_ls(a, b, lower, upper):
 
 def solve_pose_yaw(primary, primary_request, yaw_row, yaw_request, q, ready,
                   joint_limits, lower, upper, mode, yaw_weight=.1,
-                  profile=ENHANCED6_BOUNDED_DLS_V1):
+                  profile=ENHANCED7_CONTINUOUS_V1):
     """Same actual-state tasks/bounds; change only the yaw optimization rule.
 
     weighted: residual scale .1 means squared yaw cost .01.

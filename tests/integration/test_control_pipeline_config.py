@@ -24,9 +24,9 @@ def args(options=()):
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
 def test_cli_and_direct_api_resolve_the_same_six_layers(name, robot):
     parsed = args(['--control-pipeline', name, '--robot', robot])
-    via_cli = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
+    via_cli = train.make_configured_env(parsed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     direct = VerticalDownRLCableGraspEnv(robot=robot, control_pipeline=name,
-        scenario_names=('id_static',)) if name != 'legacy' else None
+        scenario_names=('cable_two_wave_deformation_v1',)) if name != 'legacy' else None
     try:
         snapshot = via_cli.execution_configuration()['control_pipeline_config']
         assert validate_snapshot(snapshot) == snapshot
@@ -52,7 +52,7 @@ def test_cli_and_direct_api_resolve_the_same_six_layers(name, robot):
 def test_custom_snapshot_restores_full_contract_and_identical_physical_trace(robot):
     parsed = args(['--robot', robot, '--no-table-execution-guard',
                    '--ik-acceleration-soft-weight', '.3'])
-    original = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
+    original = train.make_configured_env(parsed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     restored = None
     try:
         snapshot = original.execution_configuration()['control_pipeline_config']
@@ -62,7 +62,7 @@ def test_custom_snapshot_restores_full_contract_and_identical_physical_trace(rob
         # JSON round trip also checks tuples/ndarrays have a portable identity.
         snapshot = json.loads(json.dumps(snapshot))
         restored = VerticalDownRLCableGraspEnv(robot=robot,
-            scenario_names=('id_static',), control_pipeline_config=snapshot)
+            scenario_names=('cable_two_wave_deformation_v1',), control_pipeline_config=snapshot)
         assert restored.execution_configuration()['control_pipeline_config'] == snapshot
         states = []
         for env in (original, restored):
@@ -119,7 +119,7 @@ def test_bad_snapshot_and_incompatible_robot_fail_before_execution():
 def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_path):
     parsed = args(['--no-table-execution-guard', '--ik-acceleration-soft-weight', '.2',
                    '--arm-acceleration-limits', '--ik-acceleration-constraints'])
-    env = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
+    env = train.make_configured_env(parsed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     try:
         audit = env.execution_configuration()
     finally:
@@ -136,7 +136,7 @@ def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_pat
     assert train.rl_config_from_args(resumed).arm_acceleration_limits_enabled is True
     assert train.rl_config_from_args(resumed).ik_acceleration_constraints_enabled is True
     assert train.rl_config_from_args(resumed).ik_acceleration_soft_weight == .2
-    restored = train.make_configured_env(resumed, seed=17, scenario_names=('id_static',))
+    restored = train.make_configured_env(resumed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     try:
         assert restored.execution_configuration()['control_pipeline_config'] == saved['control_pipeline_config']
     finally:
@@ -151,7 +151,7 @@ def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_pat
     fresh = args(['--control-pipeline-config', str(tmp_path/'training_config.json')])
     assert train.rl_config_from_args(fresh).ik_acceleration_soft_weight == .2
     assert fresh.table_execution_guard is False
-    copied = train.make_configured_env(fresh, seed=17, scenario_names=('id_static',))
+    copied = train.make_configured_env(fresh, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     try:
         assert copied.execution_configuration()['control_pipeline_config'] == saved['control_pipeline_config']
     finally:
@@ -161,9 +161,9 @@ def test_saved_pipeline_reaches_training_and_evaluation_and_cli_override(tmp_pat
 def test_conflicting_names_fail_and_old_alias_remains_usable():
     with pytest.raises(SystemExit):
         args(['--control-pipeline', 'legacy', '--controller-profile', 'enhanced7_continuous_v1'])
-    old = args(['--controller-profile', 'enhanced6_bounded_dls_v1'])
-    assert old.control_pipeline == 'enhanced6_bounded_dls_v1'
-    assert train.rl_config_from_args(old).yaw_control_mode == 'accumulated_target'
+    old = args(['--controller-profile', 'enhanced7_continuous_v1'])
+    assert old.control_pipeline == 'enhanced7_continuous_v1'
+    assert train.rl_config_from_args(old).yaw_control_mode == 'instantaneous'
 
 
 @pytest.mark.parametrize('acceleration', [False, None])
@@ -177,7 +177,7 @@ def test_reference_choices_reach_runtime_custom_snapshot_and_resume(tmp_path, ac
         'arm_velocity_limit_scale': scale,
     }}))
     parsed = args(['--rl-config-file', str(reference)])
-    env = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
+    env = train.make_configured_env(parsed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
     restored = None
     try:
         audit = env.execution_configuration()
@@ -201,7 +201,7 @@ def test_reference_choices_reach_runtime_custom_snapshot_and_resume(tmp_path, ac
         model = tmp_path/'model.zip'
         model.touch()
         resumed = args(['--resume', str(model)])
-        restored = train.make_configured_env(resumed, seed=17, scenario_names=('id_static',))
+        restored = train.make_configured_env(resumed, seed=17, scenario_names=('cable_two_wave_deformation_v1',))
         assert restored.execution_configuration()['control_pipeline_config'] == snapshot
     finally:
         env.close()
@@ -230,7 +230,7 @@ def test_recording_worker_receives_saved_lower_contract(tmp_path):
         table_execution_guard_enabled=False))
     worker = None
     try:
-        base.configure_nero_pd_gains('amplified_v1')
+        base.configure_nero_pd_gains('reference_v1')
         snapshot = base.control_pipeline_configuration()
         path = tmp_path/'pipeline.json'
         path.write_text(json.dumps(snapshot))
@@ -246,27 +246,6 @@ def test_recording_worker_receives_saved_lower_contract(tmp_path):
         base.close()
         if worker is not None:
             worker.close()
-
-
-@pytest.mark.parametrize('generic', [False, True])
-def test_nullable_historical_switch_and_optional_geometry_restore_exactly(tmp_path, generic):
-    from panda_cable_grasp.rl.environment import RLConfig
-    original = VerticalDownRLCableGraspEnv(robot='nero', control_pipeline='enhanced7_continuous_v1',
-        scenario_names=('id_static',), geometric_safety_enabled=generic,
-        rl_config=RLConfig(arm_acceleration_limits_enabled=None))
-    other = None
-    try:
-        snapshot = original.execution_configuration()['control_pipeline_config']
-        path = tmp_path/'pipeline.json'
-        path.write_text(json.dumps(snapshot))
-        parsed = args(['--control-pipeline-config', str(path)])
-        assert train.rl_config_from_args(parsed).arm_acceleration_limits_enabled is None
-        other = train.make_configured_env(parsed, seed=17, scenario_names=('id_static',))
-        assert other.execution_configuration()['control_pipeline_config'] == snapshot
-    finally:
-        original.close()
-        if other is not None:
-            other.close()
 
 
 def test_named_env_honors_explicit_false_and_adapter_configuration_restores():
@@ -290,16 +269,16 @@ def test_named_env_honors_explicit_false_and_adapter_configuration_restores():
             other.close()
 
 
-def test_table_parameters_and_actual_pd_overrides_survive_a_saved_contract():
+def test_table_parameters_and_reference_pd_survive_a_saved_contract():
     base = CableGraspEnv(EnvConfig(robot='nero', control_pipeline='enhanced7_continuous_v1',
         control_pipeline_overrides={'table_execution_guard_parameters': {'margin_m': .002}}))
     other = None
     try:
         base.step(base.ready_ctrl.copy())
         assert base._table_execution_guard.config.margin_m == .002
-        base.configure_nero_pd_gains('amplified_v1')
+        base.configure_nero_pd_gains('reference_v1')
         snapshot = base.control_pipeline_configuration()
-        assert snapshot['name'] == 'custom' and 'actuation.kp' in snapshot['overrides']
+        assert snapshot['name'] == 'custom' and 'actuation.kp' not in snapshot['overrides']
         other = CableGraspEnv(EnvConfig(robot='nero', control_pipeline_config=snapshot))
         other.step(other.ready_ctrl.copy())
         assert other._table_execution_guard.config.margin_m == .002
@@ -312,9 +291,9 @@ def test_table_parameters_and_actual_pd_overrides_survive_a_saved_contract():
 
 @pytest.mark.parametrize('module,required', [
     ('run_grasp', []),
-    ('run_dynamicvla', ['--scenario', 'id_static']),
-    ('run_diffusion_policy', ['--scenario', 'id_static', '--model', 'unused.zip']),
-    ('run_lowdim_diffusion_policy', ['--scenario', 'id_static', '--model', 'unused.zip', '--output-dir', 'unused']),
+    ('run_dynamicvla', ['--scenario', 'cable_two_wave_deformation_v1']),
+    ('run_diffusion_policy', ['--scenario', 'cable_two_wave_deformation_v1', '--model', 'unused.zip']),
+    ('run_lowdim_diffusion_policy', ['--scenario', 'cable_two_wave_deformation_v1', '--model', 'unused.zip', '--output-dir', 'unused']),
     ('run_pi05', ['--checkpoint', 'unused']),
 ])
 @pytest.mark.parametrize('name', CONTROL_PIPELINES)

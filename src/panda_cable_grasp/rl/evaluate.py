@@ -158,13 +158,6 @@ EPISODE_FIELDS = (
     "table_finger_collision_filter_alpha_final",
     "table_finger_actual_min_distance_m",
     "table_finger_predicted_min_distance_m",
-    "geometric_safety_enabled",
-    "geometric_safety_filter_count",
-    "geometric_safety_fence_steps",
-    "geometric_safety_probe_count",
-    "geometric_safety_min_distance_final_m",
-    "geometric_safety_min_distance_min_m",
-    "geometric_safety_termination",
     "policy_inference_mean_ms",
     "policy_inference_p95_ms",
     "goal_node_index", "goal_material_u", "goal_node_tolerance",
@@ -282,7 +275,7 @@ def resolve_scenario_names(
     scenario: str | None,
     distribution: str,
 ) -> tuple[str, ...] | None:
-    """Resolve an explicit registered test selection; legacy is opt-in only."""
+    """Resolve the selected core scenarios."""
 
     if scenario is not None:
         return (scenario,)
@@ -290,8 +283,6 @@ def resolve_scenario_names(
         return tuple(RL_L1_SCENARIOS)
     if distribution == "id":
         return tuple(list_scenario_names("id"))
-    if distribution == "legacy":
-        return None
     raise ValueError(f"unsupported test distribution: {distribution!r}")
 
 
@@ -409,7 +400,6 @@ class EpisodeDiagnostics:
     last_grasp_break_reason: str | None = None
     last_grasp_break_causal_class: str | None = None
     min_target_distance: float = math.inf
-    min_geometric_safety_distance: float = math.inf
     peak_grasp_lift_delta: float = 0.0
     peak_strict_success_hold: float = 0.0
     peak_lifted_fraction: float = 0.0
@@ -449,13 +439,6 @@ class EpisodeDiagnostics:
         target_distance = _finite_or_none(info.get("target_distance"))
         if isinstance(target_distance, (int, float)):
             self.min_target_distance = min(self.min_target_distance, float(target_distance))
-        safety_distance = _finite_or_none(
-            info.get("geometric_safety_min_distance")
-        )
-        if isinstance(safety_distance, (int, float)):
-            self.min_geometric_safety_distance = min(
-                self.min_geometric_safety_distance, float(safety_distance)
-            )
         self.peak_grasp_lift_delta = max(
             self.peak_grasp_lift_delta,
             float(_finite_or_none(info.get("grasp_lift_delta")) or 0.0),
@@ -614,7 +597,6 @@ def _manifest(
                 if args.scenario_names is not None
                 else None
             ),
-            "legacy_opt_in": args.scenario_names is None,
         },
         "workspace_conditioning": (None if env._workspace is None else {
             "mask": env._workspace.manifest(),
@@ -965,27 +947,6 @@ def _episode_row(
         "table_finger_predicted_min_distance_m": _finite_or_none(
             final_info.get("table_finger_predicted_min_distance")
         ),
-        "geometric_safety_enabled": bool(
-            final_info.get("geometric_safety_enabled", False)
-        ),
-        "geometric_safety_filter_count": int(
-            final_info.get("geometric_safety_filter_count", 0)
-        ),
-        "geometric_safety_fence_steps": int(
-            final_info.get("geometric_safety_fence_steps", 0)
-        ),
-        "geometric_safety_probe_count": int(
-            final_info.get("geometric_safety_probe_count", 0)
-        ),
-        "geometric_safety_min_distance_final_m": _finite_or_none(
-            final_info.get("geometric_safety_min_distance")
-        ),
-        "geometric_safety_min_distance_min_m": _finite_or_none(
-            diagnostics.min_geometric_safety_distance
-        ),
-        "geometric_safety_termination": (
-            final_info.get("termination_reason") == "geometric_safety_violation"
-        ),
         "policy_inference_mean_ms": (
             float(np.mean(inference_ms)) if inference_ms.size else None
         ),
@@ -1008,14 +969,12 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         action_mode=args.action_mode,
         robot=getattr(args, "robot", "panda"),
         seed=args.seed,
-        disturbance_strength=args.disturbance,
         episode_seconds=args.episode_seconds,
         scenario_names=args.scenario_names,
         dynamicvla_cameras_enabled=True,
-        geometric_safety_enabled=args.geometric_safety,
         frame_skip=getattr(args, "frame_skip", None),
         rl_config=evaluation_rl_config(args),
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
@@ -1025,8 +984,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         workspace_start_protocol=getattr(args, "workspace_start_protocol", "policy_from_initial_v2"),
         workspace_reset_attempts=getattr(args, "workspace_reset_attempts", 50),
         workspace_reset_seed_pool=getattr(args, 'workspace_reset_seed_pool', None),
-        replay_bank_dir=getattr(args, "replay_bank_dir", None),
-        replay_seed_fallback=getattr(args, "replay_seed_fallback", "resample"),
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+        initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
     )
     configure_target_evaluation(env, args, model)
     env = wrap_future_evaluation(env, args, model)
@@ -1480,14 +1439,12 @@ def run_viewer(args: argparse.Namespace, model: PPO) -> None:
         action_mode=args.action_mode,
         robot=getattr(args, "robot", "panda"),
         seed=args.seed,
-        disturbance_strength=args.disturbance,
         episode_seconds=args.episode_seconds,
         scenario_names=args.scenario_names,
         dynamicvla_cameras_enabled=True,
-        geometric_safety_enabled=args.geometric_safety,
         frame_skip=getattr(args, "frame_skip", None),
         rl_config=evaluation_rl_config(args),
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
@@ -1497,8 +1454,8 @@ def run_viewer(args: argparse.Namespace, model: PPO) -> None:
         workspace_start_protocol=getattr(args, "workspace_start_protocol", "policy_from_initial_v2"),
         workspace_reset_attempts=getattr(args, "workspace_reset_attempts", 50),
         workspace_reset_seed_pool=getattr(args, 'workspace_reset_seed_pool', None),
-        replay_bank_dir=getattr(args, "replay_bank_dir", None),
-        replay_seed_fallback=getattr(args, "replay_seed_fallback", "resample"),
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+        initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
     )
     configure_target_evaluation(env, args, model)
     env = wrap_future_evaluation(env, args, model)
@@ -1574,7 +1531,7 @@ def parse_args() -> argparse.Namespace:
     )
     from .workspace import add_workspace_arguments, WORKSPACE_SCENE_FAMILIES, ACTIVE_SCENARIO_FAMILIES, scene_family_argument
     add_workspace_arguments(parser)
-    parser.add_argument("--workspace-scene-family", type=scene_family_argument, metavar="{" + ",".join(ACTIVE_SCENARIO_FAMILIES) + "}", help="Active scene family; archived names remain accepted for saved configurations")
+    parser.add_argument("--workspace-scene-family", type=scene_family_argument, metavar="{" + ",".join(ACTIVE_SCENARIO_FAMILIES) + "}", help="Active scene family")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument('--future-geometry', action=argparse.BooleanOptionalAction, default=None,
                         help='Default: inherit checkpoint future-observation protocol; ordinary checkpoints remain current-only')
@@ -1585,7 +1542,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
-    parser.add_argument("--disturbance", type=float, default=1.5)
     parser.add_argument("--episode-seconds", type=float, default=15.0)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
@@ -1603,11 +1559,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--geometric-safety",
-        action="store_true",
-        help="enable the shared geometric robot-obstacle safety layer",
-    )
-    parser.add_argument(
         "--disable-singularity-avoidance",
         action="store_true",
         help=(
@@ -1616,7 +1567,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument('--ik-acceleration-constraints', action=argparse.BooleanOptionalAction, default=None,
-                        help='override saved acceleration-aware enhanced6 PPO IK; missing settings default off; '
+                        help='override saved acceleration-aware enhanced7 PPO IK; missing settings default off; '
                              'requires a checkpoint with joint acceleration limits enabled')
     parser.add_argument('--ik-acceleration-constraint-mode', choices=('soft', 'hard'), default=None,
                         help='override saved IK acceleration mode; historical missing modes are hard')
@@ -1626,7 +1577,7 @@ def parse_args() -> argparse.Namespace:
         "--frame-skip",
         type=int,
         default=None,
-        help="override env frame_skip (control substeps) for replay scenarios",
+        help="override the number of MuJoCo substeps per control step",
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
@@ -1636,11 +1587,10 @@ def parse_args() -> argparse.Namespace:
     )
     selection.add_argument(
         "--distribution",
-        choices=("l1", "id", "legacy"),
+        choices=("l1", "id"),
         default="l1",
         help=(
-            "scenario distribution; l1 matches the current PPO evaluation, "
-            "while legacy must be selected explicitly"
+            "registered core scenario distribution"
         ),
     )
     parser.add_argument("--speed", type=float, default=1.0)

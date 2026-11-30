@@ -24,7 +24,7 @@ from stable_baselines3.common.vec_env import (
     VecMonitor,
 )
 
-from ..scenarios.registry import list_scenario_names
+from ..scenarios.registry import CORE_SCENARIO_NAMES, SHAPE_BANK_NAME, list_scenario_names
 from ..env.recovery import RECOVERY_FIELDS, RecoverySummary, recovery_fields
 from ..env.environment import (
     PUBLIC_SUCCESS_CONFIRMED_GRASP_VERSION,
@@ -48,16 +48,11 @@ from .pointcloud import (
 )
 
 
-RL_L1_SCENARIOS = (
-    "id_static",
-    "id_rigid_l1_nominal",
-    "id_shape_nominal_current",
-    "id_combined_l1_nominal",
-)
+RL_L1_SCENARIOS = CORE_SCENARIO_NAMES
 RL_L1_CURRICULUM_STAGES = (
-    ("id_static",),
-    ("id_shape_nominal_current", "id_rigid_l1_nominal"),
-    ("id_combined_l1_nominal",),
+    ("cable_static_v1",),
+    ("cable_two_wave_deformation_v1", "cable_directed_motion_v1"),
+    ("cable_combined_motion_v1",),
 )
 RL_INTERFACE_VERSION = "baseline_v4"
 
@@ -88,18 +83,18 @@ def build_l1_curriculum_training_mixes(
     stage1_component = (1.0 - stage1_static_replay) / 2.0
     stage2_component = stage2_component_replay / 2.0
     return (
-        (("id_static", 1.0),),
+        (("cable_static_v1", 1.0),),
         (
-            ("id_static", stage1_static_replay),
-            ("id_shape_nominal_current", stage1_component),
-            ("id_rigid_l1_nominal", stage1_component),
+            ("cable_static_v1", stage1_static_replay),
+            ("cable_two_wave_deformation_v1", stage1_component),
+            ("cable_directed_motion_v1", stage1_component),
         ),
         (
-            ("id_static", stage2_static_replay),
-            ("id_shape_nominal_current", stage2_component),
-            ("id_rigid_l1_nominal", stage2_component),
+            ("cable_static_v1", stage2_static_replay),
+            ("cable_two_wave_deformation_v1", stage2_component),
+            ("cable_directed_motion_v1", stage2_component),
             (
-                "id_combined_l1_nominal",
+                "cable_combined_motion_v1",
                 1.0 - stage2_static_replay - stage2_component_replay,
             ),
         ),
@@ -184,9 +179,7 @@ def resolve_global_schedule(args, saved, starting_timesteps):
         if continuation_total < max(starting_timesteps, result['total_timesteps']):
             raise ValueError('Continuation budget cannot shorten the saved horizon or progress')
         previous_total = result.get('continuation_total_timesteps', continuation_total)
-        if previous_total != continuation_total and not (
-            getattr(args, 'target_dynamic_course', False) and continuation_total > previous_total
-        ):
+        if previous_total != continuation_total:
             raise ValueError('Continuation budget differs from checkpoint')
         result['continuation_total_timesteps'] = continuation_total
     elif result.get('continuation_total_timesteps'):
@@ -224,18 +217,13 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
             default = getattr(args, argument, None)
             if default is not None:
                 values.setdefault(field, default)
-        values["target_reward_profile"] = getattr(args, "target_reward_profile", "legacy")
+        values["target_reward_profile"] = getattr(args, "target_reward_profile", None)
         if getattr(args, 'target_selection_course', None) is not None:
             values['target_selection_course'] = bool(args.target_selection_course)
         if getattr(args, 'target_selection_wide_reward', None) is not None:
             values['target_selection_wide_reward'] = bool(args.target_selection_wide_reward)
         if values["target_reward_profile"] == "session_target_e7_v1":
             values.update(target_node_task=True, target_node_tolerance=2, lift_only_mode_enabled=True)
-        if (values["target_reward_profile"] in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"}
-                and (inherited is None or getattr(args, 'resume_legacy_full6', False))):
-            values.update(target_node_task=True, target_node_tolerance=2,
-                          target_position_reward_radius=4,
-                          target_wrong_event_penalty=2., target_wrong_event_cap=8.)
         if getattr(args, 'ordinary_reward_profile', None) is not None:
             values['ordinary_reward_profile'] = args.ordinary_reward_profile
         if getattr(args, 'action_workspace', None):
@@ -264,7 +252,7 @@ def rl_config_from_args(args: argparse.Namespace) -> RLConfig:
         lift_only_mode_enabled=bool(getattr(args, "lift_only_mode", False)),
         action_workspace_path=str(args.action_workspace.resolve()) if getattr(args, 'action_workspace', None) else None,
         action_workspace_sha256=(__import__('hashlib').sha256(args.action_workspace.read_bytes()).hexdigest() if getattr(args, 'action_workspace', None) else None),
-        target_reward_profile=getattr(args, "target_reward_profile", "legacy"),
+        target_reward_profile=getattr(args, "target_reward_profile", None),
         target_selection_course=bool(getattr(args, 'target_selection_course', False)),
         target_selection_wide_reward=bool(getattr(args, 'target_selection_wide_reward', False)),
         target_node_task=getattr(args, "target_node_task", False),
@@ -310,8 +298,7 @@ def configure_ordinary_reward_default(args: argparse.Namespace) -> None:
     args.ordinary_reward_profile = values.get('ordinary_reward_profile',
         saved.get('ordinary_reward_profile'))
     if args.ordinary_reward_profile is None:
-        args.ordinary_reward_profile = ('legacy' if args.target_node_task or args.resume is not None
-                                        else 'session_height_v1')
+        args.ordinary_reward_profile = "session_height_v1"
 
 
 def configure_action_workspace_default(args: argparse.Namespace) -> None:
@@ -384,16 +371,14 @@ def make_configured_env(
         action_mode=args.action_mode,
         robot=getattr(args, "robot", "panda"),
         seed=seed,
-        disturbance_strength=args.disturbance,
         episode_seconds=args.episode_seconds,
         dynamicvla_cameras_enabled=pointcloud,
         scenario_names=scenario_names,
         rl_config=rl_config_from_args(args),
-        geometric_safety_enabled=args.geometric_safety,
         table_finger_collision_filter_enabled=(
             not args.disable_table_finger_collision_filter
         ),
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         target_workspace=getattr(args, "target_workspace", None),
@@ -402,8 +387,8 @@ def make_configured_env(
         workspace_start_protocol=getattr(args, "workspace_start_protocol", "policy_from_initial_v2"),
         workspace_reset_attempts=getattr(args, "workspace_reset_attempts", 50),
         workspace_reset_seed_pool=getattr(args, "workspace_reset_seed_pool", None),
-        replay_bank_dir=getattr(args, "replay_bank_dir", None),
-        replay_seed_fallback=getattr(args, "replay_seed_fallback", "resample"),
+        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+        initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
     )
     env.base_env.config.contact_read_cache_enabled = getattr(args, 'contact_read_cache', True)
     if getattr(args, "workspace_curriculum", False):
@@ -426,7 +411,7 @@ def make_configured_env(
         if getattr(args, 'target_selection_course', False):
             from .target_selection import configure_selection, PairedTargetResets
             configure_selection(env, args.resume, args.workspace_scene_family)
-            with np.load(args.replay_bank_dir/'replay_src_shape_fixed080_collision_v1.npz') as bank:
+            with np.load(args.initial_shape_bank_dir/f"{SHAPE_BANK_NAME}.npz") as bank:
                 seeds = bank['seeds'].copy()
             env = PairedTargetResets(env, seeds, seed)
         else:
@@ -449,15 +434,6 @@ def make_worker(rank: int, args: argparse.Namespace):
             args.training_distribution == "l1"
             and args.curriculum_stage_steps > 0
         ):
-            if getattr(args, 'rollout_ability_curriculum', False):
-                if getattr(args, 'range_motion_curriculum', False):
-                    from .range_curriculum import configure_env
-                    configure_env(env,args.rollout_initial_phase,args.range_initial_state.get('evidence'))
-                else:
-                    from .rollout_curriculum import configure_env
-                    configure_env(env, args.rollout_initial_phase, args.workspace_scene_family,
-                                  getattr(args, 'rollout_initial_sampling', None))
-                return env
             initial_mix = args.curriculum_training_mixes[0]
             env.set_training_scenario_distribution(
                 tuple(name for name, _ in initial_mix),
@@ -480,9 +456,9 @@ def make_eval_worker(rank: int, args: argparse.Namespace):
         bind_worker(args, rank, evaluation=True)
         from copy import copy
         eval_args = copy(args)
-        if getattr(args, "eval_replay_bank_dir", None) is not None:
-            eval_args.replay_bank_dir = args.eval_replay_bank_dir
-            eval_args.replay_seed_fallback = "error"
+        if getattr(args, "eval_initial_shape_bank_dir", None) is not None:
+            eval_args.initial_shape_bank_dir = args.eval_initial_shape_bank_dir
+            eval_args.initial_shape_seed_fallback = "error"
         if getattr(args, "eval_seed_pool_size", 0) > 0:
             eval_args.workspace_reset_seed_pool = (args.eval_seed, args.eval_seed_pool_size)
         return make_configured_env(
@@ -1034,7 +1010,7 @@ def parse_args() -> argparse.Namespace:
     from .workspace import add_workspace_arguments, WORKSPACE_SCENE_FAMILIES, ACTIVE_SCENARIO_FAMILIES, scene_family_argument
     add_workspace_arguments(parser)
     parser.add_argument("--workspace-curriculum", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--eval-replay-bank-dir", type=Path,
+    parser.add_argument("--eval-initial-shape-bank-dir", type=Path,
                         help="separate held-out replay bank; uses strict bank seed matching")
     parser.add_argument("--eval-seed-pool-size", type=int, default=0,
                         help="conditioned eval reset retry pool starting at eval-seed; 0 disables")
@@ -1042,7 +1018,7 @@ def parse_args() -> argparse.Namespace:
         metavar="{" + ",".join(ACTIVE_SCENARIO_FAMILIES) + "}",
         help="Active scene family; archived family names remain accepted for saved configurations")
     parser.add_argument("--target-node-task", action="store_true")
-    parser.add_argument("--target-reward-profile", choices=("legacy", "session_target_e7_v1", "tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"), default=None)
+    parser.add_argument("--target-reward-profile", choices=("session_target_e7_v1",), default=None)
     parser.add_argument("--rl-config-file", type=Path,
                         help="explicit reference RLConfig JSON; preserves its non-target reward/action values")
     parser.add_argument('--arm-acceleration-limits', action=argparse.BooleanOptionalAction, default=None,
@@ -1058,7 +1034,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--arm-velocity-limits', action=argparse.BooleanOptionalAction, default=None,
                         help='override saved arm speed guards; gripper speed and position bounds remain')
     parser.add_argument('--arm-velocity-limit-scale', type=float, default=None,
-                        help='scale all enhanced6 arm speed guards; actuator dynamics and gripper unchanged')
+                        help='scale all enhanced7 arm speed guards; actuator dynamics and gripper unchanged')
     parser.add_argument('--penalty-ramp-reference-workers', type=int, default=None,
                         help='scratch ramp duration reference, independent of actual worker count')
     parser.add_argument("--resume-legacy-full6", action="store_true",
@@ -1068,8 +1044,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-node-tolerance", type=int, default=2)
     parser.add_argument('--target-selection-course', action=argparse.BooleanOptionalAction, default=None,
                         help='opt-in paired-state target selection course and bounded wrong-grasp feedback')
-    parser.add_argument('--target-dynamic-course', action='store_true',
-                        help='continue a target model with the fixed five-million-step dynamic course')
     parser.add_argument("--warm-start", type=Path, default=None,
                         help="expand a compatible state99 PPO into a fresh target-node109 PPO")
     parser.add_argument('--target-scratch-init', action='store_true',
@@ -1089,7 +1063,6 @@ def parse_args() -> argparse.Namespace:
                         help='Linux: pin workers to distinct physical cores balanced across NUMA nodes')
     parser.add_argument('--contact-read-cache', action=argparse.BooleanOptionalAction, default=True,
                         help='reuse contact reads within a controlled step, invalidated on physics updates')
-    parser.add_argument("--disturbance", type=float, default=1.5)
     parser.add_argument("--episode-seconds", type=float, default=15.0)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
@@ -1138,11 +1111,6 @@ def parse_args() -> argparse.Namespace:
             "normal renders the stock scene; gripper_hidden parks gripper "
             "geoms in a disabled render group; mixed samples per episode"
         ),
-    )
-    parser.add_argument(
-        "--geometric-safety",
-        action=argparse.BooleanOptionalAction, default=False,
-        help="enable the shared geometric robot-obstacle safety layer",
     )
     from .target_defaults import add_table_finger_filter_arguments
     add_table_finger_filter_arguments(parser)
@@ -1198,14 +1166,14 @@ def parse_args() -> argparse.Namespace:
         help="per-worker control steps used to ramp safety penalties from 0 to 1",
     )
     parser.add_argument(
-        "--training-distribution", choices=("legacy", "l1", "id"), default="l1",
+        "--training-distribution", choices=("l1", "id"), default="l1",
         help=(
             "l1 uses the four nominal L1 curriculum scenes; id samples the "
-            "entire frozen ID registry; legacy preserves the old shape-only task"
+            "the registered ID scenarios"
         ),
     )
     parser.add_argument(
-        "--eval-distribution", choices=("legacy", "l1", "id"), default="l1",
+        "--eval-distribution", choices=("l1", "id"), default="l1",
         help="strict-eval distribution; l1 is the four nominal L1 motion strata",
     )
     parser.add_argument(
@@ -1301,10 +1269,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-seed", type=int, default=20270804)
     parser.add_argument("--device", default="cpu", help="cpu, cuda or auto")
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument('--execution-profile', choices=('nero', 'panda', 'legacy'), default=None,
-                        help='fresh default: NERO vertical-down enhanced6 with table guard; '
+    parser.add_argument('--execution-profile', choices=('nero', 'panda'), default=None,
+                        help='fresh default: NERO vertical-down enhanced7 with table guard; '
                              'panda selects Panda with the same task/controller and NERO base position; '
-                             'legacy selects historical Panda/task_space/legacy; resume inherits saved execution '
+                             'resume inherits saved execution '
                              'unless a profile is explicitly requested; individual flags take priority')
     parser.add_argument(
         "--restart-schedules-on-resume", action="store_true",
@@ -1315,18 +1283,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(robot=None, action_mode=None, controller_profile=None,
                         table_execution_guard=None)
-    parser.add_argument('--ordinary-reward-profile', choices=('legacy', 'physical_progress_v1', 'physical_progress_v2', 'session_height_v1'), default=None,
+    parser.add_argument('--ordinary-reward-profile', choices=('session_height_v1',), default=None,
                         help='fresh ordinary default: session_height_v1; saved configurations retain their reward profile')
     parser.add_argument('--lift-only-mode', action=argparse.BooleanOptionalAction, default=None,
                         help='fresh ordinary session_height_v1 default: geometry-only cable-lift success and rewards; '
                              '--no-lift-only-mode restores grasp-gated behavior; saved/reference settings are preserved')
-    parser.add_argument('--ordered-ability-curriculum', action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument('--range-motion-curriculum', action=argparse.BooleanOptionalAction, default=False,
-        help='Continuous independent motion parameters with per-cell training episode gates')
-    parser.add_argument('--rollout-ability-curriculum', action=argparse.BooleanOptionalAction, default=None,
-                        help='Fresh ordinary default: seven-scene training-episode promotion without independent evaluation')
-    parser.add_argument('--rollout-gate-profile', choices=('strict', 'fast', 'consolidate'), default='fast',
-                        help='Per-scene promotion thresholds; fast uses 40/50/40%% and one complete window')
     parser.add_argument('--schedule-total-timesteps', type=int, default=0,
                         help='Global schedule horizon; preserved in checkpoint across continuations')
     parser.add_argument('--continuation-total-timesteps', type=int, default=0,
@@ -1340,8 +1301,6 @@ def parse_args() -> argparse.Namespace:
         '--disable-action-workspace', action='store_true',
         help='Disable the default measured TCP execution map for a fresh compatible PPO run',
     )
-    parser.add_argument('--ordinary-family-curriculum', action=argparse.BooleanOptionalAction, default=None,
-                        help='Map ordinary L1 curriculum to the selected placement family; enabled by default rollout course')
     parser.add_argument('--target-selection-wide-reward', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     from .target_defaults import configure_target_training_defaults
@@ -1369,7 +1328,7 @@ def parse_args() -> argparse.Namespace:
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
     if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
-            or args.replay_bank_dir is None):
+            or args.initial_shape_bank_dir is None):
         parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
     if args.target_scratch_init and (args.warm_start is not None or not args.target_selection_course):
         parser.error('--target-scratch-init requires the target selection course and forbids --warm-start')
@@ -1379,12 +1338,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(str(error))
     if args.robot not in ROBOT_SPECS or args.action_mode not in ('task_space', 'task_space_vertical_down', 'joint_target'):
         parser.error('Saved robot/action mode is unsupported; specify the intended execution settings')
-    if args.controller_profile not in ('legacy', *FULL6_CONTROLLER_PROFILES):
+    if args.controller_profile not in FULL6_CONTROLLER_PROFILES:
         parser.error('Unsupported saved controller profile')
-    if args.table_execution_guard and args.controller_profile not in FULL6_CONTROLLER_PROFILES:
-        parser.error('Table execution guard requires enhanced6; explicitly disable it for a legacy controller')
-    if args.target_reward_profile in {"tolerance_progress_v2", "tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} and not args.target_node_task:
-        parser.error("tolerance_progress_v2/v3/v4/v5 requires --target-node-task")
     if args.eval_seed_pool_size < 0:
         parser.error("eval seed pool size must be nonnegative")
     if args.eval_freq > 0 and args.eval_seed_pool_size and args.eval_seed_pool_size <= args.eval_episodes:
@@ -1400,8 +1355,7 @@ def parse_args() -> argparse.Namespace:
         except (ValueError, OSError, TypeError) as error:
             parser.error(str(error))
     if args.workspace_scene_family:
-        if not args.ordinary_family_curriculum:
-            args.curriculum_stage_steps = 0
+        args.curriculum_stage_steps = 0
         if args.training_scenarios:
             parser.error("Workspace scene family cannot be combined with an explicit training scenario list")
         args.training_scenarios = ",".join(WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family])
@@ -1413,8 +1367,6 @@ def parse_args() -> argparse.Namespace:
             ActionWorkspace(args.action_workspace)
         except (ValueError, KeyError, OSError) as error:
             parser.error(str(error))
-    if args.ordinary_family_curriculum and (args.target_node_task or args.workspace_scene_family not in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1', 'cable_x075_sector_speed_v1', 'cable_x075_sector_speed_v2', 'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1')):
-        parser.error('Ordinary family curriculum requires an explicit cable x075 scene family')
     if args.target_workspace is not None:
         if not args.target_node_task or args.observation_mode != "state":
             parser.error("Target workspace requires target-node task and state observations")
@@ -1469,8 +1421,6 @@ def parse_args() -> argparse.Namespace:
                 parser.error("training scenario weights must have positive mass")
             args.training_scenario_weights = weights
         args.training_scenario_names = names
-    elif args.training_distribution == "legacy":
-        args.training_scenario_names = None
     elif args.training_distribution == "l1":
         args.training_scenario_names = list(RL_L1_SCENARIOS)
     else:
@@ -1484,8 +1434,6 @@ def parse_args() -> argparse.Namespace:
         ]
     elif args.training_scenarios:
         args.eval_scenario_names = list(args.training_scenario_names)
-    elif resolved_eval_distribution == "legacy":
-        args.eval_scenario_names = None
     elif resolved_eval_distribution == "l1":
         args.eval_scenario_names = list(RL_L1_SCENARIOS)
     else:
@@ -1507,7 +1455,6 @@ def parse_args() -> argparse.Namespace:
         args.entropy_coef_initial,
         args.entropy_coef_final,
         args.target_kl,
-        args.disturbance,
         args.episode_seconds,
         args.height_band_low_m,
         args.height_band_high_m,
@@ -1537,8 +1484,6 @@ def parse_args() -> argparse.Namespace:
         parser.error("--n-epochs must be positive")
     if args.target_kl < 0.0:
         parser.error("--target-kl must be non-negative")
-    if args.disturbance < 0.0:
-        parser.error("disturbance strength must be non-negative")
     if args.episode_seconds <= 0.0:
         parser.error("--episode-seconds must be positive")
     if args.height_band_low_m <= 0.0:
@@ -1599,46 +1544,8 @@ def parse_args() -> argparse.Namespace:
     except ValueError as error:
         parser.error(str(error))
     args.curriculum_stages = RL_L1_CURRICULUM_STAGES
-    if args.ordinary_family_curriculum:
-        suffix = {'cable_x075_force_v1': '_x075_force_v1', 'cable_x075_surface_v1': '_x075_surface_v1', 'cable_x075_sector_speed_v1': '_x075_sector_speed_v1', 'cable_x075_sector_speed_v2': '_x075_sector_speed_v2'}.get(args.workspace_scene_family, '_x075_v1')
-        variant = lambda name: 'dev_' + name.removeprefix('id_') + suffix
-        if args.workspace_scene_family in {'cable_x075_sector_speed_v3', 'cable_x075_fixed080_collision_v1', 'cable_x075_two_wave_period2_v1'}:
-            from ..scenarios.registry import CABLE_X075_SOURCE_NAMES
-            variants = dict(zip(CABLE_X075_SOURCE_NAMES, WORKSPACE_SCENE_FAMILIES[args.workspace_scene_family]))
-            variant = variants.__getitem__
-        static = (variant('id_static'), variant('id_static_midshape_v1'))
-        component = (variant('id_shape_nominal_current'), variant('id_rigid_l1_nominal'),
-                     variant('id_rigid_l1_midshape_v1'), variant('id_rigid_replay_shape_nominal'))
-        combined = (variant('id_combined_l1_nominal'),)
-        args.curriculum_stages = (static, component, combined)
-        a = args.curriculum_stage1_static_replay
-        b = args.curriculum_stage2_static_replay
-        c = args.curriculum_stage2_component_replay
-        args.curriculum_training_mixes = (
-            tuple((n, 1 / len(static)) for n in static),
-            tuple((n, a / len(static)) for n in static) + tuple((n, (1-a) / len(component)) for n in component),
-            tuple((n, b / len(static)) for n in static) + tuple((n, c / len(component)) for n in component) + ((combined[0], 1-b-c),),
-        )
-    if args.range_motion_curriculum:
-        if args.workspace_scene_family not in (None, 'cable_x075_v1'):
-            parser.error('Range curriculum retains its original scene family')
-        args.rollout_ability_curriculum = True
-        if args.eval_workers != 0 or args.target_node_task:
-            parser.error('Range curriculum requires 0 eval workers and ordinary non-target-node PPO')
-    if args.rollout_ability_curriculum:
-        args.ordered_ability_curriculum = True
-        if args.eval_freq != 0:
-            parser.error('Rollout curriculum requires --eval-freq 0')
     if args.schedule_total_timesteps < 0 or (args.schedule_total_timesteps and args.restart_schedules_on_resume):
         parser.error('Global schedule horizon must be nonnegative and cannot restart on resume')
-    if args.ordered_ability_curriculum:
-        if not args.ordinary_family_curriculum or args.curriculum_stage_steps <= 0 or (not args.rollout_ability_curriculum and (args.eval_episodes != 20 or args.eval_seed_pool_size != 50)):
-            parser.error('Ordered curriculum requires ordinary family curriculum, enabled stages, 20 episodes per target and 50 seed pool')
-        from .ordered_curriculum import structure_for_family
-        args.curriculum_stages, args.curriculum_training_mixes = structure_for_family(args.workspace_scene_family)
-        if args.rollout_ability_curriculum:
-            from .rollout_curriculum import structure_for
-            args.curriculum_stages, _, args.curriculum_training_mixes = structure_for(args.rollout_gate_profile, args.workspace_scene_family)
     if (
         args.training_distribution != "l1"
         and args.curriculum_stage_steps > 0
@@ -1682,20 +1589,10 @@ def parse_args() -> argparse.Namespace:
                 "--resume checkpoint uses a different RL action interface and "
                 "cannot be continued safely"
             )
-    if args.rollout_ability_curriculum:
-        if args.range_motion_curriculum:
-            from .range_curriculum import checkpoint_state
-            args.range_initial_state=checkpoint_state(args.resume)
-            args.rollout_initial_phase=args.range_initial_state.get('phase',0)
-        else:
-            from .rollout_curriculum import checkpoint_phase, checkpoint_terminal_sampling
-            args.rollout_initial_phase = checkpoint_phase(args.resume, args.rollout_gate_profile, args.workspace_scene_family)
-            args.rollout_initial_sampling = checkpoint_terminal_sampling(
-                args.resume, args.rollout_gate_profile, args.workspace_scene_family)
     if not rl_config_from_args(args).arm_velocity_limits_enabled:
         if (args.robot != 'nero' or args.controller_profile not in FULL6_CONTROLLER_PROFILES
                 or args.action_mode != 'task_space_vertical_down'):
-            parser.error('Uncapped arm execution is validated only for NERO enhanced6 vertical-down task space')
+            parser.error('Uncapped arm execution is validated only for NERO enhanced7 vertical-down task space')
     if args.penalty_ramp_reference_workers is not None:
         if args.penalty_ramp_reference_workers < 1 or args.resume is not None:
             parser.error('penalty-ramp-reference-workers requires a positive value and scratch training')
@@ -1710,7 +1607,7 @@ def parse_args() -> argparse.Namespace:
             parser.error('A speed limit scale requires enabled arm velocity guards')
         if (args.robot != 'nero' or args.controller_profile not in FULL6_CONTROLLER_PROFILES
                 or args.action_mode != 'task_space_vertical_down'):
-            parser.error('Scaled arm guards are validated only for NERO enhanced6 vertical-down task space')
+            parser.error('Scaled arm guards are validated only for NERO enhanced7 vertical-down task space')
     from .future_geometry import resolve_future_mode
     from .target_defaults import checkpoint_configuration
     try:
@@ -1794,7 +1691,7 @@ def main() -> None:
         if actual['robot_execution_layout'] != expected_execution['robot_execution_layout']:
             raise RuntimeError(f'Worker {rank} robot layout disagrees with checked environment')
         for key in ('robot', 'frame_skip', 'gripper_finger_velocity_limit',
-                    'table_execution_guard_enabled', 'geometric_safety_enabled'):
+                    'table_execution_guard_enabled'):
             if actual['env_config'][key] != expected_execution['env_config'][key]:
                 raise RuntimeError(f'Worker {rank} execution configuration disagrees: {key}')
         enabled = expected_rl['arm_velocity_limits_enabled']
@@ -1968,16 +1865,6 @@ def main() -> None:
         and args.curriculum_stage_steps > 0
     ):
         curriculum_class = MotionCurriculumCallback
-        if args.rollout_ability_curriculum:
-            if args.range_motion_curriculum:
-                from .range_curriculum import RangeMotionCurriculum
-                curriculum_class = RangeMotionCurriculum
-            else:
-                from .rollout_curriculum import RolloutMotionCurriculum
-                curriculum_class = RolloutMotionCurriculum
-        elif args.ordered_ability_curriculum:
-            from .ordered_curriculum import OrderedMotionCurriculum
-            curriculum_class = OrderedMotionCurriculum
         curriculum_callback = curriculum_class(
             stages=args.curriculum_stages,
             update_every=args.curriculum_update_steps,
@@ -1986,14 +1873,8 @@ def main() -> None:
             secured_rate=args.curriculum_secured_rate,
             success_rate=args.curriculum_success_rate,
             training_mixes=args.curriculum_training_mixes,
-            **(dict(output_dir=args.output, initial_phase=args.rollout_initial_phase,
-                    gate_profile=args.rollout_gate_profile) if args.rollout_ability_curriculum else {}),
-            **(dict(scene_family=args.workspace_scene_family) if args.rollout_ability_curriculum and not args.range_motion_curriculum else {}),
         )
-        if args.rollout_ability_curriculum:
-            callback_items.insert(0, curriculum_callback)
-        else:
-            callback_items.append(curriculum_callback)
+        callback_items.append(curriculum_callback)
     eval_env: VecEnv | None = None
     if args.eval_freq > 0:
         eval_factories = [
@@ -2004,9 +1885,6 @@ def main() -> None:
         else:
             eval_env = SubprocVecEnv(eval_factories, start_method="spawn")
         evaluation_class = StrictSuccessEvalCallback
-        if args.ordered_ability_curriculum:
-            from .ordered_curriculum import OrderedSuccessEval
-            evaluation_class = OrderedSuccessEval
         callback_items.append(evaluation_class(
             eval_env,
             args.output / "evaluation",
@@ -2020,8 +1898,6 @@ def main() -> None:
     if args.target_reward_profile == "session_target_e7_v1":
         if args.target_selection_course:
             from .target_selection import SelectionCurriculum
-            if args.target_dynamic_course:
-                from .target_dynamic import DynamicTargetCurriculum as SelectionCurriculum
             callback_items.insert(0, SelectionCurriculum(args.output, args.workspace_scene_family,
                 wide=args.target_selection_wide_reward,
                 pregrasp=rl_config_from_args(args).target_selection_pregrasp_reward,
@@ -2052,7 +1928,7 @@ def main() -> None:
             callbacks='live worker-aligned arrivals' if use_async else 'vector steps',
             setters='queued between worker steps' if use_async else 'synchronous',
             exact_final_budget=(use_async or args.ordinary_reward_profile == 'session_height_v1'
-                                or args.rollout_ability_curriculum)),
+                                )),
         "execution_profile_requested": args.execution_profile,
         "execution_defaults_source": args.execution_defaults_source,
         "robot": args.robot,
@@ -2062,7 +1938,6 @@ def main() -> None:
         "ready_action_version": READY_ACTION_VERSION,
         "rl_config_resolution": args.rl_config_resolution,
         "environment_config_resolution": args.environment_config_resolution,
-        "ordered_ability_curriculum": args.ordered_ability_curriculum,
         "observation_mode": args.observation_mode,
         "observation_interface_version": "target_node_state_v1" if args.target_node_task else "baseline_state_v1",
         "target_node_task": args.target_node_task,
@@ -2072,29 +1947,14 @@ def main() -> None:
         "penalty_ramp_schedule": model.penalty_ramp_schedule,
         "penalty_ramp_start_scales": {kind: vector_env.env_method('_penalty_ramp_scale', kind)[0]
                                        for kind in ('height', 'safety')},
-        "lift_progress_accounting_version": (
-            "physical_node_release_bounded_debit_v2" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
-            else "episode_credit_bounded_debit_v1" if args.target_reward_profile in {"tolerance_progress_v3", "tolerance_progress_v4", "tolerance_progress_v5"}
-            else "episode_high_water_unbounded_debit_v2" if args.target_reward_profile == "tolerance_progress_v2"
-            else "legacy"
-        ),
-        "approach_progress_accounting_version": (
-            "continuous_geometric_potential_v1" if not args.target_node_task and args.ordinary_reward_profile == "session_height_v1"
-            else "episode_credit_bounded_debit_v1" if args.target_reward_profile in {"tolerance_progress_v4", "tolerance_progress_v5", "tolerance_progress_v6"} else "legacy_phase_gated"),
+        "lift_progress_accounting_version": "session_reversible_bounded_balance_v1",
+        "approach_progress_accounting_version": "continuous_geometric_potential_v1",
         "lift_reward_holding_version": (
             "target_cable_lift_geometry_v1" if rl_config_from_args(args).lift_only_mode_enabled
-            else "confirmed_distance_contact_grace_v3_no_aperture" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
-            else "current_bilateral_distance_v2_no_aperture" if args.target_reward_profile == "tolerance_progress_v5"
-            else "confirmed_grasp_grace_v1"),
-        "lift_reward_contact_grace_seconds": (
-            vector_env.env_method('_lift_reward_contact_grace_seconds')[0]
-            if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"}) else 0.0),
-        "secured_grasp_accounting_version": (
-            "confirmed_distance_contact_grace_v3_no_aperture" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
-            else "raw_confirm_then_secured_grace_v2_no_aperture"),
-        "secured_contact_grace_seconds": (
-            vector_env.env_method('_lift_reward_contact_grace_seconds')[0]
-            if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"}) else None),
+            else "confirmed_distance_contact_grace_v3_no_aperture"),
+        "lift_reward_contact_grace_seconds": vector_env.env_method('_lift_reward_contact_grace_seconds')[0],
+        "secured_grasp_accounting_version": "confirmed_distance_contact_grace_v3_no_aperture",
+        "secured_contact_grace_seconds": vector_env.env_method('_lift_reward_contact_grace_seconds')[0],
         "reference_rl_config_file": str(args.rl_config_file.resolve()) if args.rl_config_file else None,
         "resume_legacy_full6_requested": args.resume_legacy_full6,
         "resume_interface_migration": ("frozen full6_workspace_target_node_v1 -> formal bounded DLS and physical_holding_v2" if args.resume_legacy_full6 else None),
@@ -2117,7 +1977,6 @@ def main() -> None:
         "grasp_aperture_qualification_enabled": False,
         "hold_reward_timer_version": (
             "public_success_lift_geometry_hold_v1" if rl_config_from_args(args).lift_only_mode_enabled
-            else "public_success_hold_v1" if (args.target_reward_profile == "tolerance_progress_v6" or args.ordinary_reward_profile in {"physical_progress_v1", "physical_progress_v2"})
             else "strict_height_band_hold_v1"),
         "arm_acceleration_limit_enabled": expected_execution['env_config']['arm_acceleration_limit_enabled'],
         "ik_acceleration_constraints_enabled": rl_config_from_args(args).ik_acceleration_constraints_enabled,
@@ -2138,11 +1997,10 @@ def main() -> None:
         "workspace_curriculum": args.workspace_curriculum,
         "workspace_scene_family": args.workspace_scene_family,
         "workspace_stages": resolved_workspace_stages,
-        "replay_bank_dir": (str(args.replay_bank_dir.resolve()) if args.replay_bank_dir else None),
-        "replay_seed_fallback": args.replay_seed_fallback,
-        "eval_replay_bank_dir": str(args.eval_replay_bank_dir.resolve()) if args.eval_replay_bank_dir else None,
+        "initial_shape_bank_dir": (str(args.initial_shape_bank_dir.resolve()) if args.initial_shape_bank_dir else None),
+        "initial_shape_seed_fallback": args.initial_shape_seed_fallback,
+        "eval_initial_shape_bank_dir": str(args.eval_initial_shape_bank_dir.resolve()) if args.eval_initial_shape_bank_dir else None,
         "eval_seed_pool_size": args.eval_seed_pool_size,
-        "geometric_safety_enabled": args.geometric_safety,
         "table_finger_collision_filter_enabled": (
             not args.disable_table_finger_collision_filter
         ),
@@ -2165,7 +2023,6 @@ def main() -> None:
         "worker_affinity_plan": args.worker_affinity_plan,
         "contact_read_cache_enabled": args.contact_read_cache,
         "seed": args.seed,
-        "disturbance": args.disturbance,
         "training_distribution": args.training_distribution,
         "training_scenario_names": args.training_scenario_names,
         "training_scenario_weights": args.training_scenario_weights,
@@ -2205,9 +2062,7 @@ def main() -> None:
             else None
         ),
         "curriculum_stages": args.curriculum_stages,
-        "ordinary_family_curriculum": args.ordinary_family_curriculum,
         "ordinary_reward_profile": args.ordinary_reward_profile,
-        "lift_height_baseline_version": ("first_confirmed_holding_v1" if args.ordinary_reward_profile == "physical_progress_v2" else "episode_initial_max_v1"),
         "action_workspace": (dict(path=str(args.action_workspace.resolve()), sha256=__import__("hashlib").sha256(args.action_workspace.read_bytes()).hexdigest(), version=json.loads(args.action_workspace.read_text(encoding="utf-8"))["version"]) if args.action_workspace else None),
         "curriculum_training_mixes": args.curriculum_training_mixes,
         "curriculum_stage1_static_replay": args.curriculum_stage1_static_replay,
@@ -2227,7 +2082,6 @@ def main() -> None:
             "evaluation uses only current-stage targets; each moving stage "
             "advances through difficulty 1/3, 2/3 and 1"
         ),
-        "curriculum_final_disturbance": args.disturbance,
         "eval_freq": args.eval_freq,
         "eval_episodes": args.eval_episodes,
         "eval_confirmation_episodes": args.eval_confirmation_episodes,
@@ -2317,30 +2171,12 @@ def main() -> None:
             "confirmed physical geometry with existing contact-loss grace, not uninterrupted raw contacts"
         )
         configuration["observation"] = "state99 plus target material u, TCP-relative position/velocity and tangent: 109-D"
-    if args.ordered_ability_curriculum:
-        from .ordered_curriculum import PROTOCOL
-        configuration['ordered_curriculum'] = dict(PROTOCOL, groups=args.curriculum_stages,
-                                                   training_mixes=args.curriculum_training_mixes)
     configuration.update(actual_eval_workers=args.eval_workers if args.eval_freq > 0 else 0,
         independent_evaluation_enabled=args.eval_freq > 0,
-        rollout_ability_curriculum=args.rollout_ability_curriculum,
         training_global_schedule=global_schedule)
     if global_schedule:
         configuration['learning_rate_schedule'] = 'linear over cumulative global samples'
         configuration['entropy_coef_schedule'] = 'linear over cumulative global samples; updated per rollout'
-    if args.rollout_ability_curriculum:
-        from .rollout_curriculum import protocol_for, structure_for
-        groups, phases, mixes = structure_for(args.rollout_gate_profile, args.workspace_scene_family)
-        configuration['ordered_curriculum'] = dict(protocol_for(args.rollout_gate_profile, args.workspace_scene_family), phases=phases, groups=groups, training_mixes=mixes)
-        configuration['rollout_gate_profile'] = args.rollout_gate_profile
-        configuration['statistics_source'] = 'stochastic training episodes'
-        configuration['rollout_initial_phase'] = args.rollout_initial_phase
-    if args.range_motion_curriculum:
-        from .range_curriculum import PROTOCOL as RANGE_PROTOCOL
-        configuration['ordered_curriculum']=RANGE_PROTOCOL
-        configuration['range_motion_curriculum']=True
-        configuration['curriculum_schedule']='six ability groups, continuous per-episode motion sampling, then joint consolidation'
-        configuration['rollout_gate_profile']='range_ability_rollout_v1'
     if (args.ordinary_reward_profile == 'session_height_v1'
             and not rl_config_from_args(args).lift_only_mode_enabled):
         configuration.update(lift_progress_accounting_version='session_reversible_bounded_balance_v1',
@@ -2361,7 +2197,7 @@ def main() -> None:
             strict_hold_reward_version='public_success_hold_high_water_v1',
             session_lift_credit_basis='target_object_peak_height_v1',
             cable_lift_reward_qualification_version='target_cable_lift_geometry_v1')
-    if not args.target_node_task and args.ordinary_reward_profile in {'legacy', 'session_height_v1'}:
+    if not args.target_node_task and args.ordinary_reward_profile == 'session_height_v1':
         from .cable_fraction_credit import CableFractionCredit
         configuration['cable_lift_reward_version'] = CableFractionCredit.version
     if args.target_reward_profile == "session_target_e7_v1":
@@ -2389,7 +2225,7 @@ def main() -> None:
     )
 
     try:
-        if not use_async and (args.ordinary_reward_profile == 'session_height_v1' or args.rollout_ability_curriculum):
+        if not use_async and (args.ordinary_reward_profile == 'session_height_v1' ):
             from .exact_budget import install_exact_budget
             install_exact_budget()
         model.learn(

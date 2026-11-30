@@ -24,23 +24,21 @@ def test_panda_shares_training_defaults(selector):
     assert args.robot == 'panda' and args.action_mode == 'task_space_vertical_down'
     assert args.controller_profile == PROFILE and args.table_execution_guard
     assert args.disable_table_finger_collision_filter and args.action_workspace
-    assert args.rollout_ability_curriculum and args.ordinary_family_curriculum
-    assert args.rollout_gate_profile == 'fast'
     assert args.timesteps == 20_000_000 and args.workers == 48
     assert args.eval_freq == args.eval_workers == 0
-    assert tuple(args.training_scenario_names) == WORKSPACE_SCENE_FAMILIES['cable_x075_v1']
+    assert tuple(args.training_scenario_names) == WORKSPACE_SCENE_FAMILIES['cable_motion_v1']
     assert rl_config_from_args(args).ordinary_reward_profile == 'session_height_v1'
-    assert rl_config_from_args(args).arm_acceleration_limits_enabled is True
-    assert rl_config_from_args(args).ik_acceleration_constraints_enabled is True
+    assert rl_config_from_args(args).arm_acceleration_limits_enabled is False
+    assert rl_config_from_args(args).ik_acceleration_constraints_enabled is False
     assert rl_config_from_args(args).lift_only_mode_enabled is True
 
 
 def test_panda_optional_ik_and_lift_only_modes_work_together():
     with patch.object(sys, 'argv', ['train', '--robot', 'panda',
-                                    '--ik-acceleration-constraints', '--lift-only-mode']):
+                                    '--arm-acceleration-limits', '--ik-acceleration-constraints', '--lift-only-mode']):
         args = parse_args()
     env = make_configured_env(args, seed=20260804,
-                              scenario_names=('dev_static_x075_v1',))
+                              scenario_names=('cable_static_v1',))
     try:
         observation, info = env.reset(seed=20260804)
         assert info['ik_acceleration_constraints_enabled']
@@ -66,7 +64,7 @@ def panda():
 def test_base_ready_pose_axes_and_native_actuation(panda):
     panda.reset(seed=71)
     b = panda.base_env
-    legacy = CableGraspEnv(EnvConfig(robot='panda', controller_profile='legacy'))
+    reference = CableGraspEnv(EnvConfig(robot='panda'))
     nero = CableGraspEnv(EnvConfig(robot='nero', controller_profile=PROFILE))
     try:
         np.testing.assert_allclose(b.data.xpos[b.model.body('link0').id], [.35, 0, 0], atol=1e-12)
@@ -78,12 +76,12 @@ def test_base_ready_pose_axes_and_native_actuation(panda):
         assert np.linalg.det(r) == pytest.approx(1)
         for attr in ('actuator_gainprm', 'actuator_biasprm', 'actuator_forcerange',
                      'actuator_ctrlrange', 'jnt_range', 'dof_damping'):
-            np.testing.assert_array_equal(getattr(b.model, attr), getattr(legacy.model, attr))
-        np.testing.assert_array_equal(b._arm_velocity_limits, legacy._arm_velocity_limits)
+            np.testing.assert_array_equal(getattr(b.model, attr), getattr(reference.model, attr))
+        np.testing.assert_array_equal(b._arm_velocity_limits, reference._arm_velocity_limits)
         assert b.config.arm_acceleration_limit_enabled and b._gravity_ff_enabled
         # Historical Panda models retain their original task frame and ready pose.
-        np.testing.assert_allclose(legacy.data.xpos[legacy.model.body('link0').id], [0, 0, 0])
-        np.testing.assert_array_equal(legacy.READY_ARM_QPOS, ROBOT_SPECS['panda'].ready_arm_qpos)
+        np.testing.assert_allclose(reference.data.xpos[reference.model.body('link0').id], [0, 0, 0])
+        np.testing.assert_array_equal(reference.READY_ARM_QPOS, ROBOT_SPECS['panda'].ready_arm_qpos)
         before = b.model.actuator_gainprm.copy()
         b.configure_controller_profile(PROFILE)
         np.testing.assert_array_equal(b.model.actuator_gainprm, before)
@@ -91,7 +89,7 @@ def test_base_ready_pose_axes_and_native_actuation(panda):
         assert audit['robot_execution_layout']['base_offset_m'] == [.35, 0., 0.]
         json.dumps(audit)
     finally:
-        legacy.close()
+        reference.close()
         nero.close()
 
 
@@ -135,37 +133,6 @@ def test_panda_guard_includes_every_collision_pad_and_projects_only_targets(pand
     json.dumps(guard.summary())
 
 
-@pytest.mark.parametrize('scenario', WORKSPACE_SCENE_FAMILIES['cable_x075_v1'])
-def test_seven_scenes_ready_freeze_and_finite_steps(scenario):
-    with patch.object(sys, 'argv', ['train', '--robot', 'panda']):
-        args = parse_args()
-    env = make_configured_env(args, seed=20260804, scenario_names=(scenario,))
-    try:
-        observation, info = env.reset(seed=20260804)
-        assert observation.shape == (99,) and env.action_space.shape == (5,)
-        assert info['scenario_name'] == scenario
-        assert env.base_env._arm_motion_start_time() == pytest.approx(.82)
-        desired = env._desired_hand_rotation.copy()
-        for _ in range(41):
-            observation, reward, _, _, info = env.step(np.array([1., -1., 1., 1., -1.]))
-            assert np.isfinite(observation).all() and np.isfinite(reward)
-            assert not env._gripper_closed
-            np.testing.assert_allclose(env._desired_hand_rotation, desired, atol=1e-12)
-        assert env.base_env.finger_aperture > .075
-        for _ in range(14):
-            observation, reward, _, _, info = env.step(np.array([.05, 0., -.1, .1, -1.]))
-            assert np.isfinite(observation).all() and np.isfinite(reward)
-        assert env._gripper_closed
-        assert info['table_execution_guard']['guard_steps'] == 550
-        assert not info['table_finger_collision_avoidance_enabled']
-        assert info['tcp_orientation_error_rad'] < .1
-        env.reset(seed=20260804)
-        assert env._last_ik_task_residual == 0
-        np.testing.assert_array_equal(env._last_ik_target_position, env.base_env.hand_position)
-    finally:
-        env.close()
-
-
 def test_panda_spawned_ppo_updates_save_and_resume(tmp_path, monkeypatch):
     from panda_cable_grasp.rl import train
     from panda_cable_grasp.rl.async_rollouts import FixedQuotaPPO
@@ -190,9 +157,8 @@ def test_panda_spawned_ppo_updates_save_and_resume(tmp_path, monkeypatch):
         config = json.loads((output/'training_config.json').read_text())
         assert config['robot'] == 'panda' and config['controller_profile'] == PROFILE
         assert config['robot_execution_layout']['base_offset_m'] == [.35, 0., 0.]
-        assert config['arm_acceleration_limit_enabled']
+        assert not config['arm_acceleration_limit_enabled']
         assert config['actual_eval_workers'] == config['eval_freq'] == 0
-        assert config['rollout_ability_curriculum'] and config['rollout_gate_profile'] == 'fast'
         model = FixedQuotaPPO.load(output/'final_model.zip', device='cpu')
         assert model.num_timesteps == expected_samples and model._n_updates >= 4
         assert all(np.isfinite(p.detach().numpy()).all() for p in model.policy.parameters())
@@ -214,20 +180,3 @@ def test_panda_spawned_ppo_updates_save_and_resume(tmp_path, monkeypatch):
             assert env.base_env.robot_execution_layout() == config['robot_execution_layout']
         finally:
             env.close()
-
-
-def test_replay_remapping_requires_material_identity_and_same_timing():
-    from panda_cable_grasp.env.replay_bank import ReplayBank
-    bank = ReplayBank.__new__(ReplayBank)
-    bank.positions_xy = np.zeros((1, 2, 3, 2))
-    bank.cable_ids = np.array([11, 12, 13])
-    bank.control_dt = .02
-    target_ids = np.array([12, 13, 14])
-    with pytest.raises(ValueError):
-        bank.check_compatible(target_ids, .02)
-    names = ('cable_B_first', 'cable_B_1', 'cable_B_last')
-    bank.check_compatible(target_ids, .02, node_names=names, bank_node_names=names)
-    with pytest.raises(ValueError):
-        bank.check_compatible(target_ids, .02, node_names=names, bank_node_names=names[::-1])
-    with pytest.raises(ValueError):
-        bank.check_compatible(target_ids, .04, node_names=names, bank_node_names=names)

@@ -23,7 +23,7 @@ def checkpoint(root, rl=None, **extra):
             rl_interface_version=interface)))
     config = dict(robot='nero', action_mode='task_space_vertical_down',
         rl_interface_version=interface,
-        controller_profile='enhanced6_bounded_dls_v1', table_execution_guard_enabled=True,
+        controller_profile='enhanced7_continuous_v1', table_execution_guard_enabled=True,
         table_finger_collision_filter_enabled=False, eval_freq=0, eval_workers=0,
         ordinary_family_curriculum=False, rollout_ability_curriculum=False,
         **extra)
@@ -66,7 +66,7 @@ def test_lift_only_mode_is_saved_restored_and_can_be_disabled(tmp_path, monkeypa
     assert train.rl_config_from_args(args).lift_only_mode_enabled
     assert evaluation_rl_config(type('Args', (), {'model': model})()).lift_only_mode_enabled
 
-    env = train.make_configured_env(args, seed=17, scenario_names=('id_static',))
+    env = train.make_configured_env(args, seed=17, scenario_names=('cable_static_v1',))
     try:
         env.reset(seed=17)
         assert env.base_env.config.public_success_version == PUBLIC_SUCCESS_LIFT_GEOMETRY_VERSION
@@ -102,7 +102,7 @@ def test_full_config_matches_saved_evaluation_and_first_worker(tmp_path, monkeyp
     assert args.rl_config_resolution['missing_fields'] == []
     assert args.arm_velocity_limit_scale == 2.
     assert args.height_band_low_m == .16 and args.enable_safety_penalties
-    env = train.make_configured_env(args, seed=17, scenario_names=('id_static',))
+    env = train.make_configured_env(args, seed=17, scenario_names=('cable_static_v1',))
     try:
         env.reset(seed=17)
         actual = env.execution_configuration()
@@ -137,7 +137,7 @@ def test_reference_overlays_checkpoint_then_cli_wins(tmp_path, monkeypatch):
 
 
 def test_boolean_overrides_and_historical_missing_fields(tmp_path, monkeypatch):
-    saved = dict(ordinary_reward_profile='legacy', arm_velocity_limits_enabled=True,
+    saved = dict(ordinary_reward_profile='session_height_v1', arm_velocity_limits_enabled=True,
                  height_band_reward_enabled=True, singularity_avoidance_enabled=True)
     model = checkpoint(tmp_path, saved)
     args = parse(monkeypatch, model, '--no-arm-velocity-limits',
@@ -147,21 +147,8 @@ def test_boolean_overrides_and_historical_missing_fields(tmp_path, monkeypatch):
     assert not config.arm_velocity_limits_enabled
     assert not config.height_band_reward_enabled
     assert not config.singularity_avoidance_enabled
-    assert config.safety_reward_enabled and config.reward_slip == -3.
+    assert config.safety_reward_enabled and config.reward_slip == 0.
     assert 'reward_slip' in args.rl_config_resolution['missing_fields']
-
-
-def test_saved_target_identity_is_restored_before_default_resolution(tmp_path, monkeypatch):
-    saved = asdict(RLConfig(target_node_task=True, target_reward_profile='tolerance_progress_v5',
-        reward_slip=-2., target_u_min=.2, target_u_max=.8,
-        target_wrong_event_penalty=3., target_wrong_event_cap=9.))
-    model = checkpoint(tmp_path, saved, workspace_scene_family='cable_x075_v1')
-    args = parse(monkeypatch, model)
-    assert args.target_node_task and args.target_reward_profile == 'tolerance_progress_v5'
-    assert asdict(train.rl_config_from_args(args)) == saved
-    args = parse(monkeypatch, model, '--target-reward-profile', 'tolerance_progress_v6')
-    assert asdict(train.rl_config_from_args(args)) == dict(saved,
-        target_reward_profile='tolerance_progress_v6')
 
 
 def test_workspace_reference_and_cli_overrides_survive_relocation(tmp_path, monkeypatch):
@@ -189,7 +176,7 @@ def test_missing_rl_config_retains_legacy_fallback_and_reports_missing_fields(tm
     model = checkpoint(tmp_path)
     args = parse(monkeypatch, model)
     config = train.rl_config_from_args(args)
-    assert config.ordinary_reward_profile == 'legacy' and config.reward_slip == -3.
+    assert config.ordinary_reward_profile == 'legacy' and config.reward_slip == 0.
     assert 'translation_delta_scale' in args.rl_config_resolution['missing_fields']
 
 
@@ -214,7 +201,7 @@ def test_real_spawned_resume_preserves_custom_config(tmp_path, monkeypatch, caps
     first, resumed = tmp_path / 'first', tmp_path / 'resumed'
     common = ['--workers', '2', '--torch-threads', '1', '--n-steps', '2',
         '--batch-size', '2', '--n-epochs', '1', '--episode-seconds', '.04',
-        '--timesteps', '8', '--training-scenarios', 'id_static', '--curriculum-stage-steps', '0']
+        '--timesteps', '8', '--training-scenarios', 'cable_static_v1', '--curriculum-stage-steps', '0']
     monkeypatch.setattr(sys, 'argv', ['train', '--output', str(first),
         '--rl-config-file', str(reference), *common])
     train.main()

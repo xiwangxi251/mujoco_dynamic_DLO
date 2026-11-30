@@ -61,7 +61,7 @@ def test_fresh_default_and_resumed_old_default_remain_separate(tmp_path):
     def args(**overrides):
         values = dict(action_workspace=None, disable_action_workspace=False, resume=None,
             rl_config_file=None, target_node_task=False, robot='nero',
-            action_mode='task_space_vertical_down', controller_profile='enhanced6_bounded_dls_v1')
+            action_mode='task_space_vertical_down', controller_profile='enhanced7_continuous_v1')
         return SimpleNamespace(**(values | overrides))
     fresh = args()
     configure_action_workspace_default(fresh)

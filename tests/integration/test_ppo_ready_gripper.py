@@ -15,8 +15,8 @@ from panda_cable_grasp.rl.future_geometry import FutureGeometryObservation
 @pytest.mark.parametrize("yaw_mode", ("instantaneous", "accumulated_target"))
 def test_close_policy_stays_physically_open_until_unlock(mode, yaw_mode):
     core = VerticalDownRLCableGraspEnv(
-        robot="nero", scenario_names=("dev_static_x075_v1",),
-        controller_profile="enhanced6_bounded_dls_v1",
+        robot="nero", scenario_names=("cable_two_wave_deformation_v1",),
+        controller_profile="enhanced7_continuous_v1",
         rl_config=RLConfig(arm_velocity_limit_scale=2. if mode == "speed" else 1.,
                            yaw_control_mode=yaw_mode),
     )
@@ -96,8 +96,8 @@ def test_close_policy_stays_physically_open_until_unlock(mode, yaw_mode):
 
 
 def test_ignored_policy_requests_leave_physics_rewards_and_motion_identical():
-    kwargs = dict(robot="nero", scenario_names=("dev_rigid_l1_nominal_x075_v1",),
-                  controller_profile="enhanced6_bounded_dls_v1")
+    kwargs = dict(robot="nero", scenario_names=("cable_directed_motion_v1",),
+                  controller_profile="enhanced7_continuous_v1")
     a, b = VerticalDownRLCableGraspEnv(**kwargs), VerticalDownRLCableGraspEnv(**kwargs)
     try:
         a.reset(seed=20260804)
@@ -131,7 +131,7 @@ def test_ignored_policy_requests_leave_physics_rewards_and_motion_identical():
 
 @pytest.mark.parametrize("env_type", (RLCableGraspEnv, VerticalDownRLCableGraspEnv,
                                       JointTargetRLCableGraspEnv))
-@pytest.mark.parametrize("profile", ("legacy", "enhanced6_bounded_dls_v1"))
+@pytest.mark.parametrize("profile", ("enhanced7_continuous_v1",))
 def test_all_interfaces_honor_scene_delay_and_allow_immediate_control(env_type, profile):
     env = env_type(robot="nero", controller_profile=profile)
     try:

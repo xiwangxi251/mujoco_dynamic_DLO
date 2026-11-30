@@ -20,7 +20,7 @@ from panda_cable_grasp.rl.target_node import warm_start_policy
 
 def make(goal=True, **config):
     return make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-                       scenario_names=['id_static'], episode_seconds=3.0,
+                       scenario_names=['cable_static_v1'], episode_seconds=3.0,
                        rl_config=RLConfig(target_node_task=goal, **config))
 
 
@@ -53,21 +53,24 @@ class TargetNodeTests(unittest.TestCase):
             ordinary.close()
 
     def test_seeded_goal_sampling_and_fixed_episode_identity(self):
+        _, first = self.env.reset(seed=81)
+        _, second = self.env.reset(seed=81)
+        self.assertEqual(first['goal_node_index'], second['goal_node_index'])
+        goal = self.env.goal
         sampled = []
         for seed in range(20):
-            _, first = self.env.reset(seed=seed)
-            _, second = self.env.reset(seed=seed)
-            self.assertEqual(first['goal_node_index'], second['goal_node_index'])
-            sampled.append(first['goal_node_index'])
+            goal.reset(seed, {})
+            self.assertIn(goal.index, goal.candidates)
+            sampled.append(goal.index)
         self.assertGreater(len(set(sampled)), 5)
-        self.assertTrue(all(7 <= i <= 32 for i in sampled))
-        _, first = self.env.reset(seed=81, options={'goal_node_index': 12})
+        fixed = int(goal.candidates[len(goal.candidates) // 2])
+        goal.reset(81, {'goal_node_index': fixed})
         for _ in range(5):
             _, _, _, _, info = self.env.step(np.zeros(5))
-            self.assertEqual(info['goal_node_index'], first['goal_node_index'])
+            self.assertEqual(info['goal_node_index'], fixed)
         for invalid in (-1, 40, True, 1.5):
             with self.assertRaises(ValueError):
-                self.env.reset(options={'goal_node_index': invalid})
+                goal.reset(None, {'goal_node_index': invalid})
 
     def test_target_observation_frame_velocity_and_tangent(self):
         base = self.env.base_env
@@ -97,8 +100,12 @@ class TargetNodeTests(unittest.TestCase):
     def test_goal_hold_at_physics_substeps_does_not_use_any_node_latch(self):
         base = self.env.base_env
         self.state(35)
+
+        def retain_contact(_gripper_closed):
+            base.grasp_state.last_bilateral_time = base.data.time
+
         with patch.object(base, '_success_qualification', return_value=True), \
-             patch.object(base, '_update_physical_grasp_state'), \
+             patch.object(base, '_update_physical_grasp_state', side_effect=retain_contact), \
              patch.object(base, '_update_material_grasp_states'), \
              patch.object(base, '_update_rigid_motion_suspension_state'):
             for _ in range(41):
@@ -119,19 +126,19 @@ class TargetNodeTests(unittest.TestCase):
 
     def test_wrong_grasp_cannot_consume_or_earn_goal_milestones(self):
         self.state(35)
-        status = {'pinch_confirmed': True, 'secured_grasp': True,
-                  'grasp_lift_delta': .20, 'grasp_body_height_above_table': .22,
-                  'strict_success_hold': .8, 'height_band_hold': .8}
-        _, parts = self.env._reward(np.zeros(5), False, {'lifted_fraction': .3}, status)
+        status = dict(self.env._empty_grasp_status(), pinch_confirmed=True, secured_grasp=True,
+                      grasp_lift_delta=.20, grasp_body_height_above_table=.22,
+                      strict_success_hold=.8, height_band_hold=.8)
+        _, parts = self.env._reward(np.zeros(5), False, self.env.base_env.info(), status)
         for key in ('reward_new_pinch', 'reward_new_aligned_pinch',
                     'reward_new_secured_grasp', 'reward_lift_progress',
                     'reward_cable_lift_progress', 'reward_strict_hold', 'reward_success'):
             self.assertEqual(parts[key], 0.0, key)
-        self.assertLess(parts['reward_wrong_target_grasp'], 0)
+        self.assertEqual(parts['reward_wrong_target_grasp'], 0.0)
         self.assertFalse(self.env._pinch_rewarded)
         self.assertFalse(self.env._secured_rewarded)
         self.state(20)
-        _, parts = self.env._reward(np.zeros(5), False, {'lifted_fraction': .3}, status)
+        _, parts = self.env._reward(np.zeros(5), False, self.env.base_env.info(), status)
         self.assertGreater(parts['reward_new_pinch'], 0)
         self.assertGreater(parts['reward_new_secured_grasp'], 0)
 
@@ -172,13 +179,13 @@ class WarmStartTests(unittest.TestCase):
                 self.assertEqual(target.num_timesteps, 0)
                 self.assertFalse(target.policy.optimizer.state)
                 target.save(path / 'target')
-                cfg = RLConfig(target_node_task=True, target_node_tolerance=1)
+                cfg = RLConfig(target_node_task=True, target_node_tolerance=2)
                 (path / 'training_config.json').write_text(json.dumps({'rl_config': asdict(cfg)}))
                 args = Namespace(model=path / 'target.zip', target_node_index=None,
                                  disable_singularity_avoidance=False)
                 restored = evaluation_rl_config(args)
                 self.assertTrue(restored.target_node_task)
-                self.assertEqual(restored.target_node_tolerance, 1)
+                self.assertEqual(restored.target_node_tolerance, 2)
                 loaded = PPO.load(path / 'target.zip', device='cpu')
                 self.assertEqual(loaded.observation_space.shape, (109,))
                 np.testing.assert_allclose(loaded.predict(np.concatenate([x, goals], axis=1), deterministic=True)[0], after)

@@ -6,10 +6,10 @@ from panda_cable_grasp.env.environment import GraspState
 from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 
 
-@pytest.fixture(params=['legacy', 'session_height_v1'])
+@pytest.fixture(params=['session_height_v1'])
 def reward_step(request):
     env = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-                      scenario_names=['id_static'],
+                      scenario_names=['cable_static_v1'],
                       rl_config=RLConfig(ordinary_reward_profile=request.param))
     try:
         _, info = env.reset(seed=81)
@@ -69,7 +69,7 @@ def test_fraction_cap_and_reset_clear_credit(reward_step):
 def test_opt_in_lift_only_reward_credits_target_geometry_without_grasp():
     env = make_rl_env(
         robot='nero', action_mode='task_space_vertical_down',
-        scenario_names=['id_static'],
+        scenario_names=['cable_static_v1'],
         rl_config=RLConfig(lift_only_mode_enabled=True),
     )
     try:

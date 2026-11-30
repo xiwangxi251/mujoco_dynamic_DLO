@@ -29,8 +29,6 @@ from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
 from ..evaluation.recording import EpisodeRecorder
 from ..env.environment import (
     CableGraspEnv,
-    DEFAULT_DYNAMICVLA_WRIST_CAMERA_POS,
-    DEFAULT_DYNAMICVLA_WRIST_CAMERA_QUAT,
     EnvConfig,
     PANDA_XML_PATH,
     ROBOT_SPECS,
@@ -48,9 +46,6 @@ from ..paths import output_path
 
 def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     scenario = get_scenario(args.scenario)
-    wrist_camera = getattr(args, "wrist_camera", "new")
-    if wrist_camera not in {"new", "old"}:
-        raise ValueError(f"unsupported wrist camera preset: {args.wrist_camera!r}")
     config = EnvConfig(
         robot=getattr(args, "robot", "panda"),
         seed=args.seed,
@@ -63,16 +58,13 @@ def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
         **scenario.to_env_overrides(),
     )
     from ..env.control import configure_profile
-    config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
+    config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
     config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
     from ..env.control_pipeline import configure_env_from_args
     configure_env_from_args(config, args)
     # EnvConfig.__post_init__ intentionally maps its default camera values to
     # NERO's new rig.  For the old-camera control arm, restore the old rig
     # after construction so it is not remapped by that compatibility rule.
-    if wrist_camera == "old" and config.robot == "nero":
-        config.dynamicvla_wrist_camera_pos = DEFAULT_DYNAMICVLA_WRIST_CAMERA_POS
-        config.dynamicvla_wrist_camera_quat = DEFAULT_DYNAMICVLA_WRIST_CAMERA_QUAT
     return config
 
 
@@ -585,7 +577,7 @@ def run_server(args: argparse.Namespace) -> None:
         )
         git_status = git_text("status", "--porcelain=v1")
         manifest = {
-            "controller_profile": getattr(args, "controller_profile", "legacy"),
+            "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         "control_pipeline_config": env.control_pipeline_configuration(),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
@@ -624,7 +616,6 @@ def run_server(args: argparse.Namespace) -> None:
                 "cameras": ["opst_cam", "wrist_cam"],
             },
             "camera": {
-                "wrist_preset": args.wrist_camera,
                 "width": env.config.dynamicvla_camera_width,
                 "height": env.config.dynamicvla_camera_height,
                 "fovy": env.config.dynamicvla_camera_fovy,
@@ -708,10 +699,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",
-    )
-    parser.add_argument(
-        "--wrist-camera", choices=("new", "old"), default="old",
-        help="NERO wrist-camera rig: new training position or old position",
     )
     parser.add_argument("--video-fps", type=float, default=DEFAULT_VIDEO_FPS)
     parser.add_argument(

@@ -49,10 +49,6 @@ def parse_args() -> argparse.Namespace:
         help="override rigid_motion_nominal_speed (m/s); 0 freezes the sweep "
              "while keeping the rigid start-line initialization",
     )
-    parser.add_argument(
-        "--rigid-contact-only", action="store_true",
-        help="apply rigid-motion drive only to cable nodes touching the table",
-    )
     parser.add_argument("--no-recording", action="store_true")
     args = parser.parse_args()
     from ..env.control_pipeline import resolve_cli_pipeline
@@ -97,10 +93,8 @@ def run(args: argparse.Namespace) -> Path:
     }
     if args.rigid_speed is not None:
         overrides["rigid_motion_nominal_speed"] = args.rigid_speed
-    if args.rigid_contact_only:
-        overrides["rigid_motion_contact_only"] = True
     config = EnvConfig(**{**vars(config), **overrides})
-    config = configure_profile(config, getattr(args, "controller_profile", "legacy"))
+    config = configure_profile(config, getattr(args, "controller_profile", "enhanced7_continuous_v1"))
     config.table_execution_guard_enabled = getattr(args, "table_execution_guard", False)
     from ..env.control_pipeline import configure_env_from_args
     configure_env_from_args(config, args)
@@ -206,7 +200,7 @@ def run(args: argparse.Namespace) -> Path:
     summary = summarize(rows)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
-        "controller_profile": getattr(args, "controller_profile", "legacy"),
+        "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         "control_pipeline_config": env.control_pipeline_configuration(),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
         "grasp_judgement_version": "physical_holding_v3_no_aperture",
@@ -224,7 +218,6 @@ def run(args: argparse.Namespace) -> Path:
         },
         "action": "absolute_xyz_quaternion_wxyz_gripper_through_dynamicvla_ik",
         "rigid_motion_nominal_speed": config.rigid_motion_nominal_speed,
-        "rigid_motion_contact_only": config.rigid_motion_contact_only,
         "diffusion_inference_steps": policy.config.inference_steps,
         "robot": env.robot,
         "compiled_model": str(compiled_model.resolve()),

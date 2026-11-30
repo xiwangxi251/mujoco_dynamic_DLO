@@ -10,7 +10,7 @@ import json
 from functools import lru_cache
 
 DEFAULT_CONTROL_PIPELINE = 'enhanced7_continuous_v1'
-CONTROL_PIPELINES = ('legacy', 'enhanced6_bounded_dls_v1', DEFAULT_CONTROL_PIPELINE)
+CONTROL_PIPELINES = (DEFAULT_CONTROL_PIPELINE,)
 SCHEMA = 'control_pipeline_v1'
 
 
@@ -28,12 +28,7 @@ ENV_FIELDS = (
     'hand_angular_velocity_limit', 'continuous_execution_reference_enabled',
     'table_execution_guard_enabled', 'nero_pd_gain_profile',
     'table_execution_guard_parameters',
-    'geometric_safety_enabled', 'gripper_finger_velocity_limit',
-    'low_level_velocity_guard_fraction',
-    'geometric_safety_hard_margin', 'geometric_safety_soft_margin',
-    'geometric_safety_skip_distance', 'geometric_safety_path_samples',
-    'geometric_safety_projection_steps', 'geometric_safety_braking_time',
-    'geometric_safety_recovery_lift',
+    'gripper_finger_velocity_limit', 'low_level_velocity_guard_fraction',
 )
 RL_FIELDS = (
     'translation_delta_scale', 'yaw_delta_scale', 'yaw_control_mode',
@@ -53,32 +48,24 @@ RL_FIELDS = (
 def pipeline_defaults(name):
     if name not in CONTROL_PIPELINES:
         raise ValueError(f'Unknown control pipeline: {name}')
-    enhanced = name != 'legacy'
-    modern = name == DEFAULT_CONTROL_PIPELINE
+    path, digest = _default_workspace()
     result = dict(
-        env=dict(controller_profile=name, frame_skip=10 if enhanced else 20,
-            arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
-            arm_acceleration_limit_enabled=not modern,
-            hand_cartesian_velocity_limit_enabled=enhanced,
-            hand_linear_velocity_limit=.9 if enhanced else 1.,
-            hand_angular_velocity_limit=4. if enhanced else 2.,
-            continuous_execution_reference_enabled=modern,
-            table_execution_guard_enabled=enhanced,
-            nero_pd_gain_profile='reference_v1' if modern else 'amplified_v1',
-            geometric_safety_enabled=False, gripper_finger_velocity_limit=.20,
-            low_level_velocity_guard_fraction=1.),
-        rl=dict(translation_delta_scale=.018 if modern else .010,
-            yaw_delta_scale=.080 if modern else .020,
-            yaw_control_mode='instantaneous' if modern else 'accumulated_target',
-            vertical_down_tilt_gain=50., arm_velocity_limits_enabled=True,
-            arm_velocity_limit_scale=1., arm_acceleration_limits_enabled=not modern,
-            ik_acceleration_constraints_enabled=False,
-            ik_acceleration_constraint_mode='soft' if modern else 'hard',
-            ik_acceleration_soft_weight=1.),
+        env=dict(controller_profile=name, frame_skip=10,
+                 arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
+                 arm_acceleration_limit_enabled=False,
+                 hand_cartesian_velocity_limit_enabled=True,
+                 hand_linear_velocity_limit=.9, hand_angular_velocity_limit=4.,
+                 continuous_execution_reference_enabled=True,
+                 table_execution_guard_enabled=True, nero_pd_gain_profile='reference_v1',
+                 gripper_finger_velocity_limit=.20, low_level_velocity_guard_fraction=1.),
+        rl=dict(translation_delta_scale=.018, yaw_delta_scale=.080,
+                yaw_control_mode='instantaneous', vertical_down_tilt_gain=50.,
+                arm_velocity_limits_enabled=True, arm_velocity_limit_scale=1.,
+                arm_acceleration_limits_enabled=False,
+                ik_acceleration_constraints_enabled=False,
+                ik_acceleration_constraint_mode='soft', ik_acceleration_soft_weight=1.,
+                action_workspace_path=path, action_workspace_sha256=digest),
     )
-    if enhanced:
-        path, digest = _default_workspace()
-        result['rl'].update(action_workspace_path=path, action_workspace_sha256=digest)
     from .table_execution_guard import GuardConfig
     result['env']['table_execution_guard_parameters'] = asdict(GuardConfig())
     return result
@@ -212,7 +199,7 @@ def resolve_cli_pipeline(args, argv, *, saved=None):
     args._control_pipeline_compatibility = bool(saved and snapshot is None and not explicit)
     args._control_pipeline_snapshot = snapshot if not explicit else None
     if explicit and hasattr(args, 'action_mode') and '--action-mode' not in supplied and not saved:
-        args.action_mode = 'task_space' if name == 'legacy' else 'task_space_vertical_down'
+        args.action_mode = 'task_space_vertical_down'
     if snapshot is not None and hasattr(args, 'disable_table_finger_collision_filter'):
         adapter = snapshot['layers']['adapter']
         if ('table_finger_collision_filter_enabled' in adapter
@@ -220,13 +207,12 @@ def resolve_cli_pipeline(args, argv, *, saved=None):
             args.disable_table_finger_collision_filter = not adapter['table_finger_collision_filter_enabled']
     elif explicit and hasattr(args, 'disable_table_finger_collision_filter'):
         if not supplied.intersection({'--disable-table-finger-collision-filter', '--enable-table-finger-collision-filter'}):
-            args.disable_table_finger_collision_filter = name != 'legacy'
+            args.disable_table_finger_collision_filter = True
     source = snapshot['env'] if snapshot is not None and not explicit else defaults['env']
     aliases = dict(controller_profile='controller_profile',
         table_execution_guard='table_execution_guard_enabled',
         arm_acceleration_limits='arm_acceleration_limit_enabled',
-        arm_velocity_limits='arm_velocity_limits_enabled',
-        geometric_safety='geometric_safety_enabled')
+        arm_velocity_limits='arm_velocity_limits_enabled')
     for argument, field in aliases.items():
         option = '--'+argument.replace('_', '-')
         if option in supplied or '--no-'+argument.replace('_', '-') in supplied:
@@ -257,8 +243,7 @@ def env_pipeline_kwargs(args):
     for argument, key in (('controller_profile', 'controller_profile'),
             ('table_execution_guard', 'table_execution_guard_enabled'),
             ('arm_acceleration_limits', 'arm_acceleration_limit_enabled'),
-            ('arm_velocity_limits', 'arm_velocity_limits_enabled'),
-            ('geometric_safety', 'geometric_safety_enabled')):
+            ('arm_velocity_limits', 'arm_velocity_limits_enabled')):
         value = getattr(args, argument, None)
         if value is not None:
             overrides[key] = value
@@ -270,7 +255,7 @@ def pipeline_job_kwargs(args):
     """Keep the resolved contract intact across recording worker processes."""
     return {key: deepcopy(getattr(args, key, None)) for key in (
         'control_pipeline', '_control_pipeline_snapshot', '_control_pipeline_compatibility',
-        'arm_acceleration_limits', 'arm_velocity_limits', 'geometric_safety')}
+        'arm_acceleration_limits', 'arm_velocity_limits')}
 
 
 def configure_env_from_args(config, args):
@@ -333,13 +318,13 @@ def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
                 overrides[f'{group}.{key}'] = dict(default=expected, effective=actual[key])
     ids = base.arm_actuator_ids
     if action_mode is not None:
-        expected_mode = 'task_space' if name == 'legacy' else 'task_space_vertical_down'
+        expected_mode = 'task_space_vertical_down'
         if action_mode != expected_mode:
             overrides['input.action_mode'] = dict(default=expected_mode, effective=action_mode)
         filter_actual = (adapter or {}).get('table_finger_collision_filter_enabled')
-        if filter_actual is not None and filter_actual != (name == 'legacy'):
+        if filter_actual is not None and filter_actual != False:
             overrides['adapter.table_finger_collision_filter_enabled'] = dict(
-                default=name == 'legacy', effective=filter_actual)
+                default=False, effective=filter_actual)
     else:
         kind = getattr(base, '_control_input_adapter', 'joint_targets')
         actual_adapter = _plain(adapter or getattr(base, '_control_adapter_config', {}))
@@ -348,7 +333,7 @@ def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
             from ..policies.scripted import PolicyConfig
             expected_adapter = _plain(PolicyConfig())
             expected_adapter['tangent_yaw_control_mode'] = (
-                'weighted' if base.robot == 'nero' and env['controller_profile'] != 'legacy' else 'full6')
+                'weighted' if base.robot == 'nero' else 'full6')
         elif kind == 'dynamicvla_pose':
             from ..dynamicvla.adapter import DynamicVLAAdapterConfig
             expected_adapter = _plain(DynamicVLAAdapterConfig())
@@ -356,10 +341,9 @@ def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
             for key, expected in expected_adapter.items():
                 if actual_adapter.get(key) != expected:
                     overrides['adapter.'+key] = dict(default=expected, effective=actual_adapter.get(key))
-    if base.robot == 'nero' and env['controller_profile'] != 'legacy':
-        from .environment import NERO_REFERENCE_KP, NERO_REFERENCE_KD, NERO_AMPLIFIED_KP, NERO_AMPLIFIED_KD
-        kp, kd = ((NERO_REFERENCE_KP, NERO_REFERENCE_KD) if name == DEFAULT_CONTROL_PIPELINE
-                  else (NERO_AMPLIFIED_KP, NERO_AMPLIFIED_KD))
+    if base.robot == 'nero':
+        from .environment import NERO_REFERENCE_KP, NERO_REFERENCE_KD
+        kp, kd = NERO_REFERENCE_KP, NERO_REFERENCE_KD
         for key, expected, actual in (
                 ('kp', list(kp), base.model.actuator_gainprm[ids, 0].tolist()),
                 ('kd', list(kd), (-base.model.actuator_biasprm[ids, 2]).tolist())):
@@ -379,8 +363,7 @@ def pipeline_snapshot(base, rl_config=None, *, action_mode=None, adapter=None):
     layers = dict(
         strategy_input=action_mode or getattr(base, '_control_input_adapter', 'joint_targets'),
         adapter=_plain(adapter or getattr(base, '_control_adapter_config', {})),
-        full6=_plain(scaled_full6_profile(base.config.arm_velocity_limit_scale))
-            if base.config.controller_profile != 'legacy' else None,
+        full6=_plain(scaled_full6_profile(base.config.arm_velocity_limit_scale)),
         fourth='checked_ik_or_common_limiter' if base.config.controller_profile == DEFAULT_CONTROL_PIPELINE else 'common_limiter',
         fifth='continuous' if base._uses_continuous_execution_reference() else 'historical',
         numerical_recovery='finite_soft_ik_backup_and_continuous_braking_v1',

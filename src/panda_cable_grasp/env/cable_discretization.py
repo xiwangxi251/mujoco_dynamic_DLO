@@ -1,10 +1,9 @@
-"""Versioned cable discretization; legacy recordings retain their old model."""
+"""Fixed-spacing cable discretization."""
 from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
 
-LEGACY = 'legacy_v1'
 SPACING = 'spacing_020_v1'
 REFERENCE_SPACING = .02
 

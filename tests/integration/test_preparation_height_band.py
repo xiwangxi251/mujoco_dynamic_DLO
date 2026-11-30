@@ -5,7 +5,7 @@ from panda_cable_grasp.rl.environment import RLConfig, VerticalDownRLCableGraspE
 
 
 def test_downward_commands_preserve_reference_and_actual_preparation_height():
-    env = VerticalDownRLCableGraspEnv(robot='nero', scenario_names=('dev_static_x075_v1',),
+    env = VerticalDownRLCableGraspEnv(robot='nero', scenario_names=('cable_static_v1',),
         controller_profile='enhanced7_continuous_v1', dynamicvla_cameras_enabled=False,
         rl_config=RLConfig())
     try:

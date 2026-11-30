@@ -25,18 +25,17 @@ def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     if args.scenario is None:
         return EnvConfig(
             robot=robot,
-            controller_profile=getattr(args, "controller_profile", "legacy"),
+            controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
             **env_pipeline_kwargs(args),
             table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
             seed=args.seed,
             episode_seconds=args.episode_seconds,
-            disturbance_strength=args.disturbance,
             target_selection="middle",
         )
     scenario = get_scenario(args.scenario)
     return EnvConfig(
         robot=robot,
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
         seed=args.seed,
@@ -67,7 +66,6 @@ def run_headless(args: argparse.Namespace) -> None:
         ppo_model=None,
         episodes=args.trials,
         seed=args.seed,
-        disturbance=args.disturbance,
         scenario=args.scenario,
         scenarios=args.scenarios,
         suite=args.suite,
@@ -83,7 +81,7 @@ def run_headless(args: argparse.Namespace) -> None:
         output=args.video_dir,
         run_name=args.run_name,
         robot=getattr(args, "robot", "panda"),
-        controller_profile=getattr(args, "controller_profile", "legacy"),
+        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **pipeline_job_kwargs(args),
         table_execution_guard=getattr(args, "table_execution_guard", False),
         scripted_options={"follow_target_tangent": getattr(args, "follow_target_tangent", PolicyConfig().follow_target_tangent)},
@@ -199,7 +197,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--speed", type=float, default=1.0)
-    parser.add_argument("--disturbance", type=float, default=1.5)
     parser.add_argument(
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
         help="robot model used by the MuJoCo environment",

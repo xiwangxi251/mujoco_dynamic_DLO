@@ -15,18 +15,13 @@ PPO_EXECUTION_PROFILES = {'nero': {
     'controller_profile': 'enhanced7_continuous_v1',
     'table_execution_guard': True,
     'disable_table_finger_collision_filter': True,
-}, 'legacy': {
-    'robot': 'panda',
-    'action_mode': 'task_space',
-    'controller_profile': 'legacy',
-    'table_execution_guard': False,
-    'disable_table_finger_collision_filter': False,
 }}
+
 
 TARGET_PPO_DEFAULTS = {
     **PPO_EXECUTION_PROFILES['nero'],
-    'workspace_scene_family': 'cable_x075_v1',
-    'target_reward_profile': 'tolerance_progress_v6',
+    'workspace_scene_family': 'cable_motion_v1',
+    'target_reward_profile': 'session_target_e7_v1',
 }
 
 
@@ -74,7 +69,7 @@ def configure_target_training_defaults(args, argv):
         if missing:
             raise ValueError('Resume checkpoint lacks execution settings: '+', '.join(missing)
                              +'. Supply the missing options or explicitly choose '
-                             '--execution-profile nero or --execution-profile legacy.')
+                             '--execution-profile nero or --execution-profile panda.')
         args.execution_defaults_source = 'checkpoint'
     else:
         resolved_profile = profile or ('panda' if args.robot == 'panda' else 'nero')
@@ -104,16 +99,11 @@ def configure_target_training_defaults(args, argv):
             and getattr(args, 'arm_acceleration_limits', None) is True
             and getattr(args, 'arm_velocity_limits', None) is not False)
     if args.target_reward_profile is None:
-        args.target_reward_profile = TARGET_PPO_DEFAULTS['target_reward_profile'] if target else 'legacy'
+        args.target_reward_profile = TARGET_PPO_DEFAULTS['target_reward_profile'] if target else None
     if (target and args.workspace_scene_family is None and not getattr(args, 'training_scenarios', None)
             and not supplied.intersection({'--training-scenarios', '--eval-scenarios',
                                             '--training-distribution', '--eval-distribution'})):
         args.workspace_scene_family = TARGET_PPO_DEFAULTS['workspace_scene_family']
-    if (target and args.target_workspace is None
-            and not (resume is not None and 'target_workspace' in getattr(args, '_resume_environment_config', {}))
-            and args.workspace_scene_family in ('cable_x075_v1', 'cable_x075_force_v1', 'cable_x075_surface_v1')):
-        from .workspace import DEFAULT_TARGET_WORKSPACE
-        args.target_workspace = DEFAULT_TARGET_WORKSPACE
 
 
 def configure_saved_evaluation_defaults(args, argv):
@@ -121,14 +111,14 @@ def configure_saved_evaluation_defaults(args, argv):
     saved = checkpoint_configuration(args.model)
     target = bool(saved.get('target_node_task', saved.get('rl_config', {}).get('target_node_task', False)))
     if args.controller_profile is None:
-        args.controller_profile = saved.get('controller_profile', 'legacy')
+        args.controller_profile = saved.get('controller_profile', 'enhanced7_continuous_v1')
     if args.table_execution_guard is None:
         args.table_execution_guard = bool(saved.get('table_execution_guard_enabled', False))
     if args.disable_table_finger_collision_filter is None:
         args.disable_table_finger_collision_filter = not bool(
             saved.get('table_finger_collision_filter_enabled', True))
     if args.robot is None:
-        args.robot = saved.get('robot', 'nero' if args.controller_profile != 'legacy' else 'panda')
+        args.robot = saved.get('robot', 'nero')
     from ..env.control_pipeline import resolve_cli_pipeline
     resolve_cli_pipeline(args, argv, saved=saved)
     supplied = {item.split('=', 1)[0] for item in argv if item.startswith('--')}
@@ -159,21 +149,19 @@ def configure_saved_evaluation_defaults(args, argv):
                 raise ValueError('Saved workspace unavailable; pass --target-workspace with the original NPZ')
             path = matches[0]
         args.target_workspace = path
-    for key in ('workspace_entry_seconds', 'workspace_reset_attempts', 'episode_seconds', 'disturbance'):
+    for key in ('workspace_entry_seconds', 'workspace_reset_attempts', 'episode_seconds'):
         if '--'+key.replace('_', '-') not in supplied and key in saved:
             setattr(args, key, saved[key])
     if '--workspace-mask-key' not in supplied and workspace:
         args.workspace_mask_key = workspace.get('mask_key', 'interior')
-    if '--replay-bank-dir' not in supplied:
-        bank = saved.get('eval_replay_bank_dir') or saved.get('replay_bank_dir')
+    if '--initial-shape-bank-dir' not in supplied:
+        bank = saved.get('eval_initial_shape_bank_dir') or saved.get('initial_shape_bank_dir')
         if bank:
             if not Path(bank).is_dir():
-                raise ValueError('Saved replay bank unavailable; pass --replay-bank-dir with the evaluation bank')
-            args.replay_bank_dir = Path(bank)
-    if '--replay-seed-fallback' not in supplied:
-        args.replay_seed_fallback = 'error' if saved.get('eval_replay_bank_dir') else saved.get('replay_seed_fallback', 'resample')
-    if '--geometric-safety' not in supplied:
-        args.geometric_safety = bool(saved.get('geometric_safety_enabled', False))
+                raise ValueError('Saved initial shape bank unavailable; pass --initial-shape-bank-dir with the evaluation bank')
+            args.initial_shape_bank_dir = Path(bank)
+    if '--initial-shape-seed-fallback' not in supplied:
+        args.initial_shape_seed_fallback = 'error' if saved.get('eval_initial_shape_bank_dir') else saved.get('initial_shape_seed_fallback', 'resample')
     if '--seed' not in supplied and saved.get('eval_seed') is not None:
         args.seed = int(saved['eval_seed'])
     args.workspace_reset_seed_pool = ((int(saved['eval_seed']), int(saved['eval_seed_pool_size']))

@@ -11,7 +11,7 @@ import mujoco
 import numpy as np
 
 from ..env.environment import CableGraspEnv
-from ..env.control import ENHANCED6_BOUNDED_DLS_V1, absolute_pose_twist, solve_bounded_full6
+from ..env.control import ENHANCED7_CONTINUOUS_V1, absolute_pose_twist, solve_bounded_full6
 from ..env.kinematics import point_jacobian, quat_error, rotation_to_quat
 from ..env.sector_placement import STATIC_SECTOR
 
@@ -121,7 +121,7 @@ class PolicyConfig:
     # Align the closing axis perpendicular to the current target tangent in XY.
     # Keep the grasp orientation once physical grasp confirmation is established.
     follow_target_tangent: bool = True
-    # Auto selects yaw-weighted control for NERO with enhanced6; other robot or
+    # Auto selects yaw-weighted control for NERO with enhanced7; other robot or
     # controller combinations retain the historical full-pose controller.
     tangent_yaw_control_mode: str | None = None
     tangent_yaw_weight: float = 0.1
@@ -906,12 +906,6 @@ class DynamicCableGraspPolicy:
         """脚本策略当前关注的对象节点集合（多对象时为目标对象）。"""
 
         env = self.env
-        objects = getattr(env, "_objects", None)
-        if (
-            objects is not None
-            and getattr(env.config, "n_objects", 1) > 1
-        ):
-            return list(objects[env._target_object].ids)
         return list(env.cable_ids)
 
     def _nearest_cable_point(self, point: np.ndarray) -> tuple[np.ndarray, float, int, float]:
@@ -1102,7 +1096,7 @@ class DynamicCableGraspPolicy:
                 or self.env.config.controller_profile not in FULL6_CONTROLLER_PROFILES
             ):
                 raise ValueError(
-                    "Relaxed yaw control requires NERO enhanced6_bounded_dls_v1"
+                    "Relaxed yaw control requires NERO enhanced7_continuous_v1"
                 )
             return self._relaxed_yaw_action(desired_position, gripper)
         position_error = desired_position - self.env.hand_position
@@ -1126,7 +1120,7 @@ class DynamicCableGraspPolicy:
                 np.asarray(self.env.config.arm_joint_velocity_limits, dtype=float),
                 model.jnt_range[self.env.arm_joint_ids, 0],
                 model.jnt_range[self.env.arm_joint_ids, 1],
-                ENHANCED6_BOUNDED_DLS_V1,
+                ENHANCED7_CONTINUOUS_V1,
             )
             action = self.env.ready_ctrl.copy()
             action[:7] = q_target
@@ -1413,11 +1407,6 @@ class DynamicCableGraspPolicy:
         目标节点更远，旧线缆标定值会让粗对象永远达不到闭爪阈值。
         """
 
-        objects = getattr(self.env, "_objects", None)
-        if objects:
-            index = min(self.env._target_object, len(objects) - 1)
-            extra = max(0.0, float(objects[index].radius) - 0.014)
-            return self.config.close_capture_distance + extra
         return self.config.close_capture_distance
 
     def action(self) -> np.ndarray:

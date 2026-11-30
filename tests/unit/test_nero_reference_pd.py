@@ -2,12 +2,11 @@
 import numpy as np
 import pytest
 from panda_cable_grasp.env.environment import (
-    CableGraspEnv,EnvConfig,NERO_REFERENCE_KP,NERO_REFERENCE_KD,NERO_AMPLIFIED_KP,NERO_AMPLIFIED_KD,
+    CableGraspEnv,EnvConfig,NERO_REFERENCE_KP,NERO_REFERENCE_KD,
 )
 
 @pytest.mark.parametrize('profile,kp,kd',[
     ('reference_v1',NERO_REFERENCE_KP,NERO_REFERENCE_KD),
-    ('amplified_v1',NERO_AMPLIFIED_KP,NERO_AMPLIFIED_KD),
 ])
 def test_exact_pd_gains_reset_and_reconfiguration(profile,kp,kd):
     b=CableGraspEnv(EnvConfig(robot='nero',controller_profile='enhanced7_continuous_v1',
@@ -23,7 +22,7 @@ def test_exact_pd_gains_reset_and_reconfiguration(profile,kp,kd):
 
 def test_profile_change_refreshes_guard_without_resetting_history_or_force_limits():
     b=CableGraspEnv(EnvConfig(robot='nero',controller_profile='enhanced7_continuous_v1',
-        table_execution_guard_enabled=True,nero_pd_gain_profile='amplified_v1'))
+        table_execution_guard_enabled=True,nero_pd_gain_profile='reference_v1'))
     try:
         b.step(b.ready_ctrl.copy());g=b._table_execution_guard
         q,v,position,velocity=b.data.qpos.copy(),b.data.qvel.copy(),g.position.copy(),g.velocity.copy()
@@ -35,17 +34,6 @@ def test_profile_change_refreshes_guard_without_resetting_history_or_force_limit
         np.testing.assert_array_equal(b.model.actuator_gainprm[b.gripper_actuator_id],gains[b.gripper_actuator_id])
         assert b._gravity_ff_enabled
     finally:b.close()
-
-def test_panda_and_legacy_keep_native_actuation():
-    for robot in ('panda','nero'):
-        legacy=CableGraspEnv(EnvConfig(robot=robot,controller_profile='legacy'))
-        other=CableGraspEnv(EnvConfig(robot=robot,nero_pd_gain_profile='amplified_v1',
-            controller_profile='enhanced7_continuous_v1' if robot=='panda' else 'legacy'))
-        try:
-            np.testing.assert_array_equal(legacy.model.actuator_gainprm,other.model.actuator_gainprm)
-            np.testing.assert_array_equal(legacy.model.actuator_biasprm,other.model.actuator_biasprm)
-            np.testing.assert_array_equal(legacy.model.actuator_forcerange,other.model.actuator_forcerange)
-        finally:legacy.close();other.close()
 
 def test_invalid_profile_rejected():
     with pytest.raises(ValueError,match='nero_pd_gain_profile'):EnvConfig(nero_pd_gain_profile='unknown')

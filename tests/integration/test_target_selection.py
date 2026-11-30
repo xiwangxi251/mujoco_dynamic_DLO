@@ -62,7 +62,7 @@ class TargetSelectionTests(unittest.TestCase):
             target_selection_course=True,action_workspace_path=str(DEFAULT_ACTION_WORKSPACE),
             action_workspace_sha256=hashlib.sha256(DEFAULT_ACTION_WORKSPACE.read_bytes()).hexdigest())
         base=make_rl_env(robot='nero',action_mode='task_space_vertical_down',
-            control_pipeline='enhanced7_continuous_v1',scenario_names=['id_static'],rl_config=cfg)
+            control_pipeline='enhanced7_continuous_v1',scenario_names=['cable_static_v1'],rl_config=cfg)
         env=PairedTargetResets(base,[81,82],123)
         try:
             observations=[];targets=[];states=[]
@@ -81,33 +81,24 @@ class TargetSelectionTests(unittest.TestCase):
             self.assertEqual(env.goal.selection_phase,1)
         finally:env.close()
 
-    def test_same_phase_scene_or_strength_change_starts_new_pair(self):
+    def test_same_phase_scene_change_starts_new_pair(self):
         cfg=RLConfig(target_node_task=True,target_reward_profile='session_target_e7_v1',
             ordinary_reward_profile='session_height_v1',lift_only_mode_enabled=True,
             target_selection_course=True,action_workspace_path=str(DEFAULT_ACTION_WORKSPACE),
             action_workspace_sha256=hashlib.sha256(DEFAULT_ACTION_WORKSPACE.read_bytes()).hexdigest())
-        names=('id_static','id_rigid_l1_nominal')
+        names=('cable_static_v1','cable_directed_motion_v1')
         base=make_rl_env(robot='nero',action_mode='task_space_vertical_down',
             control_pipeline='enhanced7_continuous_v1',scenario_names=names,rl_config=cfg)
         env=PairedTargetResets(base,[81,82],123)
         try:
             env.set_target_selection_phase(2)
-            env.set_rollout_curriculum(2,names,(1.,0.),dict(zip(names,(0.,1.))))
+            env.set_training_scenario_distribution(names, (1., 0.))
             env.reset(seed=123)
             old_pair=env.pair_id
-            env.set_rollout_curriculum(2,names,(0.,1.),dict(zip(names,(0.,1.))))
+            env.set_training_scenario_distribution(names, (0., 1.))
             env.reset()
             self.assertEqual(env.pair_id,old_pair+1)
             self.assertEqual(env.base_env.config.scenario_name,names[1])
-            old_pair=env.pair_id
-            env.set_rollout_curriculum(2,names,(0.,1.),dict(zip(names,(0.,1/3))))
-            states=[];targets=[]
-            for _ in range(3):
-                env.reset()
-                states.append(env._state_hash());targets.append(env.goal.index)
-            self.assertEqual(env.pair_id,old_pair+1)
-            self.assertEqual(len(set(states)),1)
-            self.assertEqual(len(set(targets)),3)
         finally:env.close()
 
     def test_gate_rejects_any_node_success_then_restores_queues_and_adaptive_bounds(self):
@@ -115,7 +106,7 @@ class TargetSelectionTests(unittest.TestCase):
             def env_method(self,*args):pass
         model=SimpleNamespace(get_env=lambda:Vector())
         with tempfile.TemporaryDirectory() as out:
-            cb=SelectionCurriculum(out,'cable_x075_fixed080_collision_v1');cb.model=model;cb.num_timesteps=0
+            cb=SelectionCurriculum(out,'cable_motion_v1');cb.model=model;cb.num_timesteps=0
             cb._on_training_start()
             def fill(first):
                 for n in cb.weights:

@@ -14,7 +14,7 @@ from panda_cable_grasp.rl.environment import RLCableGraspEnv
 class PhysicalGraspJudgementTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.rl = RLCableGraspEnv(robot='nero', scenario_names=('id_static',))
+        cls.rl = RLCableGraspEnv(robot='nero', scenario_names=('cable_static_v1',))
         cls.base = cls.rl.base_env
 
     @classmethod

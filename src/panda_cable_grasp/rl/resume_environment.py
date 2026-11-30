@@ -9,17 +9,17 @@ from .target_defaults import checkpoint_configuration
 
 
 FIELDS = (
-    'episode_seconds', 'disturbance', 'seed', 'observation_mode',
+    'episode_seconds', 'seed', 'observation_mode',
     'workspace_start_protocol', 'workspace_entry_seconds', 'workspace_reset_attempts',
-    'workspace_curriculum', 'ordered_ability_curriculum', 'range_motion_curriculum',
-    'replay_seed_fallback', 'eval_seed', 'eval_seed_pool_size', 'eval_episodes',
+    'workspace_curriculum',
+    'initial_shape_seed_fallback', 'eval_seed', 'eval_seed_pool_size', 'eval_episodes',
     'eval_confirmation_episodes', 'curriculum_stage_steps', 'curriculum_update_steps',
     'curriculum_required_evals', 'curriculum_aligned_pinch_rate',
     'curriculum_secured_rate', 'curriculum_success_rate',
     'curriculum_stage1_static_replay', 'curriculum_stage2_static_replay',
     'curriculum_stage2_component_replay',
 )
-ALIASES = {'geometric_safety_enabled': 'geometric_safety',
+ALIASES = {
            'contact_read_cache_enabled': 'contact_read_cache'}
 POINTCLOUD = dict(point_count='points', width='width', height='height',
     camera_update_steps='update_steps', sensor_delay_steps='delay_steps',
@@ -65,8 +65,6 @@ def configure_resume_environment(args, argv):
         if isinstance(getattr(args, name), bool) and not isinstance(value, bool):
             raise ValueError(f'Saved {key} must be a boolean')
         setattr(args, name, value)
-    if '--no-rollout-ability-curriculum' in supplied and not _explicit(supplied, 'ordered_ability_curriculum'):
-        args.ordered_ability_curriculum = False
     for key, suffix in POINTCLOUD.items():
         name = 'pointcloud_' + suffix
         if key in (saved.get('pointcloud') or {}) and not _explicit(supplied, name):
@@ -94,12 +92,12 @@ def configure_resume_environment(args, argv):
         if saved.get('eval_scenario_names') is not None:
             args.eval_scenarios = _scenes(saved['eval_scenario_names'])
 
-    for name in ('replay_bank_dir', 'eval_replay_bank_dir'):
+    for name in ('initial_shape_bank_dir', 'eval_initial_shape_bank_dir'):
         if not _explicit(supplied, name) and saved.get(name):
             setattr(args, name, Path(saved[name]))
         path = getattr(args, name)
         frequency = args.eval_freq if args.eval_freq is not None else saved.get('eval_freq', 100_000)
-        needed = name == 'replay_bank_dir' or frequency > 0
+        needed = name == 'initial_shape_bank_dir' or frequency > 0
         if path is not None and needed and not path.is_dir():
             raise ValueError(f'{name} unavailable: {path}; supply --{name.replace("_", "-")} with the original bank')
 
@@ -131,7 +129,7 @@ def finish_resume_environment(args):
     for name in ('workspace_scene_family', 'training_distribution', 'training_scenario_names',
                  'training_scenario_weights', 'eval_distribution', 'eval_scenario_names'):
         effective[name] = getattr(args, name)
-    for name in ('replay_bank_dir', 'eval_replay_bank_dir'):
+    for name in ('initial_shape_bank_dir', 'eval_initial_shape_bank_dir'):
         path = getattr(args, name)
         effective[name] = str(path.resolve()) if path else None
     from .workspace import WorkspaceMask

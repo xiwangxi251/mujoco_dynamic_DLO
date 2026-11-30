@@ -13,8 +13,6 @@ class EntrypointImportTests(unittest.TestCase):
             "panda_cable_grasp.evaluation.motion_diagnostics",
             "panda_cable_grasp.rl.train",
             "panda_cable_grasp.rl.evaluate",
-            "panda_cable_grasp.expert.collect_dataset",
-            "panda_cable_grasp.expert.run_experiment",
             "panda_cable_grasp.dynamicvla.finetune.convert_dataset",
             "panda_cable_grasp.dynamicvla.finetune.check_dataset",
             "panda_cable_grasp.dynamicvla.finetune.launch_finetune",

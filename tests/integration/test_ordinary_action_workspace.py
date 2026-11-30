@@ -45,9 +45,9 @@ def test_failed_hole_is_not_bridged(tmp_path):
 
 def ordinary_env():
     return make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-        scenario_names=['dev_static_x075_v1'], controller_profile='enhanced6_bounded_dls_v1',
+        scenario_names=['cable_static_v1'], controller_profile='enhanced7_continuous_v1',
         table_execution_guard_enabled=True, table_finger_collision_filter_enabled=False,
-        rl_config=RLConfig(ordinary_reward_profile='physical_progress_v1',
+        rl_config=RLConfig(ordinary_reward_profile='session_height_v1',
             action_workspace_path=str(DEFAULT_ACTION_WORKSPACE),
             action_workspace_sha256=hashlib.sha256(DEFAULT_ACTION_WORKSPACE.read_bytes()).hexdigest()))
 

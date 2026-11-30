@@ -1,4 +1,4 @@
-"""Opt-in enhanced full-six-dimensional DLS; legacy decoders stay independent."""
+"""Bounded full-six-dimensional damped least squares."""
 from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import lsq_linear, minimize
@@ -6,7 +6,7 @@ from scipy.optimize import lsq_linear, minimize
 
 @dataclass(frozen=True)
 class Full6ControlProfile:
-    name: str = "enhanced6_bounded_dls_v1"
+    name: str = "enhanced7_continuous_v1"
     linear_gain: float = 6.0
     angular_gain: float = 10.0
     linear_velocity_limit: float = 0.90
@@ -16,11 +16,10 @@ class Full6ControlProfile:
     target_horizon: float = 0.11
 
 
-ENHANCED6_BOUNDED_DLS_V1 = Full6ControlProfile()
-ENHANCED7_CONTINUOUS_V1 = replace(ENHANCED6_BOUNDED_DLS_V1, name="enhanced7_continuous_v1")
+ENHANCED7_CONTINUOUS_V1 = Full6ControlProfile()
 DEFAULT_CONTROLLER_PROFILE = ENHANCED7_CONTINUOUS_V1.name
-FULL6_CONTROLLER_PROFILES = (ENHANCED6_BOUNDED_DLS_V1.name, ENHANCED7_CONTINUOUS_V1.name)
-CONTROLLER_PROFILES = ("legacy", *FULL6_CONTROLLER_PROFILES)
+FULL6_CONTROLLER_PROFILES = (DEFAULT_CONTROLLER_PROFILE,)
+CONTROLLER_PROFILES = FULL6_CONTROLLER_PROFILES
 
 
 @dataclass(frozen=True)
@@ -47,7 +46,7 @@ def scaled_full6_profile(scale=1.0):
     """Scale speed bounds while preserving gains, damping and target horizon."""
     if isinstance(scale, bool) or not np.isfinite(scale) or scale <= 0:
         raise ValueError('arm_velocity_limit_scale must be finite and positive')
-    return replace(ENHANCED6_BOUNDED_DLS_V1,
+    return replace(ENHANCED7_CONTINUOUS_V1,
                    linear_velocity_limit=.90*scale,
                    angular_velocity_limit=4.0*scale)
 
@@ -55,16 +54,15 @@ def scaled_full6_profile(scale=1.0):
 def configure_profile(config, profile):
     if profile not in CONTROLLER_PROFILES:
         raise ValueError(f"unknown controller profile: {profile}")
-    if profile != "legacy":
-        if config.robot not in {"nero", "panda"}:
-            raise ValueError("Full6 controllers require a supported seven-joint robot")
-        config.frame_skip = 10
-        # The serialized arm switch also governs profile reconfiguration.
-        config.arm_acceleration_limit_enabled = (
-            config.arm_velocity_limits_enabled and config.arm_acceleration_limit_enabled)
-        config.hand_cartesian_velocity_limit_enabled = config.arm_velocity_limits_enabled
-        config.hand_linear_velocity_limit = 0.90*config.arm_velocity_limit_scale
-        config.hand_angular_velocity_limit = 4.0*config.arm_velocity_limit_scale
+    if config.robot not in {"nero", "panda"}:
+        raise ValueError("Full6 controllers require a supported seven-joint robot")
+    config.frame_skip = 10
+    # The serialized arm switch also governs profile reconfiguration.
+    config.arm_acceleration_limit_enabled = (
+        config.arm_velocity_limits_enabled and config.arm_acceleration_limit_enabled)
+    config.hand_cartesian_velocity_limit_enabled = config.arm_velocity_limits_enabled
+    config.hand_linear_velocity_limit = 0.90*config.arm_velocity_limit_scale
+    config.hand_angular_velocity_limit = 4.0*config.arm_velocity_limit_scale
     config.controller_profile = profile
     return config
 
@@ -74,12 +72,12 @@ def limit_norm(value, maximum):
     return value * min(1.0, maximum / max(float(np.linalg.norm(value)), 1e-12))
 
 
-def absolute_pose_twist(position_error, orientation_error, profile=ENHANCED6_BOUNDED_DLS_V1):
+def absolute_pose_twist(position_error, orientation_error, profile=ENHANCED7_CONTINUOUS_V1):
     return (limit_norm(profile.linear_gain * np.asarray(position_error), profile.linear_velocity_limit),
             limit_norm(profile.angular_gain * np.asarray(orientation_error), profile.angular_velocity_limit))
 
 
-def delta_pose_twist(translation_delta, policy_dt, orientation_error, profile=ENHANCED6_BOUNDED_DLS_V1,
+def delta_pose_twist(translation_delta, policy_dt, orientation_error, profile=ENHANCED7_CONTINUOUS_V1,
                      *, velocity_limits_enabled=True):
     if policy_dt <= 0:
         raise ValueError("policy_dt must be positive")
@@ -93,7 +91,7 @@ def delta_pose_twist(translation_delta, policy_dt, orientation_error, profile=EN
 
 def solve_bounded_full6(jacobian, linear_velocity, angular_velocity, q_current,
                        ready_q, joint_velocity_limits, joint_lower, joint_upper,
-                       profile=ENHANCED6_BOUNDED_DLS_V1, *, velocity_limits_enabled=True,
+                       profile=ENHANCED7_CONTINUOUS_V1, *, velocity_limits_enabled=True,
                        previous_target=None, previous_velocity=None,
                        acceleration_limits=None, control_dt=None,
                        acceleration_constraint_mode="hard", acceleration_soft_weight=1.0,
@@ -394,4 +392,4 @@ def add_controller_arguments(parser):
     parser.add_argument("--controller-profile", choices=CONTROLLER_PROFILES,
                         default=DEFAULT_CONTROLLER_PROFILE)
     parser.add_argument("--table-execution-guard", action=argparse.BooleanOptionalAction, default=None,
-                        help="enable 500 Hz near-table command projection (enhanced6)")
+                        help="enable 500 Hz near-table command projection (enhanced7)")

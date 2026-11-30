@@ -102,8 +102,6 @@ def scene_fingerprint(info: Mapping[str, Any]) -> str:
         "motion_mode": info.get("motion_mode"),
         "motion_profile_version": info.get("motion_profile_version"),
         "motion_regularity": info.get("motion_regularity"),
-        "motion_frequency_scale": float(info.get("motion_frequency_scale", 1.0)),
-        "disturbance_strength": float(info.get("disturbance_strength", 1.5)),
         "motion_profile_hash": info.get("motion_profile_hash"),
         "cable_length_scale": float(info.get("cable_length_scale", 1.0)),
         "cable_density_scale": float(info.get("cable_density_scale", 1.0)),

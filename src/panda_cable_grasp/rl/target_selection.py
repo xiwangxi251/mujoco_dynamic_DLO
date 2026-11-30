@@ -301,8 +301,8 @@ def configure_selection(env, checkpoint, family):
                                  env.rl_config.target_selection_pregrasp_reward,
                                  env.rl_config.target_selection_signed_reward)
     phase = state['phase'] if state else 0
-    mix, difficulty = selection_layout(family, phase, state.get('weights') if state else None)
-    env.set_rollout_curriculum(phase, tuple(mix), tuple(mix.values()), difficulty)
+    mix, _ = selection_layout(family, phase, state.get('weights') if state else None)
+    env.set_training_scenario_distribution(tuple(mix), tuple(mix.values()))
     env.goal.pending_selection_phase = phase
 
 
@@ -328,7 +328,6 @@ class PairedTargetResets(gym.Wrapper):
         configuration = (
             phase, tuple(self.env._active_scenario_names),
             tuple(self.env._active_scenario_probabilities),
-            tuple(sorted(getattr(self.env, '_rollout_difficulties', {}).items())),
         )
         if seed is not None:
             self.pair_rng = np.random.default_rng(int(seed) ^ 0x51EC7)
@@ -375,9 +374,9 @@ class SelectionCurriculum(BaseCallback):
         self.output, self.family = Path(output), family
 
     def _apply(self):
-        self.weights, difficulty = selection_layout(self.family, self.phase, self.weights)
-        self.training_env.env_method('set_rollout_curriculum', self.phase, tuple(self.weights),
-                                     tuple(self.weights.values()), difficulty)
+        self.weights, _ = selection_layout(self.family, self.phase, self.weights)
+        self.training_env.env_method('set_training_scenario_distribution', tuple(self.weights),
+                                     tuple(self.weights.values()))
         self.training_env.env_method('set_target_selection_phase', self.phase)
 
     def _on_training_start(self):

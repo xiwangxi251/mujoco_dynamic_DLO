@@ -100,11 +100,6 @@ def natural_branch(env):
             branch.__dict__[name] = copy.deepcopy(value)
     # New dev drive objects have their own mutable model/data. Never compile a
     # force tape using the live reset's deferred compiler instance.
-    if getattr(env, '_replay_force_compiler', None) is not None:
-        branch._replay_force_compiler = natural_branch(env._replay_force_compiler)
-    for name in ('_replay_force_tape', '_replay_reference'):
-        if hasattr(env, name):
-            setattr(branch, name, copy.deepcopy(getattr(env, name)))
     branch.__dict__.pop('_future_contact_owner', None)
     branch.__dict__.pop('_update_physical_grasp_state', None)
     branch._pad_contact_cache_active = False

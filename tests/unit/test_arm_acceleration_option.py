@@ -8,14 +8,14 @@ from panda_cable_grasp.rl import train
 
 def test_enhanced_acceleration_ramp_reverse_reset_and_profile():
     env = VerticalDownRLCableGraspEnv(robot='nero',
-        controller_profile='enhanced6_bounded_dls_v1',
-        scenario_names=('dev_static_x075_v1',),
+        controller_profile='enhanced7_continuous_v1',
+        scenario_names=('cable_two_wave_deformation_v1',),
         rl_config=RLConfig(arm_acceleration_limits_enabled=True))
     try:
         base = env.base_env
         for seed in (17, 18):
             env.reset(seed=seed)
-            base.configure_controller_profile('enhanced6_bounded_dls_v1')
+            base.configure_controller_profile('enhanced7_continuous_v1')
             assert base.config.arm_acceleration_limit_enabled
             base.data.time = 1.
             dt = base.model.opt.timestep * base.config.frame_skip

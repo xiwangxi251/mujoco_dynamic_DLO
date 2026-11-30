@@ -22,7 +22,7 @@ def env(request):
     value = VerticalDownRLCableGraspEnv(robot=request.param,
         controller_profile='enhanced7_continuous_v1',
         table_execution_guard_enabled=True, table_finger_collision_filter_enabled=False,
-        scenario_names=('id_static',), episode_seconds=.2)
+        scenario_names=('cable_two_wave_deformation_v1',), episode_seconds=.2)
     value.reset(seed=17)
     value.data.time = 1.
     yield value
@@ -74,7 +74,7 @@ def test_old_manifest_restores_original_scales_and_yaw(tmp_path):
     assert restored.yaw_delta_scale == .020
     assert restored.yaw_control_mode == 'accumulated_target'
     args = Namespace(resume=tmp_path/'model.zip', rl_config_file=None,
-                     _resume_rl_config={}, target_reward_profile='legacy')
+                     _resume_rl_config={}, target_reward_profile=None)
     config = rl_config_from_args(args)
     assert config.yaw_control_mode == 'accumulated_target'
     assert config.translation_delta_scale == .010 and config.yaw_delta_scale == .020

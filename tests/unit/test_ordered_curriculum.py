@@ -11,12 +11,11 @@ def row(name, success=.6, loaded=.8, grasp=.6, episodes=20):
     return dict(scenario=name, episodes=episodes, success_rate=success, loaded_lift_rate=loaded, grasp_rate=grasp)
 
 
-def test_each_harder_scene_must_pass_not_pooled():
+def test_target_scene_must_meet_each_threshold():
     c = curriculum()
-    rows = [row(GROUPS[3][0], 1, 1, 1), row(GROUPS[3][1], .2, .6, .2)]
-    assert not c.evaluation_qualifies(dict(targets=rows))
-    rows[1] = row(GROUPS[3][1])
-    assert c.evaluation_qualifies(dict(targets=rows))
+    name = GROUPS[3][0]
+    assert not c.evaluation_qualifies(dict(targets=[row(name, success=.2)]))
+    assert c.evaluation_qualifies(dict(targets=[row(name)]))
 
 
 def test_incomplete_or_duplicate_scenes_cannot_pass():
@@ -34,7 +33,7 @@ def test_retention_failure_blocks_advance():
 def test_order_and_replay_mass():
     assert len(PHASES) == 14
     assert PHASES[:2] == ((0, 0.), (1, 0.))
-    assert 'rigid' in GROUPS[3][0] and 'shape_nominal_current' in GROUPS[4][0]
+    assert GROUPS[3] == ('cable_periodic_deformation_v1',)
     for g, mix in enumerate(MIXES):
         assert abs(sum(p for _, p in mix)-1) < 1e-12
         assert abs(sum(p for n, p in mix if n in GROUPS[g])-(1 if g == 0 else .8)) < 1e-12

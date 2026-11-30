@@ -8,8 +8,8 @@ from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 @pytest.fixture
 def env():
     e = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-                    scenario_names=['id_static'], rl_config=RLConfig(
-                        target_node_task=True, target_reward_profile='tolerance_progress_v6'))
+                    scenario_names=['cable_static_v1'], rl_config=RLConfig(
+                        target_node_task=True, target_reward_profile='session_target_e7_v1', lift_only_mode_enabled=True))
     e.reset(seed=81, options={'goal_node_index': 20})
     b = e.base_env
     table = b.table_geom_id
@@ -58,8 +58,7 @@ def test_geometry_or_unconfirmed_state_invalidates_immediately(env, invalid):
     assert parts['reward_lift_progress'] == parts['reward_cable_lift_progress'] == 0.
 
 
-@pytest.mark.parametrize('profile, secured', [('tolerance_progress_v5', False),
-                                           ('tolerance_progress_v6', True)])
+@pytest.mark.parametrize('profile, secured', [('session_target_e7_v1', True)])
 def test_loaded_confirmation_tolerates_jitter_before_first_secured(env, profile, secured):
     env.rl_config.target_reward_profile = profile
     for t in [.02, .04, .06, .08, .10]:

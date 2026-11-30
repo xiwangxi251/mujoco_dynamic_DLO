@@ -3,14 +3,9 @@ import csv
 import json
 from .train import MotionCurriculumCallback, StrictSuccessEvalCallback
 
-GROUPS = (
-    ("dev_static_x075_v1",),
-    ("dev_static_midshape_v1_x075_v1",),
-    ("dev_rigid_l1_nominal_x075_v1",),
-    ("dev_rigid_l1_midshape_v1_x075_v1", "dev_rigid_replay_shape_nominal_x075_v1"),
-    ("dev_shape_nominal_current_x075_v1",),
-    ("dev_combined_l1_nominal_x075_v1",),
-)
+from ..scenarios.registry import CABLE_MOTION_FAMILY, CORE_SCENARIO_NAMES
+
+GROUPS = tuple((name,) for name in CORE_SCENARIO_NAMES)
 PHASES = ((0, 0.), (1, 0.), *((g, d) for g in range(2, 6) for d in (1/3, 2/3, 1.)))
 MIXES = tuple(
     tuple((n, (1. if g == 0 else .8)/len(targets)) for n in targets)
@@ -26,13 +21,10 @@ PROTOCOL = dict(version="ordered_ability_v1", phases=PHASES, groups=GROUPS, trai
     confirmation_counts_for_promotion=False)
 
 
-def structure_for_family(family='cable_x075_v1'):
-    """Use the same ability groups and probabilities in either explicit family."""
-    from ..scenarios.registry import SCENARIO_FAMILIES
-    mapping = dict(zip(SCENARIO_FAMILIES['cable_x075_v1'], SCENARIO_FAMILIES[family]))
-    groups = tuple(tuple(mapping[n] for n in group) for group in GROUPS)
-    mixes = tuple(tuple((mapping[n], p) for n, p in mix) for mix in MIXES)
-    return groups, mixes
+def structure_for_family(family=CABLE_MOTION_FAMILY):
+    if family != CABLE_MOTION_FAMILY:
+        raise ValueError(f"Unknown scene family: {family}")
+    return GROUPS, MIXES
 
 
 class OrderedMotionCurriculum(MotionCurriculumCallback):

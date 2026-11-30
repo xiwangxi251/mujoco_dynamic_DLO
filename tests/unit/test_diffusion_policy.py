@@ -99,7 +99,7 @@ class DiffusionEpisodeDatasetContractTests(unittest.TestCase):
             wrist_video=Path("wrist.mp4"),
             state=state,
             action=action,
-            scenario="id_static",
+            scenario="cable_static_v1",
             seed=0,
         )
         dataset = DiffusionEpisodeDataset.from_records([record], config=config)

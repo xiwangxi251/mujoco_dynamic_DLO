@@ -50,7 +50,7 @@ def expected_points(base, geometry, oracle):
 
 
 @pytest.mark.parametrize('robot', ['nero', 'panda'])
-@pytest.mark.parametrize('profile', ['enhanced6_bounded_dls_v1', 'enhanced7_continuous_v1'])
+@pytest.mark.parametrize('profile', ['enhanced7_continuous_v1', 'enhanced7_continuous_v1'])
 def test_geometry_and_hand_jacobian_match_full_forward_after_each_physics_step(robot, profile):
     base = CableGraspEnv(EnvConfig(robot=robot, controller_profile=profile,
         table_execution_guard_enabled=True, arm_acceleration_limit_enabled=True))

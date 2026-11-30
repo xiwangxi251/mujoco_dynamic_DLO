@@ -19,12 +19,7 @@ from panda_cable_grasp.rl.pointcloud import (
 )
 
 
-SCENARIOS = (
-    "id_static",
-    "id_shape_nominal_current",
-    "id_rigid_l1_nominal",
-    "id_combined_l1_nominal",
-)
+from panda_cable_grasp.scenarios.registry import CABLE_MOTION_EPISODE_SECONDS, list_scenario_names
 
 
 @dataclass(frozen=True)
@@ -33,24 +28,21 @@ class EvalEnvFactory:
     seed: int
     pointcloud: PointCloudObservationConfig
     table_finger_collision_filter: bool
+    initial_shape_bank_dir: Path | None
 
     def __call__(self):
         env = make_rl_env(
             action_mode="task_space_vertical_down",
             robot="nero",
             seed=self.seed,
-            disturbance_strength=1.5,
-            episode_seconds=15.0,
+            episode_seconds=CABLE_MOTION_EPISODE_SECONDS,
+            initial_shape_bank_dir=self.initial_shape_bank_dir,
             dynamicvla_cameras_enabled=True,
             scenario_names=(self.scenario,),
             rl_config=RLConfig(singularity_avoidance_enabled=False),
-            geometric_safety_enabled=False,
             table_finger_collision_filter_enabled=self.table_finger_collision_filter,
         )
-        wrapped = DLOPointCloudObservation(env, self.pointcloud)
-        wrapped.set_training_scenarios((self.scenario,))
-        wrapped.set_motion_difficulty(1.0)
-        return wrapped
+        return DLOPointCloudObservation(env, self.pointcloud)
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--scenarios",
         default=None,
-        help="comma-separated scenario list; defaults to SCENARIOS",
+        help="comma-separated scenario list; defaults to the six core scenes",
     )
     parser.add_argument(
         "--render-mode",
@@ -72,6 +64,7 @@ def parse_args() -> argparse.Namespace:
         default="mixed",
         help="pointcloud gripper render mode; use mixed to match training",
     )
+    parser.add_argument("--initial-shape-bank-dir", type=Path)
     parser.add_argument("--disable-table-finger-collision-filter", action="store_true")
     return parser.parse_args()
 
@@ -91,7 +84,7 @@ def main() -> None:
     scenarios = (
         tuple(s.strip() for s in args.scenarios.split(",") if s.strip())
         if args.scenarios
-        else SCENARIOS
+        else list_scenario_names()
     )
     worker_scenarios = tuple(
         scenario
@@ -104,6 +97,7 @@ def main() -> None:
             args.seed + rank,
             cloud_config,
             not args.disable_table_finger_collision_filter,
+            args.initial_shape_bank_dir,
         )
         for rank, scenario in enumerate(worker_scenarios)
     ]
@@ -129,7 +123,7 @@ def main() -> None:
                 record = {
                     "episode": len(records[scenario]) + 1,
                     "episode_seed": info.get("episode_seed"),
-                    "replay_entry_seed": info.get("replay_entry_seed"),
+                    "initial_shape_source_seed": info.get("initial_shape_source_seed"),
                     "success": bool(info.get("success", False)),
                     "strict_success": bool(info.get("strict_success", False)),
                     "pinch": bool(info.get("ever_pinched", False)),
@@ -184,7 +178,8 @@ def main() -> None:
                 "episodes_per_scenario": args.episodes,
                 "workers_per_scenario": args.workers_per_scenario,
                 "seed": args.seed,
-                "motion_difficulty": 1.0,
+                "initial_shape_bank_dir": (str(args.initial_shape_bank_dir.resolve())
+                                           if args.initial_shape_bank_dir else None),
                 "table_finger_collision_filter_enabled": (
                     not args.disable_table_finger_collision_filter
                 ),

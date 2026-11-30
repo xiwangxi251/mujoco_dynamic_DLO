@@ -9,7 +9,7 @@ from panda_cable_grasp.rl.environment import RLConfig, make_rl_env
 @pytest.fixture
 def release_sequence(monkeypatch):
     env = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-                     scenario_names=['id_static'], rl_config=RLConfig())
+                     scenario_names=['cable_static_v1'], rl_config=RLConfig())
     try:
         env.reset(seed=81)
         base = env.base_env
@@ -76,11 +76,3 @@ def test_passive_release_does_not_waive_later_active_open_penalty(release_sequen
     assert release('active_open', 3.)['reward_active_open_after_secured'] == 0.
     assert env._physical_slip_after_secured_count == 1
     assert env._active_open_after_secured_count == 2
-
-
-def test_saved_explicit_penalty_and_other_profiles_are_preserved():
-    assert RLConfig().reward_slip == 0.
-    assert RLConfig(ordinary_reward_profile='session_height_v1', reward_slip=-3.).reward_slip == -3.
-    for profile in ['legacy', 'physical_progress_v1', 'physical_progress_v2']:
-        assert RLConfig(ordinary_reward_profile=profile).reward_slip == -3.
-    assert RLConfig(target_node_task=True).reward_slip == -3.

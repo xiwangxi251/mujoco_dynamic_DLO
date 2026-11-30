@@ -20,7 +20,7 @@ class TargetE7Tests(unittest.TestCase):
                           ordinary_reward_profile='session_height_v1', lift_only_mode_enabled=True)
         self.assertEqual(target.reward_slip, ordinary.reward_slip)
         with self.assertRaises(ValueError):
-            RLConfig(target_node_task=True, ordinary_reward_profile='session_height_v1')
+            RLConfig(target_node_task=True, lift_only_mode_enabled=False)
 
     def test_xy_population_does_not_apply_tcp_height_or_body_id(self):
         goal = Enhanced7Target.__new__(Enhanced7Target)
@@ -51,8 +51,8 @@ class TargetE7Tests(unittest.TestCase):
         self.assertTrue(goal.qualify(True))
 
     def test_three_phase_mixes_and_difficulties(self):
-        family = 'cable_x075_fixed080_collision_v1'
-        for phase, count in [(0, 2), (1, 7), (2, 7)]:
+        family = 'cable_motion_v1'
+        for phase, count in [(0, 1), (1, 6), (2, 6)]:
             mix, difficulty = curriculum_layout(family, phase)
             self.assertEqual(len(mix), count)
             self.assertAlmostEqual(sum(mix.values()), 1.)
@@ -77,7 +77,7 @@ class TargetE7Tests(unittest.TestCase):
             action_workspace_path=str(DEFAULT_ACTION_WORKSPACE),
             action_workspace_sha256=hashlib.sha256(DEFAULT_ACTION_WORKSPACE.read_bytes()).hexdigest())
         env = make_rl_env(robot='nero', action_mode='task_space_vertical_down',
-            control_pipeline='enhanced7_continuous_v1', scenario_names=['id_static'], rl_config=cfg)
+            control_pipeline='enhanced7_continuous_v1', scenario_names=['cable_static_v1'], rl_config=cfg)
         try:
             _, info = env.reset(seed=81)
             env.goal.matches = lambda: False
@@ -108,7 +108,7 @@ class TargetE7Tests(unittest.TestCase):
             def env_method(self, *args): self.applied=args
         vector=FakeVector()
         model=SimpleNamespace(get_env=lambda:vector)
-        family='cable_x075_fixed080_collision_v1'
+        family='cable_motion_v1'
         with tempfile.TemporaryDirectory() as directory:
             callback=TargetAdaptationCurriculum(Path(directory),family)
             callback.model=model

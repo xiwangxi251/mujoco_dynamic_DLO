@@ -18,23 +18,21 @@ class RLTestScenarioSelectionTests(unittest.TestCase):
 
     def test_single_scenario_overrides_distribution(self) -> None:
         self.assertEqual(
-            resolve_scenario_names("id_static", "l1"),
-            ("id_static",),
+            resolve_scenario_names("cable_static_v1", "l1"),
+            ("cable_static_v1",),
         )
 
-    def test_legacy_requires_explicit_selection(self) -> None:
-        self.assertIsNone(resolve_scenario_names(None, "legacy"))
 
     def test_registered_static_scenario_uses_random_curved_initial_shape(self) -> None:
-        env = RLCableGraspEnv(seed=17, scenario_names=("id_static",))
+        env = RLCableGraspEnv(seed=17, scenario_names=("cable_static_v1",))
         try:
             _, info = env.reset(seed=17)
             cable_xy = env.data.xpos[env.base_env.cable_ids, :2]
             singular_values = np.linalg.svd(
                 cable_xy - cable_xy.mean(axis=0), compute_uv=False
             )
-            self.assertEqual(info["scenario_name"], "id_static")
-            self.assertEqual(info["motion_profile_version"], "factorized_v2")
+            self.assertEqual(info["scenario_name"], "cable_static_v1")
+            self.assertEqual(info["motion_profile_version"], "converged_v1")
             self.assertGreater(float(singular_values[1]), 0.01)
         finally:
             env.close()
