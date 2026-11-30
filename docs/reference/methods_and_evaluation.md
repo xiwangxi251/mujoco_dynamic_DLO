@@ -112,3 +112,31 @@ class BasePolicy(Protocol):
 1. 实现满足 `BasePolicy` 的类：在 `reset()` 初始化内部状态，在 `action()` 中返回 `(8,)` 的执行器目标（如需透传 `IKExecutionCommand`，通过属性提供给 `env.step(action, ik_command=...)`），在 `policy_info()` 中返回可选诊断字段（如 `selected_target_body_id`、`phase`）；
 2. **遵循预热契约**：在 `not env.policy_ready`（`t < 0.80 s`）期间仅更新观测缓存并返回 `env.ready_ctrl`；
 3. 按需将其挂入 `evaluation/benchmark.py`（统一评测）与 `dataset/collect.py:POLICY_FACTORIES`（如需作为示范采集教师），即可自动获得全部 12 场景、OOD 逐回合采样、双机器人支持、延迟消融与规范录档能力。
+
+### 4.1 `rule_v2`：选点、时机与执行器
+
+`rule_v2` 是单独的特权规则策略，原 `scripted` 保留为独立对照。三档通过
+`--rule-mode` 显式选择：`mid_immediate`（中点、立即下探）、`geom_immediate`
+（几何选点、立即下探）和 `geom_timing`（几何选点、净空与切向角速度择时）。
+策略使用 `TRACK → DESCEND → CLOSE → LIFT → RECOVER` 五阶段、以秒计时，
+经 PPO 同源 5D 竖直向下解码和 `enhanced7_continuous_v1` 执行。预热时只缓存
+观测并返回 ready 控制；择时从工作区首次进入开始，条件未满足时 2 秒兜底。
+环境公共成功判据保持不变；额外的恒等成功过滤器仅启用独立线缆段的实际夹持记录。
+
+```bash
+panda-cable-benchmark \
+  --methods rule_v2 --rule-mode geom_timing --suite all --robot nero \
+  --episodes 50 --seed 20260804 --initial-shape-bank-dir /path/to/baked_eval_bank \
+  --initial-shape-seed-fallback error --output outputs/eval_rule_v2
+
+panda-cable-collect \
+  --policy rule_v2 --rule-mode geom_immediate --robot nero \
+  --scenario cable_two_wave_deformation_v1 --seed 20280804 \
+  --successes 50 --max-attempts 200 --output outputs/demos/rule_v2
+```
+
+录制轨迹按控制步保存策略目标体和坐标、目标变更计数、阶段、时机决策、
+5D 策略动作、执行动作以及独立确认夹持的节点掩码和坐标；决策与夹持观测
+分别附有时间戳。预热期的中点是初始策略目标，不应把环境中点字段当作之后
+的动态策略目标。`rule_v2` 当前拒绝非零 `--decision-delay-steps`；不要把
+其同步评测结果当作延迟消融结果。示范采集器保留既有双相机训练数据契约。

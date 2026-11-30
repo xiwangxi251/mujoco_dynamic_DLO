@@ -98,6 +98,11 @@ panda-cable-motion-diagnostics \
 
 ### 4.2 统一评测驱动（支持全部 7 类基线与延迟消融）
 
+新增的可插拔 `rule_v2` 与原 `scripted` 并列，提供 `mid_immediate`、
+`geom_immediate`、`geom_timing` 三档选点与时机消融；调用和录档契约见
+[方法与评测指南](docs/reference/methods_and_evaluation.md#41-rule_v2选点时机与执行器)。
+`rule_v2` 当前仅支持零决策延迟。
+
 ```bash
 # 1) 评估 Scripted（全部 12 场景，默认 NERO，录全局高清视频与轨迹）
 panda-cable-benchmark \
