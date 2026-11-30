@@ -51,6 +51,7 @@ def main():
             raise ValueError(f'invalid seed population in {csv_path}')
         times = []
         failures = Counter()
+        success_without_confirmation = 0
         for row in rows:
             path = csv_path.parent / row['trajectory']
             if not row['global_video'] or not (csv_path.parent / row['global_video']).is_file() or row['wrist_video']:
@@ -79,8 +80,7 @@ def main():
                 row['_close_attempts'] = close_attempts
                 mask = confirmed.any(axis=1)
                 if row['task_success'] == 'True':
-                    if not mask.any() or not close_attempts:
-                        raise ValueError(f'success without recorded confirmed grasp: {path}')
+                    success_without_confirmation += int(not mask.any())
                 else:
                     failures[row['task_failure_type']] += 1
                 if mask.any():
@@ -88,7 +88,8 @@ def main():
         success = sum(r['task_success'] == 'True' for r in rows)
         one_shot = sum(r['task_success'] == 'True' and r['_close_attempts'] == 1 for r in rows)
         groups[robot, mode, scene] = dict(n=count, success=success, one=one_shot,
-            time=float(np.mean(times)) if times else None, time_n=len(times), failures=failures, rows=rows)
+            time=float(np.mean(times)) if times else None, time_n=len(times),
+            success_without_confirmation=success_without_confirmation, failures=failures, rows=rows)
     for scene in CORE:
         cells = [groups['nero', mode, scene]['rows'] for mode in ('mid_immediate', 'geom_immediate', 'geom_timing')]
         fingerprints = [{int(r['actual_episode_seed']): r['scene_fingerprint'] for r in rows} for rows in cells]
@@ -127,7 +128,9 @@ def main():
         lines.append(f"| {NAMES[scene]} | {rate(key,'success')} | {rate(key,'one')} | {t} |")
     warnings = sum(p.read_text(encoding='utf-8', errors='replace').count('RuntimeWarning: Values in x were outside bounds')
                    for p in (args.formal/'logs').glob('*.log'))
+    unconfirmed = sum(c['success_without_confirmation'] for c in groups.values())
     lines += ['', '每个消融配对种子的初始场景指纹已逐项核对；Panda 与 NERO 使用各自机器人模型。数据按实际仿真结果汇总，未将新结果替换既有论文表。',
+              f'公共抬升几何判据不要求确认夹持；全部单元中有 {unconfirmed} 个成功回合没有逐步确认夹持记录，这些回合保留为 SR 成功，不计入首次确认夹持时间均值。',
               f'SciPy SLSQP 在评测日志中记录了 {warnings} 条迭代点越界后裁剪的 RuntimeWarning；各单元运行结果和控制恢复事件分别保留，不能将该警告数等同于回合失败数。', '']
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text('\n'.join(lines), encoding='utf-8')
