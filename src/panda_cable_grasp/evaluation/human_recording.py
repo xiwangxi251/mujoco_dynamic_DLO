@@ -50,6 +50,25 @@ class HumanEpisodeRecorder(EpisodeRecorder):
             self._global_writer = None
             self._wrist_writer = None
             model = self.base_env.model
+            camera_names = [self.base_env.config.dynamicvla_opst_camera_name]
+            if record_wrist:
+                camera_names.append(self.base_env.config.dynamicvla_wrist_camera_name)
+            self._camera_provenance = []
+            for name in camera_names:
+                camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
+                if camera_id < 0:
+                    raise ValueError(f"recording camera not found: {name}")
+                world_quat = np.empty(4)
+                mujoco.mju_mat2Quat(world_quat, self.base_env.data.cam_xmat[camera_id])
+                self._camera_provenance.append({
+                    "name": name, "source": "EnvConfig named camera and compiled MuJoCo model",
+                    "body_id": int(model.cam_bodyid[camera_id]),
+                    "local_position_m": model.cam_pos[camera_id].tolist(),
+                    "local_quaternion_wxyz": model.cam_quat[camera_id].tolist(),
+                    "initial_world_position_m": self.base_env.data.cam_xpos[camera_id].tolist(),
+                    "initial_world_quaternion_wxyz": world_quat.tolist(),
+                    "vertical_fov_degrees": float(model.cam_fovy[camera_id]),
+                })
             model.vis.global_.offwidth = max(1280, model.vis.global_.offwidth)
             model.vis.global_.offheight = max(960, model.vis.global_.offheight)
             self._human_renderer = mujoco.Renderer(model, height=960, width=1280)
@@ -96,6 +115,7 @@ class HumanEpisodeRecorder(EpisodeRecorder):
             "crf": 16, "gop_frames": 12, "b_frames": 0,
             "native_capture": True, "interpolation": False,
             "frame_state_key": "video_states", "frame_time_key": "video_state_times",
+            "cameras": self._camera_provenance, "mujoco_version": mujoco.__version__,
         }
         artifacts.metadata.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
         return artifacts
