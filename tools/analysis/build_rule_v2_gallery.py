@@ -115,7 +115,8 @@ def convert(row, mode, out, definition):
     with np.load(trajectory, allow_pickle=False) as a:
         times = a['video_state_times']; states = a['video_states']; spec = int(a['state_spec'])
         decision_t = a['extra_decision_time']; observation_t = a['extra_grasp_observation_time']
-        target = a['extra_target_body_id']; masks = a['extra_confirmed_grasp_mask'].astype(bool)
+        target = a['extra_target_body_id']; target_positions = a['extra_target_position']
+        masks = a['extra_confirmed_grasp_mask'].astype(bool)
         positions = a['extra_confirmed_grasp_positions']; phases = a['extra_controller_phase']
         decisions_recorded = a['extra_rule_decision']; rewards = a['rewards'].astype(float)
         frames = []; events = []; ws = None; camera_pose = None
@@ -136,7 +137,10 @@ def convert(row, mode, out, definition):
             held = np.flatnonzero(masks[held_j]) if held_j >= 0 else np.empty(0, dtype=int)
             held_xy = project(positions[held_j, held], data, camera, fovy) if len(held) else []
             first = int(held[0]) if len(held) else None
-            frames.append(dict(t=float(t), tgt=index, txy=pts[near.index(index)], tol=pts,
+            # The target marker comes from the recorded 25 Hz decision position,
+            # not a point reconstructed or inferred from the video state.
+            recorded_target_xy = project([target_positions[j]], data, camera, fovy)[0]
+            frames.append(dict(t=float(t), tgt=index, txy=recorded_target_xy, tol=pts,
                 phase=str(phases[j]), hold=int(bool(len(held))), gnode=first,
                 gxy=held_xy[0] if len(held) else None,
                 gm=bool(first is not None and abs(first-index) <= 2),
@@ -161,6 +165,9 @@ def convert(row, mode, out, definition):
             step_times=observation_t.tolist(), frames=frames, decisions=sorted(events, key=lambda e:e['t']),
             attempts=int(row['rule_attempts']))
     video = episode / 'global.mp4'
+    recording = json.loads((episode / 'episode.json').read_text(encoding='utf-8'))['human_recording']
+    if recording['cameras'][0]['name'] != 'dynamicvla_opst_camera':
+        raise ValueError('unexpected recording camera')
     relative_video = Path('videos') / mode / (row['actual_episode_seed'] + '.mp4')
     destination = out / relative_video
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +178,7 @@ def convert(row, mode, out, definition):
         target=frames[-1]['tgt'], attempts=int(row['rule_attempts']), switches=int(row['rule_target_changes']),
         episode_return=total, duration=duration, video=str(relative_video).replace('\\', '/'),
         reference=reference, video_sha256=sha(video), trajectory_sha256=sha(trajectory),
-        model_sha256=sha(model_path))
+        model_sha256=sha(model_path), recording=recording)
     return meta, ws
 
 
