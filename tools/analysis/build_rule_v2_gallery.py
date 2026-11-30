@@ -204,6 +204,13 @@ def main():
                 success=sum(r['task_success']=='True' for r in rs),
                 attempts=sum(int(r['rule_attempts']) for r in rs),
                 never=sum(int(r['rule_attempts'])==0 for r in rs)))
+    for mode in MODES:
+        rs = [row for scene in CORE for row in all_rows[scene][mode].values()]
+        summary.append(dict(scene='核心场景合计', label=LABELS[mode], total=len(rs),
+            first=sum(r['task_success']=='True' and int(r['rule_attempts'])==1 for r in rs),
+            success=sum(r['task_success']=='True' for r in rs),
+            attempts=sum(int(r['rule_attempts']) for r in rs),
+            never=sum(int(r['rule_attempts'])==0 for r in rs)))
     for scene, modes in all_rows.items():
         seeds = pick_seeds(modes)
         for seed in seeds:
