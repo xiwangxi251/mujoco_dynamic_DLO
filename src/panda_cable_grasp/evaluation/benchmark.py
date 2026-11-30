@@ -6,6 +6,7 @@ from ..env.control_pipeline import pipeline_job_kwargs
 from ..env.control import FULL6_CONTROLLER_PROFILES
 
 import argparse
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 from dataclasses import asdict, fields, replace
@@ -14,6 +15,7 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -58,7 +60,8 @@ from .failure_taxonomy import (
     scene_fingerprint,
 )
 from .defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
-from .recording import EpisodeRecorder, create_unique_run_dir
+from .recording import create_unique_run_dir
+from .human_recording import HumanEpisodeRecorder
 from ..paths import output_path
 
 
@@ -607,12 +610,34 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
             device=str(job["device"]),
             deterministic=True,
         )
+    elif method == "lowdim_diffusion_policy":
+        from ..diffusion_policy.lowdim import LowDimPolicyRunner
+        env = CableGraspEnv(config)
+        base_env = env
+        policy = LowDimPolicyRunner(env, Path(job["lowdim_diffusion_policy_model"]),
+                                    device=str(job["device"]), deterministic=True)
+    elif method in ("dynamicvla", "pi05"):
+        from .remote_policy import RemotePolicy
+        env = CableGraspEnv(replace(config, dynamicvla_cameras_enabled=True))
+        base_env = env
+        policy = RemotePolicy(env, method, job)
     elif method == "ppo":
-        from ..rl.environment import RLCableGraspEnv
+        from ..rl.environment import make_rl_env
+        from ..rl.evaluate import checkpoint_action_mode, evaluation_rl_config
 
-        env: Any = RLCableGraspEnv(env_config=config)
+        checkpoint = Path(job["ppo_model"])
+        eval_args = Namespace(model=checkpoint, disable_singularity_avoidance=False)
+        env: Any = make_rl_env(env_config=config, action_mode=checkpoint_action_mode(checkpoint),
+                               rl_config=evaluation_rl_config(eval_args))
         base_env = env.base_env
-        policy = _cached_ppo_model(Path(job["ppo_model"]), str(job["device"]))
+        policy = _cached_ppo_model(checkpoint, str(job["device"]))
+        if hasattr(policy.observation_space, "spaces"):
+            from ..rl.pointcloud import DLOPointCloudObservation, PointCloudObservationConfig
+            from ..rl.target_defaults import checkpoint_configuration
+            saved = checkpoint_configuration(job["ppo_model"])
+            settings = dict(saved.get("pointcloud") or {})
+            settings.update(camera_update_steps=1, sensor_delay_steps=0)
+            env = DLOPointCloudObservation(env, PointCloudObservationConfig(**settings))
     else:
         env = CableGraspEnv(config)
         base_env = env
@@ -628,7 +653,7 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         else:  # Defensive: argparse normally prevents this path.
             raise ValueError(f"unsupported evaluation method: {method}")
 
-    recorder: EpisodeRecorder | None = None
+    recorder: HumanEpisodeRecorder | None = None
     try:
         if scenario is not None and scenario.requires_per_episode_model:
             import mujoco
@@ -637,18 +662,19 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
             job["compiled_model"] = str(model_path.relative_to(Path(job["output_dir"])))
         observation, initial_info = env.reset(seed=seed)
         if method != "ppo":
-            if method == "diffusion_policy":
+            if method in ("diffusion_policy", "lowdim_diffusion_policy"):
                 policy.reset(seed=seed)
             else:
                 policy.reset()
         if recording:
-            recorder = EpisodeRecorder(
+            recorder = HumanEpisodeRecorder(
                 env,
                 _episode_directory(
                     Path(job["output_dir"]), method,
                     str(initial_info.get("scenario_name", config.scenario_name)), seed,
                 ),
                 video_fps=float(job["video_fps"]),
+                record_wrist=bool(job.get("record_wrist", False)),
             )
             recorder.capture_initial()
 
@@ -658,6 +684,8 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         terminated = False
         truncated = False
         info = dict(initial_info)
+        delayed_decisions = deque()
+        delay_steps = int(job.get("decision_delay_steps", 0))
         while True:
             if method == "ppo":
                 if base_env.policy_ready:
@@ -665,10 +693,35 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                 else:
                     action = np.zeros(env.action_space.shape, dtype=np.float32)
             else:
-                if policy.finished:
+                if getattr(policy, "finished", False):
                     break
-                action = policy.action()
-            if method == "diffusion_policy":
+                action = (base_env.ready_ctrl.copy()
+                          if method == "scripted" and not base_env.policy_ready
+                          else policy.action())
+            decision_ready = base_env.policy_ready
+            decision_target_body = getattr(policy, "selected_target_body_id", None)
+            decision_target_position = (base_env.data.xpos[decision_target_body].copy()
+                                        if decision_target_body is not None else np.full(3, np.nan))
+            policy_target = np.asarray(getattr(policy, "filtered_target", np.full(3, np.nan))).copy()
+            locked_segment = getattr(policy, "locked_segment_index", None)
+            pose_policy = method in ("diffusion_policy", "lowdim_diffusion_policy", "dynamicvla", "pi05")
+            model_decision = (policy.adapter.last_raw_action.copy()
+                              if pose_policy and decision_ready else np.full(8, np.nan))
+            if delay_steps and decision_ready:
+                delayed_decisions.append(model_decision.copy() if pose_policy else np.asarray(action).copy())
+                delayed = delayed_decisions.popleft() if len(delayed_decisions) > delay_steps else None
+                if pose_policy:
+                    if delayed is None:
+                        action = base_env.ready_ctrl.copy()
+                        policy.adapter.ik_command = None
+                    else:
+                        policy.adapter.set_model_action(delayed)
+                        action = policy.adapter.action()
+                else:
+                    action = (delayed if delayed is not None else
+                              np.zeros(env.action_space.shape, dtype=np.float32)
+                              if method == "ppo" else base_env.ready_ctrl.copy())
+            if pose_policy:
                 observation, reward, terminated, truncated, info = env.step(
                     action, ik_command=policy.adapter.ik_command)
             else:
@@ -682,11 +735,24 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                 )
             min_target_distance = min(min_target_distance, float(target_distance))
             if recorder is not None:
-                recorder.record_step(action, reward, terminated, truncated, info)
+                phase = getattr(policy, "phase", None)
+                recorder.record_step(action, reward, terminated, truncated, info,
+                    extras={"controller_phase": str(getattr(phase, "name", phase) or "unavailable"),
+                            "target_body_id": -1 if decision_target_body is None else decision_target_body,
+                            "target_position": decision_target_position,
+                            "policy_filtered_target": policy_target,
+                            "remote_model_action": (model_decision
+                                if method in ("dynamicvla", "pi05") and decision_ready else np.full(8, np.nan)),
+                            "dp_model_action": (model_decision
+                                if method in ("diffusion_policy", "lowdim_diffusion_policy") and decision_ready else np.full(8, np.nan)),
+                            "policy_inference_count": int(getattr(policy, "_inference_count", -1)),
+                            "locked_segment_index": -1 if locked_segment is None else locked_segment})
             if terminated or truncated:
                 break
 
         info = episode_outcome(info, terminated, truncated)
+        if method in ("dynamicvla", "pi05"):
+            policy.finish_episode(config.scenario_name, episode, terminated)
         if method != "ppo":
             info["policy_internal_success"] = policy.result == "success"
             if terminated:
@@ -871,11 +937,22 @@ def parse_args() -> argparse.Namespace:
     add_controller_arguments(parser)
     parser.add_argument(
         "--methods", nargs="+",
-        choices=("scripted", "ppo", "diffusion_policy"),
+        choices=("scripted", "ppo", "diffusion_policy", "lowdim_diffusion_policy", "dynamicvla", "pi05"),
         default=("scripted",)
     )
     parser.add_argument("--ppo-model", type=Path)
     parser.add_argument("--diffusion-policy-model", type=Path)
+    parser.add_argument("--lowdim-diffusion-policy-model", type=Path)
+    parser.add_argument("--policy-host", default="127.0.0.1")
+    parser.add_argument("--policy-port", type=int, default=8000)
+    parser.add_argument("--dynamicvla-host", default="127.0.0.1")
+    parser.add_argument("--dynamicvla-observation-port", type=int, default=5555)
+    parser.add_argument("--dynamicvla-action-port", type=int, default=5556)
+    parser.add_argument("--remote-timeout", type=float, default=60.0)
+    parser.add_argument("--execute-steps", type=int, default=1)
+    parser.add_argument("--instruction", default="Grasp and lift the blue cable.")
+    parser.add_argument("--decision-delay-steps", type=int, default=0,
+                        help="delay each policy decision by this many 25 Hz steps")
     parser.add_argument(
         "--episodes", type=int, default=20,
         help="paired repeats per scenario",
@@ -935,9 +1012,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--recording", action=argparse.BooleanOptionalAction, default=True,
-        help="write FULLPHYSICS trajectories and global/wrist videos",
+        help="write FULLPHYSICS trajectories and global video",
     )
-    parser.add_argument("--video-fps", type=float, default=DEFAULT_VIDEO_FPS)
+    parser.add_argument("--record-wrist", action="store_true", help="also record the wrist camera")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--strict-vertical-gripper",
@@ -966,7 +1044,7 @@ def parse_args() -> argparse.Namespace:
     except ValueError as error:
         parser.error(str(error))
     if args.robot is None:
-        args.robot = "nero" if args.scene_family == CABLE_MOTION_FAMILY else "panda"
+        args.robot = "nero"
     if args.seed is None:
         args.seed = 20260804 if args.scene_family == CABLE_MOTION_FAMILY else DEFAULT_EVALUATION_SEED
     args.methods = list(dict.fromkeys(args.methods))
@@ -993,8 +1071,15 @@ def parse_args() -> argparse.Namespace:
             parser.error(
                 f"--{name.replace('_', '-')} must be finite and non-negative"
             )
+    if args.remote_timeout <= 0 or args.execute_steps < 1 or args.decision_delay_steps < 0:
+        parser.error("remote timeout and execute steps must be positive")
+    if any(method in args.methods for method in ("dynamicvla", "pi05")):
+        if args.scenario_workers != 1 or args.envs_per_scenario != 1 or (args.workers is not None and args.workers != 1):
+            parser.error("remote policies require one benchmark worker to retain the connection")
     if "ppo" in args.methods and args.ppo_model is None:
         parser.error("--ppo-model is required when evaluating PPO")
+    if "lowdim_diffusion_policy" in args.methods and args.lowdim_diffusion_policy_model is None:
+        parser.error("--lowdim-diffusion-policy-model is required for lowdim_diffusion_policy")
     if "diffusion_policy" in args.methods and args.diffusion_policy_model is None:
         parser.error(
             "--diffusion-policy-model is required when evaluating diffusion_policy"
@@ -1016,7 +1101,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
 
     scenarios = _select_scenarios(args)
     family = getattr(args, "scene_family", None)
-    robot = getattr(args, "robot", None) or ("nero" if family == CABLE_MOTION_FAMILY else "panda")
+    robot = getattr(args, "robot", None) or "nero"
     bank_dir = getattr(args, "initial_shape_bank_dir", None)
     bank_dir = None if bank_dir is None else str(Path(bank_dir).resolve())
     bank_seed_fallback = getattr(args, "initial_shape_seed_fallback", None)
@@ -1045,7 +1130,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             scenario, seed=args.seed,
             seconds=args.episode_seconds,
             robot=robot,
-        ), args.recording or "diffusion_policy" in args.methods)
+        ), args.recording or any(m in args.methods for m in ("diffusion_policy", "dynamicvla", "pi05")))
         config.initial_shape_bank_dir = bank_dir
         config.initial_shape_seed_fallback = bank_seed_fallback
         from ..env.control import configure_profile
@@ -1083,6 +1168,16 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             per_scenario.append([
                 {
                     "method": method,
+                    "lowdim_diffusion_policy_model": getattr(args, "lowdim_diffusion_policy_model", None),
+                    "policy_host": getattr(args, "policy_host", "127.0.0.1"),
+                    "policy_port": getattr(args, "policy_port", 8000),
+                    "dynamicvla_host": getattr(args, "dynamicvla_host", "127.0.0.1"),
+                    "dynamicvla_observation_port": getattr(args, "dynamicvla_observation_port", 5555),
+                    "dynamicvla_action_port": getattr(args, "dynamicvla_action_port", 5556),
+                    "remote_timeout": getattr(args, "remote_timeout", 60.0),
+                    "execute_steps": getattr(args, "execute_steps", 1),
+                    "instruction": getattr(args, "instruction", "Grasp and lift the blue cable."),
+                    "decision_delay_steps": getattr(args, "decision_delay_steps", 0),
                     "episode": episode,
                     "seed": seed,
                     "scenario": scenario,
@@ -1109,6 +1204,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                     ),
                     "recording": args.recording,
                     "video_fps": args.video_fps,
+                    "record_wrist": getattr(args, "record_wrist", False),
                     "output_dir": output_dir,
                     "compiled_model": model_path,
                     "robot": robot,
@@ -1219,13 +1315,14 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         ],
         "seeds_per_scenario": seeds,
         "episode_seconds": args.episode_seconds,
+        "decision_delay_steps": getattr(args, "decision_delay_steps", 0),
         "recording": {
             "enabled": args.recording,
             "schema_version": 1,
             "state_format": "mujoco_mjSTATE_FULLPHYSICS",
             "state_sampling": "initial_and_after_every_control_step",
             "video_fps": args.video_fps,
-            "cameras": ["opst_cam", "wrist_cam"],
+            "cameras": ["opst_cam"] + (["wrist_cam"] if getattr(args, "record_wrist", False) else []),
         },
         "parallelism": {
             "scenario_workers": args.scenario_workers,
@@ -1240,6 +1337,9 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             else str(diffusion_policy_model.resolve())
         ),
         "diffusion_policy_model_sha256": _sha256(diffusion_policy_model),
+        "lowdim_diffusion_policy_model": (str(args.lowdim_diffusion_policy_model.resolve())
+                                           if getattr(args, "lowdim_diffusion_policy_model", None) else None),
+        "lowdim_diffusion_policy_model_sha256": _sha256(getattr(args, "lowdim_diffusion_policy_model", None)),
         "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **pipeline_job_kwargs(args),
         "table_execution_guard": getattr(args, "table_execution_guard", False),
@@ -1264,6 +1364,7 @@ def run_benchmark(args: argparse.Namespace) -> Path:
             for name, path in {
                 "benchmark": Path(__file__),
                 "recording": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "recording.py",
+                "human_recording": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "human_recording.py",
                 "base_environment": ROOT / "src" / "panda_cable_grasp" / "env" / "environment.py",
                 "scenario_registry": ROOT / "src" / "panda_cable_grasp" / "scenarios" / "registry.py",
                 "motion_diagnostics": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "motion_diagnostics.py",
@@ -1282,8 +1383,10 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         },
         "task_outcome_types": list(TASK_OUTCOME_TYPES),
         "paired_scene_fingerprints_verified": paired_verification,
-        "git_commit": _git_text("rev-parse", "HEAD"),
-        "git_dirty": bool(git_status),
+        "git_commit": _git_text("rev-parse", "HEAD") or os.environ.get("BENCHMARK_SOURCE_COMMIT"),
+        "git_dirty": (bool(git_status) if git_status is not None
+                      else os.environ.get("BENCHMARK_SOURCE_DIRTY", "").lower() in ("1", "true")),
+        "source_patch_sha256": os.environ.get("BENCHMARK_SOURCE_PATCH_SHA256"),
         "git_status_sha256": (
             None if git_status is None
             else hashlib.sha256(git_status.encode("utf-8")).hexdigest()

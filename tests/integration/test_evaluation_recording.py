@@ -33,7 +33,7 @@ class EvaluationRecordingTests(unittest.TestCase):
                 env.reset(seed=20280804)
                 model_path = models_dir / "recording_test.mjb"
                 mujoco.mj_saveModel(env.model, str(model_path), None)
-                recorder = EpisodeRecorder(env, episode_dir, video_fps=10.0)
+                recorder = EpisodeRecorder(env, episode_dir, video_fps=10.0, record_wrist=True)
                 recorder.capture_initial()
                 action = env.ready_ctrl.copy()
                 _, reward, terminated, truncated, info = env.step(action)

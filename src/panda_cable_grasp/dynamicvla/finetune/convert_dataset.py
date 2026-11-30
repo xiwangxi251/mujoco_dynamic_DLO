@@ -102,6 +102,11 @@ def _discover_episodes(
                 raise ValueError(f"input file is not an .npz trajectory: {resolved}")
             paths.add(resolved)
         elif resolved.is_dir():
+            from ...dataset.index import accepted_trajectories
+            accepted = accepted_trajectories(resolved)
+            if accepted is not None:
+                paths.update(accepted)
+                continue
             direct_episodes = list(resolved.glob("episode_*.npz"))
             recursive_episodes = list(resolved.rglob("episode_*.npz"))
             if recursive_episodes and not direct_episodes and not allow_incomplete_run:
@@ -327,6 +332,9 @@ def _episode_arrays(
     gripper_threshold: float | None,
 ) -> tuple[dict[str, np.ndarray], list[np.ndarray], list[np.ndarray], dict]:
     with np.load(source.trajectory, allow_pickle=False) as data:
+        source_format = (_scalar_string(data["collection_schema"])
+                         if "collection_schema" in data.files else
+                         f"privileged_expert_schema_v{int(data['schema_version'])}")
         times = np.asarray(data["times"], dtype=np.float64)
         selected = _select_frame_indices(times, target_fps)
         state_position = np.asarray(data["hand_position"], dtype=np.float32)[selected]
@@ -410,6 +418,7 @@ def _episode_arrays(
         raise RuntimeError(f"frame alignment failed for {source.trajectory}")
     metadata = {
         "source": str(source.trajectory),
+        "source_format": source_format,
         "scenario": source.scenario,
         "seed": source.seed,
         "source_frames": int(len(times)),
@@ -562,7 +571,7 @@ def main() -> None:
         )
     manifest = {
         "schema_version": 1,
-        "source_format": "privileged_expert_schema_v3",
+        "source_formats": sorted({row["source_format"] for row in conversion_rows}),
         "dataset_format": "lerobot_v2.1",
         "repo_id": args.repo_id,
         "target_fps": args.target_fps,

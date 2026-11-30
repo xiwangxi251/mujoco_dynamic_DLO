@@ -902,6 +902,7 @@ class CableGraspEnv:
         self.grasp_state: GraspState | None = None
         self._material_grasp_states: list[GraspState] | None = None
         self.physics_step_observer = None
+        self.video_step_observer = None
         self.success_hold = 0.0
         self.success_now = False
         self.ever_success = False
@@ -1381,6 +1382,8 @@ class CableGraspEnv:
             )
             if self.physics_step_observer is not None:
                 self.physics_step_observer()
+            if self.video_step_observer is not None:
+                self.video_step_observer()
 
             # 更新抓取候选
             self._last_contact_count = len(self._finger_contact_pairs())

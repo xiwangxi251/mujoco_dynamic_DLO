@@ -432,6 +432,7 @@ def make_worker(rank: int, args: argparse.Namespace):
         )
         if (
             args.training_distribution == "l1"
+            and not args.training_scenarios
             and args.curriculum_stage_steps > 0
         ):
             initial_mix = args.curriculum_training_mixes[0]
@@ -1067,7 +1068,7 @@ def parse_args() -> argparse.Namespace:
                         help='reuse contact reads within a controlled step, invalidated on physics updates')
     parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument(
-        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
+        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",
     )
     from ..env.control import add_controller_arguments
@@ -1095,14 +1096,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pointcloud-update-steps",
         type=int,
-        default=5,
-        help="render a new RGB-D observation every N 50-Hz control steps",
+        default=1,
+        help="render a new RGB-D observation every N 25-Hz control steps",
     )
     parser.add_argument(
         "--pointcloud-delay-steps",
         type=int,
-        default=3,
-        help="sensor delivery latency in 50-Hz control steps",
+        default=0,
+        help="sensor delivery latency in 25-Hz control steps",
     )
     parser.add_argument("--pointcloud-voxel-size", type=float, default=0.002)
     parser.add_argument(
@@ -1864,6 +1865,7 @@ def main() -> None:
         callback_items.append(curriculum_callback)
     elif (
         args.training_distribution == "l1"
+        and not args.training_scenarios
         and args.curriculum_stage_steps > 0
     ):
         curriculum_class = MotionCurriculumCallback

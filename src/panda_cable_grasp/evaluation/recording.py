@@ -59,20 +59,20 @@ class EpisodeArtifacts:
     trajectory: Path
     metadata: Path
     global_video: Path
-    wrist_video: Path
+    wrist_video: Path | None
 
-    def relative_to(self, root: Path) -> dict[str, str]:
+    def relative_to(self, root: Path) -> dict[str, str | None]:
         return {
             "episode_dir": str(self.episode_dir.relative_to(root)),
             "trajectory": str(self.trajectory.relative_to(root)),
             "metadata": str(self.metadata.relative_to(root)),
             "global_video": str(self.global_video.relative_to(root)),
-            "wrist_video": str(self.wrist_video.relative_to(root)),
+            "wrist_video": (str(self.wrist_video.relative_to(root)) if self.wrist_video else None),
         }
 
 
 class EpisodeRecorder:
-    """Record every control state plus fixed-rate global and wrist videos.
+    """Record every control state plus fixed-rate global and optional wrist videos.
 
     ``env`` may be either :class:`CableGraspEnv` or a wrapper exposing
     ``base_env``. FULLPHYSICS states are captured initially and after every
@@ -85,6 +85,7 @@ class EpisodeRecorder:
         episode_dir: Path,
         *,
         video_fps: float = 25.0,
+        record_wrist: bool = False,
     ) -> None:
         if not np.isfinite(video_fps) or video_fps <= 0.0:
             raise ValueError("video_fps must be finite and positive")
@@ -101,7 +102,7 @@ class EpisodeRecorder:
             trajectory=self.episode_dir / "trajectory.npz",
             metadata=self.episode_dir / "episode.json",
             global_video=self.episode_dir / "global.mp4",
-            wrist_video=self.episode_dir / "wrist.mp4",
+            wrist_video=(self.episode_dir / "wrist.mp4" if record_wrist else None),
         )
         if not self.base_env.config.dynamicvla_cameras_enabled:
             raise ValueError(
@@ -110,13 +111,14 @@ class EpisodeRecorder:
         width = int(self.base_env.config.dynamicvla_camera_width)
         height = int(self.base_env.config.dynamicvla_camera_height)
         codec = cv2.VideoWriter_fourcc(*"mp4v")
+        self._closed = False
         self._global_writer = cv2.VideoWriter(
             str(self.artifacts.global_video), codec, self.video_fps, (width, height)
         )
-        self._wrist_writer = cv2.VideoWriter(
+        self._wrist_writer = (cv2.VideoWriter(
             str(self.artifacts.wrist_video), codec, self.video_fps, (width, height)
-        )
-        if not self._global_writer.isOpened() or not self._wrist_writer.isOpened():
+        ) if record_wrist else None)
+        if not self._global_writer.isOpened() or (self._wrist_writer is not None and not self._wrist_writer.isOpened()):
             self.close()
             raise RuntimeError(f"failed to open video writers in {self.episode_dir}")
 
@@ -133,7 +135,6 @@ class EpisodeRecorder:
         self._frame_state_indices: list[int] = []
         self._frame_times: list[float] = []
         self._next_frame_time = 0.0
-        self._closed = False
 
     def _capture_state(self) -> int:
         state = np.empty(self.state_size, dtype=np.float64)
@@ -151,7 +152,8 @@ class EpisodeRecorder:
         global_rgb = frames["opst_cam"]
         wrist_rgb = frames["wrist_cam"]
         self._global_writer.write(cv2.cvtColor(global_rgb, cv2.COLOR_RGB2BGR))
-        self._wrist_writer.write(cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR))
+        if self._wrist_writer is not None:
+            self._wrist_writer.write(cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR))
         self._frame_state_indices.append(state_index)
         self._frame_times.append(float(self._next_frame_time))
 
@@ -191,7 +193,19 @@ class EpisodeRecorder:
             for key, value in info.items()
             if str(key).startswith("reward_") and np.isscalar(value)
         })
-        for name, value in (extras or {}).items():
+        grasp = getattr(self.base_env, "grasp_state", None)
+        decision = {
+            "controller_phase": "unavailable",
+            "environment_target_body_id": getattr(self.base_env, "target_body_id", -1),
+            "environment_target_position": self.base_env.target_position(),
+            "target_body_id": -1,
+            "target_position": np.full(3, np.nan),
+            "grasped_body_id": grasp.body_id if grasp is not None else -1,
+            "grasped_position": (self.base_env.data.xpos[grasp.body_id].copy()
+                                 if grasp is not None else np.full(3, np.nan)),
+        }
+        decision.update(extras or {})
+        for name, value in decision.items():
             self._extras.setdefault(str(name), []).append(np.asarray(value).copy())
         now = float(self.base_env.data.time)
         while now + 1e-12 >= self._next_frame_time:
@@ -252,7 +266,7 @@ class EpisodeRecorder:
             "files": {
                 "trajectory": self.artifacts.trajectory.name,
                 "global_video": self.artifacts.global_video.name,
-                "wrist_video": self.artifacts.wrist_video.name,
+                "wrist_video": self.artifacts.wrist_video.name if self.artifacts.wrist_video else None,
             },
             "result": _json_value(dict(metadata)),
         }
@@ -267,7 +281,8 @@ class EpisodeRecorder:
             return
         self._closed = True
         self._global_writer.release()
-        self._wrist_writer.release()
+        if self._wrist_writer is not None:
+            self._wrist_writer.release()
 
     def __enter__(self) -> "EpisodeRecorder":
         return self

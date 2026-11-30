@@ -11,7 +11,7 @@ class DiffusionPolicyConfig:
     """Training and inference parameters for the visual action diffusion model.
 
     The defaults mirror the image-based Diffusion Policy configuration used by
-    DynaMimicGen: 84x84 RGB inputs with a 76x76 crop, a short observation
+    DynaMimicGen: 160x120 RGB inputs with a full-resolution crop, a short observation
     history, a 16-step prediction chunk, a ResNet18 + SpatialSoftmax visual
     encoder, and a three-level 1-D conditional U-Net action head.
     """
@@ -19,10 +19,10 @@ class DiffusionPolicyConfig:
     observation_horizon: int = 2
     prediction_horizon: int = 16
     action_horizon: int = 8
-    image_height: int = 84
-    image_width: int = 84
-    crop_height: int = 76
-    crop_width: int = 76
+    image_height: int = 120
+    image_width: int = 160
+    crop_height: int = 120
+    crop_width: int = 160
     image_feature_dim: int = 64
     spatial_num_keypoints: int = 32
     diffusion_step_embed_dim: int = 256

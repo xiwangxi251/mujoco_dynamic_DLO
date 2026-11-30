@@ -33,7 +33,7 @@ from ..env.environment import (
 )
 from ..evaluation.benchmark import base_row, git_text, sha256_file, summarize, write_csv
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
-from ..evaluation.recording import EpisodeRecorder
+from ..evaluation.human_recording import HumanEpisodeRecorder as EpisodeRecorder
 from ..paths import output_path
 from ..scenarios.registry import CORE_SCENARIO_NAMES, ScenarioConfig, get_scenario, list_scenario_names
 
@@ -171,7 +171,7 @@ def _run_episode(
         episode_dir = (
             run_dir / "episodes" / "pi05" / scenario.name / f"seed_{seed}"
         )
-        recorder = EpisodeRecorder(env, episode_dir, video_fps=args.video_fps)
+        recorder = EpisodeRecorder(env, episode_dir, video_fps=args.video_fps, record_wrist=getattr(args, "record_wrist", False))
         recorder.capture_initial()
         model_actions = 0
         policy_result = "running"
@@ -394,7 +394,7 @@ def run(args: argparse.Namespace) -> Path:
             "enabled": True,
             "schema_version": 1,
             "video_fps": args.video_fps,
-            "cameras": ["opst_cam", "wrist_cam"],
+            "cameras": ["opst_cam"] + (["wrist_cam"] if getattr(args, "record_wrist", False) else []),
         },
         "artifacts": {
             "episodes_csv": str(episodes_path.resolve()),
@@ -454,7 +454,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero")
     from ..env.control import add_controller_arguments
     add_controller_arguments(parser)
-    parser.add_argument("--video-fps", type=float, default=DEFAULT_VIDEO_FPS)
+    parser.add_argument("--record-wrist", action="store_true", help="also record the wrist camera")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     parser.add_argument("--instruction", default=DEFAULT_INSTRUCTION)
     parser.add_argument("--policy-host", default="10.1.114.130")
     parser.add_argument("--policy-port", type=int, default=8000)

@@ -44,6 +44,11 @@ def _find_trajectories(inputs: Iterable[Path]) -> list[Path]:
                 raise ValueError(f"expected an .npz trajectory, got {path}")
             paths.add(path)
         elif path.is_dir():
+            from ..dataset.index import accepted_trajectories
+            accepted = accepted_trajectories(path)
+            if accepted is not None:
+                paths.update(accepted)
+                continue
             for pattern in ("episode_*.npz", "trajectory.npz"):
                 paths.update(item.resolve() for item in path.rglob(pattern))
         else:

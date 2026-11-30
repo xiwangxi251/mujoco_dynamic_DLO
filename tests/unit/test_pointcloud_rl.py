@@ -5,12 +5,18 @@ import torch
 
 from panda_cable_grasp.rl.pointcloud import (
     PointNet2FeaturesExtractor,
+    PointCloudObservationConfig,
     camera_matrix,
     fixed_farthest_point_sample,
 )
 
 
 class PointCloudRLTests(unittest.TestCase):
+    def test_default_observation_is_synchronous(self):
+        config = PointCloudObservationConfig()
+        self.assertEqual(config.camera_update_steps, 1)
+        self.assertEqual(config.sensor_delay_steps, 0)
+
     def test_camera_matrix_uses_vertical_fov(self):
         matrix = camera_matrix(240, 180, 90.0)
         self.assertAlmostEqual(matrix[0, 0], 90.0)

@@ -24,8 +24,8 @@ class PointCloudObservationConfig:
     point_count: int = 384
     width: int = 480
     height: int = 360
-    camera_update_steps: int = 5
-    sensor_delay_steps: int = 3
+    camera_update_steps: int = 1
+    sensor_delay_steps: int = 0
     voxel_size_m: float = 0.002
     position_scale_m: float = 0.50
     hsv_lower: tuple[int, int, int] = (112, 180, 80)

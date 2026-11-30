@@ -31,6 +31,8 @@ class DiffusionPolicyConfigTests(unittest.TestCase):
         self.assertEqual(config.observation_horizon, 2)
         self.assertEqual(config.prediction_horizon, 16)
         self.assertEqual(config.action_horizon, 8)
+        self.assertEqual((config.image_width, config.image_height), (160, 120))
+        self.assertEqual((config.crop_width, config.crop_height), (160, 120))
 
     def test_episode_split_is_disjoint_and_deterministic(self) -> None:
         train_a, validation_a = split_episode_indices(20, 0.2, 7)

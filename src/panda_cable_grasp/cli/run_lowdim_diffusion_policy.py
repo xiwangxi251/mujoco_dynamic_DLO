@@ -21,7 +21,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=20280804)
     parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument("--initial-shape-bank-dir", type=Path)
-    parser.add_argument("--video-fps", type=float, default=25.0)
+    parser.add_argument("--record-wrist", action="store_true", help="also record the wrist camera")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--inference-steps",
@@ -70,7 +71,7 @@ def run(args: argparse.Namespace) -> Path:
     from ..diffusion_policy.lowdim import LowDimPolicyRunner
     from ..env.environment import CableGraspEnv
     from ..evaluation.benchmark import base_row, sha256_file, summarize, write_csv
-    from ..evaluation.recording import EpisodeRecorder
+    from ..evaluation.human_recording import HumanEpisodeRecorder as EpisodeRecorder
     from ..scenarios.registry import get_scenario
 
     scenario = get_scenario(args.scenario)
@@ -118,6 +119,7 @@ def run(args: argparse.Namespace) -> Path:
                     env,
                     run_dir / "episodes" / scenario.name / f"seed_{seed}",
                     video_fps=args.video_fps,
+                    record_wrist=getattr(args, "record_wrist", False),
                 )
                 recorder.capture_initial()
             terminated = False

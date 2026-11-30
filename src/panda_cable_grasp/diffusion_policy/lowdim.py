@@ -490,6 +490,11 @@ def _discover_trajectories(inputs: Iterable[Path]) -> list[Path]:
         if path.is_file() and path.suffix.lower() == ".npz":
             paths.add(path)
         elif path.is_dir():
+            from ..dataset.index import accepted_trajectories
+            accepted = accepted_trajectories(path)
+            if accepted is not None:
+                paths.update(accepted)
+                continue
             # LeRobot-style exports use episode_*.npz, while the privileged
             # NERO collector stores one trajectory.npz inside each seed dir.
             paths.update(path.rglob("episode_*.npz"))
@@ -866,6 +871,7 @@ class LowDimEpisodeDataset(Dataset):
                     "state_spec", "states", f"{self.action_source}_actions",
                 }.issubset(data.files)
                 and ("state_times" in data.files or "times" in data.files)
+                and "collection_schema" not in data.files
             ):
                 return self._load_nero_fullphysics_episode(path, data)
             required = {
@@ -930,9 +936,10 @@ class LowDimEpisodeDataset(Dataset):
             elif self._action_cache is not None:
                 action = self._action_cache.action_for(path, len(selected))
             if action is None:
-                action_position, action_quaternion = _forward_kinematics(str(model_path)).poses(
-                    command[selected, :7]
-                )
+                fk = _forward_kinematics(str(model_path))
+                action_position, action_quaternion = fk.poses(command[selected, :7])
+                threshold = (float(np.mean(fk.gripper_ctrl_range))
+                             if "collection_schema" in data.files else self.gripper_threshold)
                 action_rotation = (
                     wxyz_to_euler_xyz(action_quaternion)
                     if self.config.rotation_format == "euler"
@@ -942,7 +949,7 @@ class LowDimEpisodeDataset(Dataset):
                     (
                         action_position,
                         action_rotation,
-                        np.where(command[selected, 7] > self.gripper_threshold, 1.0, -1.0)[:, None],
+                        np.where(command[selected, fk.gripper_actuator_id] > threshold, 1.0, -1.0)[:, None],
                     ),
                     axis=-1,
                 ).astype(np.float32)

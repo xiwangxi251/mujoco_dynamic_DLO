@@ -26,7 +26,7 @@ from ..evaluation.benchmark import (
     write_csv,
 )
 from ..evaluation.defaults import DEFAULT_EVALUATION_SEED, DEFAULT_VIDEO_FPS
-from ..evaluation.recording import EpisodeRecorder
+from ..evaluation.human_recording import HumanEpisodeRecorder as EpisodeRecorder
 from ..env.environment import (
     CableGraspEnv,
     EnvConfig,
@@ -313,6 +313,7 @@ def run_server(args: argparse.Namespace) -> None:
                 run_dir / "episodes" / "dynamicvla_zero_shot"
                 / scenario.name / f"seed_{episode_seed}",
                 video_fps=args.video_fps,
+                record_wrist=getattr(args, "record_wrist", False),
             )
             recorder.capture_initial()
             position_clipped: list[bool] = []
@@ -482,6 +483,7 @@ def run_server(args: argparse.Namespace) -> None:
                             "pose_commands": diagnostics["pose_command"],
                             "joint_actions": action,
                             "received_action_mask": received_now,
+                            "fixed_latency_hold": False,
                             "position_clipped": diagnostics["position_clipped"],
                             "quaternion_repaired": diagnostics["quaternion_repaired"],
                         },
@@ -640,7 +642,7 @@ def run_server(args: argparse.Namespace) -> None:
                 "state_format": "mujoco_mjSTATE_FULLPHYSICS",
                 "state_sampling": "initial_and_after_every_control_step",
                 "video_fps": args.video_fps,
-                "cameras": ["opst_cam", "wrist_cam"],
+                "cameras": ["opst_cam"] + (["wrist_cam"] if getattr(args, "record_wrist", False) else []),
             },
             "camera": {
                 "width": env.config.dynamicvla_camera_width,
@@ -728,7 +730,8 @@ def parse_args() -> argparse.Namespace:
         "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",
     )
-    parser.add_argument("--video-fps", type=float, default=DEFAULT_VIDEO_FPS)
+    parser.add_argument("--record-wrist", action="store_true", help="also record the wrist camera")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     parser.add_argument(
         "--headless", action="store_true",
         help="accepted for CLI compatibility; this server is always offscreen",

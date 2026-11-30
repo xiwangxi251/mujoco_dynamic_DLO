@@ -24,7 +24,7 @@ from ..scenarios.registry import (
 def env_config_from_args(args: argparse.Namespace) -> EnvConfig:
     scenario = get_scenario(args.scenario) if args.scenario else None
     return build_env_config(
-        scenario, robot=getattr(args, "robot", "panda"),
+        scenario, robot=getattr(args, "robot", "nero"),
         controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **env_pipeline_kwargs(args),
         table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
@@ -63,10 +63,11 @@ def run_headless(args: argparse.Namespace) -> None:
         workers=args.workers,
         recording=True,
         video_fps=args.video_fps,
+        record_wrist=getattr(args, "record_wrist", False),
         device="cpu",
         output=args.video_dir,
         run_name=args.run_name,
-        robot=getattr(args, "robot", "panda"),
+        robot=getattr(args, "robot", "nero"),
         controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         **pipeline_job_kwargs(args),
         table_execution_guard=getattr(args, "table_execution_guard", False),
@@ -184,7 +185,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument(
-        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
+        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",
     )
     selection = parser.add_mutually_exclusive_group()
@@ -211,7 +212,8 @@ def parse_args() -> argparse.Namespace:
         default=0.35,
         help="tilt threshold in radians for --strict-vertical-gripper",
     )
-    parser.add_argument("--video-fps", type=float, default=DEFAULT_VIDEO_FPS)
+    parser.add_argument("--record-wrist", action="store_true", help="also record wrist video")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     parser.add_argument("--scenario-workers", type=int, default=1)
     parser.add_argument("--envs-per-scenario", type=int, default=1)
     parser.add_argument("--workers", type=int)

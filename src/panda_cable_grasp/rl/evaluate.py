@@ -683,14 +683,13 @@ def _manifest(
             "enabled": not args.no_video,
             "fps": args.video_fps if not args.no_video else None,
             "width": (
-                env.base_env.config.dynamicvla_camera_width
-                if not args.no_video else None
+                1280 if not args.no_video else None
             ),
             "height": (
-                env.base_env.config.dynamicvla_camera_height
-                if not args.no_video else None
+                960 if not args.no_video else None
             ),
-            "camera_rig": "dynamicvla_opposite_and_wrist",
+            "camera_rig": ("dynamicvla_opposite_and_wrist" if getattr(args, "record_wrist", False)
+                           else "dynamicvla_opposite"),
             "opst_camera": {
                 "name": env.base_env.config.dynamicvla_opst_camera_name,
                 "pos_in_base": env.base_env.config.dynamicvla_opst_camera_pos,
@@ -725,10 +724,10 @@ def _manifest(
     }
 
 
-def print_episode(episode: int, episode_return: float, steps: int, info: dict) -> None:
+def print_episode(episode: int, episode_return: float, steps: int, info: dict, sim_time: float) -> None:
     print(
         f"episode={episode} success={bool(info['success'])} return={episode_return:.3f} "
-        f"steps={steps} sim_time={steps * 0.02:.3f}s "
+        f"steps={steps} sim_time={sim_time:.3f}s "
         f"target_distance={info['target_distance']:.3f}m "
         f"grasped_body={info['grasped_body_id']} "
         f"pinch={info['pinch_confirmed']} secured={info['secured_grasp']} "
@@ -1015,7 +1014,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         if hasattr(model.observation_space, "spaces"):
             from .pointcloud import DLOPointCloudObservation, PointCloudObservationConfig
             saved = getattr(args, "saved_evaluation_config", {})
-            settings = saved.get("pointcloud") or {}
+            settings = dict(saved.get("pointcloud") or {})
+            settings.update(camera_update_steps=1, sensor_delay_steps=0)
             env = DLOPointCloudObservation(env, PointCloudObservationConfig(**settings))
         return wrap_future_evaluation(env, args, model)
 
@@ -1041,6 +1041,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
     completed_episodes = 0
     recovery_report = RecoveryReportWriter(output_dir)
     recovery_recordings = []
+    recorder = None
     print(
         f"headless_{'results' if args.no_video else 'recordings'}={output_dir.resolve()}",
         flush=True,
@@ -1080,61 +1081,22 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                 terminated = False
                 truncated = False
 
-                opst_video_path = output_dir / f"episode_{episode:03d}_opst.mp4"
-                wrist_video_path = output_dir / f"episode_{episode:03d}_wrist.mp4"
+                episode_dir = output_dir / f"episode_{episode:03d}"
+                opst_video_path = episode_dir / "global.mp4"
+                wrist_video_path = episode_dir / "wrist.mp4"
                 states_path = output_dir / f"episode_{episode:03d}_states.npz"
                 recorded_states: list[np.ndarray] = []
                 frame_times: list[float] = []
                 recorded_actions: list[np.ndarray] = []
                 recorded_rewards: list[float] = []
                 action_times: list[float] = []
-                next_frame_time = 0.0
-                opst_writer = None
-                wrist_writer = None
-
+                recorder = None
                 if not args.no_video:
-                    video_size = (
-                        env.base_env.config.dynamicvla_camera_width,
-                        env.base_env.config.dynamicvla_camera_height,
-                    )
-                    opst_writer = cv2.VideoWriter(
-                        str(opst_video_path), cv2.VideoWriter_fourcc(*"mp4v"),
-                        args.video_fps, video_size,
-                    )
-                    wrist_writer = cv2.VideoWriter(
-                        str(wrist_video_path), cv2.VideoWriter_fourcc(*"mp4v"),
-                        args.video_fps, video_size,
-                    )
-                    if not opst_writer.isOpened() or not wrist_writer.isOpened():
-                        opst_writer.release()
-                        wrist_writer.release()
-                        raise RuntimeError(
-                            "无法创建 DynamicVLA opposite/wrist 视频文件"
-                        )
-
-                def write_frame() -> None:
-                    if args.no_video:
-                        return
-                    assert state_size is not None
-                    assert state_spec is not None
-                    assert opst_writer is not None
-                    assert wrist_writer is not None
-                    state = np.empty(state_size, dtype=np.float64)
-                    mujoco.mj_getState(env.model, env.data, state, state_spec)
-                    recorded_states.append(state)
-                    frame_times.append(float(env.data.time))
-                    frames = {name: annotate_recovery(frame, info, float(env.data.time))
-                              for name, frame in env.base_env.dynamicvla_camera_rgb().items()}
-                    opst_writer.write(cv2.cvtColor(
-                        frames["opst_cam"], cv2.COLOR_RGB2BGR
-                    ))
-                    wrist_writer.write(cv2.cvtColor(
-                        frames["wrist_cam"], cv2.COLOR_RGB2BGR
-                    ))
-
-                if not args.no_video:
-                    write_frame()
-                    next_frame_time += 1.0 / args.video_fps
+                    from ..evaluation.human_recording import HumanEpisodeRecorder
+                    recorder = HumanEpisodeRecorder(
+                        env, episode_dir, video_fps=args.video_fps,
+                        record_wrist=getattr(args, "record_wrist", False))
+                    recorder.capture_initial()
 
                 try:
                     while True:
@@ -1154,30 +1116,19 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                         )
                         observation, reward, terminated, truncated, info = env.step(action)
                         diagnostics.observe_info(info, float(env.data.time), env)
-                        if not args.no_video:
+                        if recorder is not None:
+                            recorder.record_step(action, reward, terminated, truncated, info)
                             recorded_actions.append(action)
                             recorded_rewards.append(float(reward))
                             action_times.append(float(env.data.time))
                         episode_return += float(reward)
                         steps += 1
-                        if (
-                            not args.no_video
-                            and env.data.time + 1e-9 >= next_frame_time
-                        ):
-                            write_frame()
-                            next_frame_time += 1.0 / args.video_fps
                         if terminated or truncated:
                             break
-                    if (
-                        not args.no_video
-                        and (not frame_times or env.data.time - frame_times[-1] > 1e-9)
-                    ):
-                        write_frame()
-                finally:
-                    if opst_writer is not None:
-                        opst_writer.release()
-                    if wrist_writer is not None:
-                        wrist_writer.release()
+                except BaseException:
+                    if recorder is not None:
+                        recorder.close()
+                    raise
 
                 info = episode_outcome(info, terminated, truncated)
                 task_success = info["success"]
@@ -1244,10 +1195,15 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                 csv_writer.writerow(row)
                 csv_stream.flush()
                 recovery_report.observe(info, task_success)
-                if not args.no_video:
+                if recorder is not None:
+                    artifacts = recorder.finish({"compiled_model": mjb_path.name,
+                        "method": "ppo", "seed": episode_seed, "success": task_success})
+                    with np.load(artifacts.trajectory, allow_pickle=False) as replay:
+                        recorded_states = list(replay["video_states"])
+                        frame_times = list(replay["video_state_times"])
                     recovery_recordings.append(dict(episode=episode,
                         scenario_name=info.get('scenario_name'), success=task_success,
-                        global_video=opst_video_path.name, wrist_video=wrist_video_path.name,
+                        global_video=str(opst_video_path.relative_to(output_dir)), wrist_video=(str(wrist_video_path.relative_to(output_dir)) if getattr(args, "record_wrist", False) else None),
                         frame_times_s=frame_times.copy(), video_fps=args.video_fps,
                         **recovery_fields(info)))
 
@@ -1266,10 +1222,10 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                         state_spec=np.int64(int(state_spec)),
                         frame_times=np.asarray(frame_times, dtype=np.float64),
                         fps=np.float64(args.video_fps),
-                        width=np.int64(env.base_env.config.dynamicvla_camera_width),
-                        height=np.int64(env.base_env.config.dynamicvla_camera_height),
-                        opst_video_file=np.asarray(opst_video_path.name),
-                        wrist_video_file=np.asarray(wrist_video_path.name),
+                        width=np.int64(1280),
+                        height=np.int64(960),
+                        opst_video_file=np.asarray(str(opst_video_path.relative_to(output_dir))),
+                        wrist_video_file=np.asarray(str(wrist_video_path.relative_to(output_dir)) if getattr(args, "record_wrist", False) else ""),
                         opst_camera_name=np.asarray(
                             env.base_env.config.dynamicvla_opst_camera_name
                         ),
@@ -1307,7 +1263,7 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                         control_recovery_events_json=np.asarray(info['control_recovery_events_json']),
                     )
 
-                print_episode(episode, episode_return, steps, info)
+                print_episode(episode, episode_return, steps, info, float(env.data.time))
                 print(
                     f"  policy_outcome={policy_failure_type} "
                     f"task_outcome={task_failure_type}",
@@ -1315,7 +1271,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                 )
                 if not args.no_video:
                     print(f"  opst_video={opst_video_path.resolve()}", flush=True)
-                    print(f"  wrist_video={wrist_video_path.resolve()}", flush=True)
+                    if getattr(args, "record_wrist", False):
+                        print(f"  wrist_video={wrist_video_path.resolve()}", flush=True)
                     print(f"  states={states_path.resolve()}", flush=True)
 
         policy_successes = outcomes["success"]
@@ -1479,6 +1436,8 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         _write_json(manifest_path, manifest)
         raise
     finally:
+        if recorder is not None:
+            recorder.close()
         recovery_report.close()
         env.close()
 
@@ -1533,7 +1492,8 @@ def run_viewer(args: argparse.Namespace, model: PPO, *, variable_scenario=None) 
         configure_target_evaluation(env, args, model)
         if hasattr(model.observation_space, "spaces"):
             from .pointcloud import DLOPointCloudObservation, PointCloudObservationConfig
-            settings = getattr(args, "saved_evaluation_config", {}).get("pointcloud") or {}
+            settings = dict(getattr(args, "saved_evaluation_config", {}).get("pointcloud") or {})
+            settings.update(camera_update_steps=1, sensor_delay_steps=0)
             env = DLOPointCloudObservation(env, PointCloudObservationConfig(**settings))
         env = wrap_future_evaluation(env, args, model)
 
@@ -1590,7 +1550,7 @@ def run_viewer(args: argparse.Namespace, model: PPO, *, variable_scenario=None) 
                         steps += 1
                         advances += 1
                         if terminated or truncated:
-                            print_episode(episode, episode_return, steps, info)
+                            print_episode(episode, episode_return, steps, info, float(env.data.time))
                             reset_at = now + 1.0
                             break
                     if advances >= 8:
@@ -1628,7 +1588,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
     parser.add_argument("--episode-seconds", type=float, default=6.3)
     parser.add_argument(
-        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
+        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="nero",
         help="robot model used by the MuJoCo environment",
     )
     from ..env.control import add_controller_arguments
@@ -1695,7 +1655,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="headless批量评估时跳过双相机MP4和state录制，仅写CSV和manifest",
     )
-    parser.add_argument("--video-fps", type=float, default=25.0)
+    parser.add_argument("--record-wrist", action="store_true", help="also record wrist video")
+    parser.add_argument("--video-fps", type=float, default=50.0)
     from .target_defaults import add_table_finger_filter_arguments
     add_table_finger_filter_arguments(parser)
     parser.set_defaults(robot=None, controller_profile=None, table_execution_guard=None)
