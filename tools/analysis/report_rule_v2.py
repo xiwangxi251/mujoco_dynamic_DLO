@@ -45,13 +45,14 @@ def main():
                 if row['task_success'] == 'True':
                     if not mask.any():
                         raise ValueError(f'success without recorded confirmed grasp: {path}')
-                    times.append(float(trajectory['extra_grasp_observation_time'][np.flatnonzero(mask)[0]]))
                 else:
                     failures[row['task_failure_type']] += 1
+                if mask.any():
+                    times.append(float(trajectory['extra_grasp_observation_time'][np.flatnonzero(mask)[0]]))
         success = sum(r['task_success'] == 'True' for r in rows)
         one_shot = sum(r['task_success'] == 'True' and int(r['rule_attempts']) == 1 for r in rows)
         groups[robot, mode, scene] = dict(n=count, success=success, one=one_shot,
-            time=float(np.mean(times)) if times else None, failures=failures, rows=rows)
+            time=float(np.mean(times)) if times else None, time_n=len(times), failures=failures, rows=rows)
     for scene in CORE:
         cells = [groups['nero', mode, scene]['rows'] for mode in ('mid_immediate', 'geom_immediate', 'geom_timing')]
         fingerprints = [{int(r['actual_episode_seed']): r['scene_fingerprint'] for r in rows} for rows in cells]
@@ -66,12 +67,12 @@ def main():
         f"评测源码提交 `{receipt['source_commit']}`；资产保存 1 级，原始视频与轨迹位于 node130。",
         f"冻结原始 50 形状库 SHA-256：`{receipt['frozen_original_bank_sha256']}`；预烘焙库 SHA-256：`{receipt['baked_bank_sha256']}`。",
         '每场景种子从 20260804 开始；严格禁止缺失种子回退。控制 25 Hz、预热 0–0.80 s、6.3 s 上限；所有回合保留全局高清录像及原始轨迹。',
-        'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次下探尝试的比例。Time-to-Grasp 为成功回合从仿真开始到首次实测确认夹持的平均时间（含预热）；无确认时不计入平均。',
+        'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次下探尝试的比例。Time-to-Grasp 为所有出现实测确认夹持的回合从仿真开始到首次确认的平均时间（含预热），括号中为样本数；无确认的回合不计入平均。',
         f'代表性配对录像：[统一画廊]({args.gallery})。', '', '## NERO：12 场景 geom_timing', '',
-        '| 场景 | SR | OSSR | 首次确认夹持时间（成功回合均值，s） | 失败归因（回合数） |', '|---|---:|---:|---:|---|']
+        '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） | 失败归因（回合数） |', '|---|---:|---:|---:|---|']
     for scene in CORE + OOD:
         key = ('nero', 'geom_timing', scene); c = groups[key]
-        t = f"{c['time']:.3f}" if c['time'] is not None else '—'
+        t = f"{c['time']:.3f}（n={c['time_n']}）" if c['time'] is not None else '—'
         failures = '、'.join(f'{name}: {n}' for name, n in sorted(c['failures'].items())) or '无'
         lines.append(f"| {NAMES[scene]}（`{scene}`） | {rate(key,'success')} | {rate(key,'one')} | {t} | {failures} |")
     lines += ['', '## NERO：核心场景三档消融', '', '| 场景 | 中点＋立即抓 SR / OSSR | 几何＋立即抓 SR / OSSR | 几何＋时机 SR / OSSR |', '|---|---|---|---|']
@@ -79,10 +80,10 @@ def main():
         cells = [('nero', mode, scene) for mode in ('mid_immediate','geom_immediate','geom_timing')]
         values = [rate(k, 'success') + ' / ' + rate(k, 'one') for k in cells]
         lines.append('| ' + NAMES[scene] + ' | ' + ' | '.join(values) + ' |')
-    lines += ['', '## Panda：核心场景 geom_timing', '', '| 场景 | SR | OSSR | 首次确认夹持时间（成功回合均值，s） |', '|---|---:|---:|---:|']
+    lines += ['', '## Panda：核心场景 geom_timing', '', '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） |', '|---|---:|---:|---:|']
     for scene in CORE:
         key = ('panda', 'geom_timing', scene); c = groups[key]
-        t = f"{c['time']:.3f}" if c['time'] is not None else '—'
+        t = f"{c['time']:.3f}（n={c['time_n']}）" if c['time'] is not None else '—'
         lines.append(f"| {NAMES[scene]} | {rate(key,'success')} | {rate(key,'one')} | {t} |")
     lines += ['', '每个消融配对种子的初始场景指纹已逐项核对；Panda 与 NERO 使用各自机器人模型。数据按实际仿真结果汇总，未将新结果替换既有论文表。', '']
     args.output.parent.mkdir(parents=True, exist_ok=True)
