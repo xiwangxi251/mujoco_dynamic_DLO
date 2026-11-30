@@ -16,7 +16,7 @@ import shutil
 import mujoco
 import numpy as np
 
-from report_rule_v2 import CORE, NAMES
+from report_rule_v2 import CORE, NAMES, count_close_attempts
 
 MODES = ('mid_immediate', 'geom_immediate', 'geom_timing')
 LABELS = {'mid_immediate': '中点＋立即抓', 'geom_immediate': '几何＋立即抓', 'geom_timing': '几何＋时机'}
@@ -96,6 +96,9 @@ def read_cell(root, mode, scene):
     rows = list(csv.DictReader(file.open(encoding='utf-8', newline='')))
     if len(rows) != 50 or sorted(int(r['actual_episode_seed']) for r in rows) != list(range(20260804, 20260854)):
         raise ValueError(f'wrong seed population: {file}')
+    for row in rows:
+        with np.load(file.parent / row['trajectory'], allow_pickle=False) as recorded:
+            row['_close_attempts'] = count_close_attempts(recorded['extra_rule_raw_action'][:, 4])
     return {int(row['actual_episode_seed']): (row | {'run_dir': file.parent}) for row in rows}
 
 
@@ -200,14 +203,14 @@ def main():
         for mode, rows in modes.items():
             rs = list(rows.values())
             summary.append(dict(scene=NAMES[scene], label=LABELS[mode], total=len(rs),
-                first=sum(r['task_success']=='True' and int(r['rule_attempts'])==1 for r in rs),
+                first=sum(r['task_success']=='True' and r['_close_attempts']==1 for r in rs),
                 success=sum(r['task_success']=='True' for r in rs),
                 attempts=sum(int(r['rule_attempts']) for r in rs),
                 never=sum(int(r['rule_attempts'])==0 for r in rs)))
     for mode in MODES:
         rs = [row for scene in CORE for row in all_rows[scene][mode].values()]
         summary.append(dict(scene='核心场景合计', label=LABELS[mode], total=len(rs),
-            first=sum(r['task_success']=='True' and int(r['rule_attempts'])==1 for r in rs),
+            first=sum(r['task_success']=='True' and r['_close_attempts']==1 for r in rs),
             success=sum(r['task_success']=='True' for r in rs),
             attempts=sum(int(r['rule_attempts']) for r in rs),
             never=sum(int(r['rule_attempts'])==0 for r in rs)))

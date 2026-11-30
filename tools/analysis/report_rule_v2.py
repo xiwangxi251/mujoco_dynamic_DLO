@@ -17,6 +17,19 @@ NAMES = dict(zip(CORE + OOD, ('复杂静态', '复杂形状整体运动 L1', '�
     '周期形变', '双波形变', '形变＋整体运动', '长度低', '长度高', '刚度低', '刚度高', '速度低', '速度高')))
 
 
+def count_close_attempts(gripper_actions):
+    """Count open-to-closed requests using the PPO decoder's hysteresis."""
+    attempts = 0
+    closed = False
+    for grip in gripper_actions:
+        if grip <= -.35 and not closed:
+            attempts += 1
+            closed = True
+        elif grip >= .35:
+            closed = False
+    return attempts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('formal', type=Path)
@@ -41,16 +54,18 @@ def main():
         for row in rows:
             path = csv_path.parent / row['trajectory']
             with np.load(path, allow_pickle=False) as trajectory:
+                close_attempts = count_close_attempts(trajectory['extra_rule_raw_action'][:, 4])
+                row['_close_attempts'] = close_attempts
                 mask = trajectory['extra_confirmed_grasp_mask'].astype(bool).any(axis=1)
                 if row['task_success'] == 'True':
-                    if not mask.any():
+                    if not mask.any() or not close_attempts:
                         raise ValueError(f'success without recorded confirmed grasp: {path}')
                 else:
                     failures[row['task_failure_type']] += 1
                 if mask.any():
                     times.append(float(trajectory['extra_grasp_observation_time'][np.flatnonzero(mask)[0]]))
         success = sum(r['task_success'] == 'True' for r in rows)
-        one_shot = sum(r['task_success'] == 'True' and int(r['rule_attempts']) == 1 for r in rows)
+        one_shot = sum(r['task_success'] == 'True' and r['_close_attempts'] == 1 for r in rows)
         groups[robot, mode, scene] = dict(n=count, success=success, one=one_shot,
             time=float(np.mean(times)) if times else None, time_n=len(times), failures=failures, rows=rows)
     for scene in CORE:
@@ -67,7 +82,7 @@ def main():
         f"评测源码提交 `{receipt['source_commit']}`；资产保存 1 级，原始视频与轨迹位于 node130。",
         f"冻结原始 50 形状库 SHA-256：`{receipt['frozen_original_bank_sha256']}`；预烘焙库 SHA-256：`{receipt['baked_bank_sha256']}`。",
         '每场景种子从 20260804 开始；严格禁止缺失种子回退。控制 25 Hz、预热 0–0.80 s、6.3 s 上限；所有回合保留全局高清录像及原始轨迹。',
-        'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次下探尝试的比例。Time-to-Grasp 为所有出现实测确认夹持的回合从仿真开始到首次确认的平均时间（含预热），括号中为样本数；无确认的回合不计入平均。',
+        'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次闭爪尝试的比例，闭爪次数由记录的 5D 夹爪动作及 ±0.35 滞回阈值逐步计算。Time-to-Grasp 为所有出现实测确认夹持的回合从仿真开始到首次确认的平均时间（含预热），括号中为样本数；无确认的回合不计入平均。',
         f'代表性配对录像：[统一画廊]({args.gallery})。', '', '## NERO：12 场景 geom_timing', '',
         '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） | 失败归因（回合数） |', '|---|---:|---:|---:|---|']
     for scene in CORE + OOD:
