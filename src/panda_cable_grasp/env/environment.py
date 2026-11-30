@@ -630,10 +630,9 @@ class EnvConfig:
         internal_bend = self.motion_regularity in INTERNAL_BEND_REGULARITIES
         if self.initial_placement_version == two_wave_drive.PLACEMENT and not internal_bend:
             raise ValueError('Center-in-sector placement requires an internal bending drive')
-        two_wave_combined = (
-            internal_bend and self.motion_regularity != MotionRegularity.RANDOM_BEND_LOCAL_Z
-            and self.motion_mode == 'combined'
-        )
+        two_wave_combined = self.motion_mode == 'combined' and self.motion_regularity in {
+            MotionRegularity.TWO_WAVE_PERIOD2, MotionRegularity.TWO_WAVE_LOCAL_Z,
+        }
         if internal_bend and (
                 self.motion_mode not in {'shape', 'combined'} or self._uses_object_scene
                 or (self.motion_mode == 'combined' and not two_wave_combined)
@@ -2224,6 +2223,11 @@ class CableGraspEnv:
         else:
             self._initial_shape_entry = None
             self._initial_shape_source_seed = None
+        self._single_bend_wave = None
+        if self.config.motion_regularity == MotionRegularity.SINGLE_WAVE_LOCAL_Z:
+            phase_rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3A])
+            phase = float(phase_rng.uniform(0., 2 * np.pi)) if randomize else 0.
+            self._single_bend_wave = two_wave_drive.SingleBendWave(len(self.cable_ball_qadr), phase)
         if self.config.n_objects > 1:
             # 多对象场景：按布局逐对象摆位，车道起点取实际放置质心。
             self.initial_cable_translation[:] = [dx, dy]
@@ -2269,17 +2273,34 @@ class CableGraspEnv:
                 heading += math.radians(self._initial_rigid_yaw_deg)
                 desired_com = np.array([base_com_xy[0] + dx, RIGID_MOTION_START_Y])
                 self.initial_cable_translation[:] = desired_com - base_com_xy
+            tangents = np.full(len(self.cable_ids) - 1, heading)
+            if self._single_bend_wave is not None:
+                bends = self._single_bend_wave.initial_bends()
+                tangents[1:] += np.cumsum(bends[:-1])
             self._set_curved_initial_shape(
                 desired_com_xy=desired_com,
                 randomize=False,
                 check_rigid_motion_sweep=False,
-                tangents_override=np.full(len(self.cable_ids) - 1, heading),
+                tangents_override=tangents,
             )
             self._rigid_initial_shape_family = "straight"
+            settle_seconds = 1.
+            if self._single_bend_wave is not None:
+                half = bends[-1] / 2.
+                last = self.cable_ball_qadr[-1]
+                self.data.qpos[last:last + 4] = [math.cos(half), 0., 0., math.sin(half)]
+                settle_seconds = self._single_bend_wave.settle_seconds
+                self._rigid_initial_shape_family = "single_bend_wave"
             self._rigid_motion_rotation_sign = float(self.rng.choice((-1., 1.))) if randomize else 1.
-            # Match the experiment's one-second passive settling before placement.
-            for _ in range(round(1.0 / self.model.opt.timestep)):
+            # Let the shape settle on the table before sampling its world placement.
+            for _ in range(round(settle_seconds / self.model.opt.timestep)):
+                if self._single_bend_wave is not None:
+                    self.data.xfrc_applied[:] = 0.
+                    self._apply_local_bend_torques(self._single_bend_wave.torques(0.))
                 mujoco.mj_step(self.model, self.data)
+            if self._single_bend_wave is not None:
+                self.data.xfrc_applied[:] = 0.
+                self.data.qacc_warmstart[:] = 0.
             self.data.time = 0.0
             self.data.qvel[:] = 0.0
             if combined:
@@ -2375,13 +2396,15 @@ class CableGraspEnv:
             profile_header += f'|simple_rigid_yaw_v3|{self._initial_rigid_yaw_deg:.17g}'.encode('ascii')
         self._two_wave_phases = None
         self._random_bend_torque = None
+        if self._single_bend_wave is not None:
+            profile_header += np.float64(self._single_bend_wave.phase_rad).tobytes()
         if self.config.motion_regularity == MotionRegularity.RANDOM_BEND_LOCAL_Z:
             rng = None
             if randomize:
                 rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3E])
             self._random_bend_torque = two_wave_drive.RandomBendTorque(self._joint_material_s, rng)
             profile_header += self._random_bend_torque.coefficients.tobytes()
-        elif self.config.motion_regularity in INTERNAL_BEND_REGULARITIES:
+        elif self.config.motion_regularity in INTERNAL_BEND_REGULARITIES and self._single_bend_wave is None:
             # Keep phase draws paired even when the combined scene samples speed.
             phase_rng = self.rng if seed is None else np.random.default_rng([int(seed), 0xB3D])
             self._two_wave_phases = phase_rng.uniform(0, 2 * np.pi, 2) if randomize else np.zeros(2)
@@ -2446,6 +2469,10 @@ class CableGraspEnv:
         self._rigid_reference_com_xy[:] = np.average(
             self._rigid_reference_xy, axis=0, weights=self.cable_mass
         )
+        if self._single_bend_wave is not None:
+            self._single_bend_weights = self.cable_mass / self.cable_mass.sum()
+            self._single_bend_anchor_xy = self._single_bend_weights @ self.data.xipos[self.cable_ids, :2]
+            self._single_bend_release_reason = None
         if self._uses_replay_motion:
             if self.config.replay_weld_shape:
                 self._activate_replay_welds()
@@ -3403,7 +3430,16 @@ class CableGraspEnv:
             }} if self._two_wave_phases is not None else {}),
             **({"bend_torque_axis": "child_local_z"} if self.config.motion_regularity in {
                 MotionRegularity.TWO_WAVE_LOCAL_Z, MotionRegularity.RANDOM_BEND_LOCAL_Z,
+                MotionRegularity.SINGLE_WAVE_LOCAL_Z,
             } else {}),
+            **({"single_bend_wave": {
+                "frequency_hz": self._single_bend_wave.frequency_hz,
+                "torque_amplitude_nm": self._single_bend_wave.torque_amplitude_nm,
+                "phase_rad": self._single_bend_wave.phase_rad,
+                "torque_phase_lead_rad": self._single_bend_wave.torque_phase_lead_rad,
+                "center_anchor_xy_m": self._single_bend_anchor_xy.tolist(),
+                "center_release_reason": self._single_bend_release_reason,
+            }} if self._single_bend_wave is not None else {}),
             **({"random_bend_drive": {
                 "sample_period_s": self._random_bend_torque.sample_period_s,
                 "correlation_time_s": self._random_bend_torque.correlation_time_s,
@@ -4443,9 +4479,46 @@ class CableGraspEnv:
         self.data.xfrc_applied[self.cable_ids[:-1], 3:] -= torque_world
         self.data.xfrc_applied[self.cable_ids[1:], 3:] += torque_world
 
+    def _apply_single_bend_wave(self) -> None:
+        wave = self._single_bend_wave
+        self._apply_local_bend_torques(wave.torques(float(self.data.time)))
+        self._last_ungated_scene_force[:] = 0.
+        if self._single_bend_release_reason is not None:
+            return
+
+        positions = self.data.xipos[self.cable_ids]
+        center = self._single_bend_weights @ positions
+        table = self.table_geom_id
+        table_z = self.data.geom_xpos[table, 2] + self.model.geom_size[table, 2]
+        if center[2] > table_z + wave.center_release_height_m:
+            self._single_bend_release_reason = "lift"
+            return
+        for contact in self.data.contact:
+            if contact.efc_address < 0:
+                continue
+            first, second = int(contact.geom1), int(contact.geom2)
+            bodies = self.model.geom_bodyid
+            if ((first in self.pad_geom_ids and int(bodies[second]) in self.cable_set)
+                    or (second in self.pad_geom_ids and int(bodies[first]) in self.cable_set)):
+                self._single_bend_release_reason = "pad_contact"
+                return
+
+        spatial = self.data.cvel[self.cable_ids]
+        roots = self.model.body_rootid[self.cable_ids]
+        velocities = spatial[:, 3:] + np.cross(spatial[:, :3], positions - self.data.subtree_com[roots])
+        force = -wave.center_stiffness_n_per_m * (center[:2] - self._single_bend_anchor_xy)
+        force -= wave.center_damping_ns_per_m * (self._single_bend_weights @ velocities[:, :2])
+        force *= min(1., wave.center_force_limit_n / max(1e-12, float(np.linalg.norm(force))))
+        middle = len(self.cable_ids) // 2
+        self._last_ungated_scene_force[middle, :2] = force
+        self.data.xfrc_applied[self.cable_ids[middle], :2] += force
+
     def _apply_cable_disturbance(self) -> None:
         """按场景组合静止、整体运动和局部形变三个可审计分量。"""
 
+        if self._single_bend_wave is not None:
+            self._apply_single_bend_wave()
+            return
         if self._random_bend_torque is not None:
             self._apply_local_bend_torques(self._random_bend_torque.at_time(float(self.data.time)))
         elif self.config.motion_regularity == MotionRegularity.TWO_WAVE_LOCAL_Z:

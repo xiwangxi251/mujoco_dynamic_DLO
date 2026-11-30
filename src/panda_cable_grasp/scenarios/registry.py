@@ -56,10 +56,13 @@ class MotionRegularity(str, Enum):
     TWO_WAVE_PERIOD2 = "internal_bend_two_wave_period2_v1"
     TWO_WAVE_LOCAL_Z = "internal_bend_two_wave_local_z_v1"
     RANDOM_BEND_LOCAL_Z = "internal_bend_random_local_z_v1"
+    SINGLE_WAVE_LOCAL_Z = "internal_bend_single_wave_local_z_v1"
 
     @property
     def uses_internal_bend_torque(self) -> bool:
-        return self in {self.TWO_WAVE_PERIOD2, self.TWO_WAVE_LOCAL_Z, self.RANDOM_BEND_LOCAL_Z}
+        return self in {
+            self.TWO_WAVE_PERIOD2, self.TWO_WAVE_LOCAL_Z, self.RANDOM_BEND_LOCAL_Z, self.SINGLE_WAVE_LOCAL_Z,
+        }
 
 
 INTERNAL_BEND_REGULARITIES = frozenset(
@@ -252,10 +255,9 @@ class ScenarioConfig:
         internal_bend = self.regularity.uses_internal_bend_torque
         if self.initial_placement_version == 'sector_center_yaw_v1' and not internal_bend:
             raise ValueError('Center-in-sector placement requires an internal bending drive')
-        two_wave_combined = (
-            internal_bend and self.regularity is not MotionRegularity.RANDOM_BEND_LOCAL_Z
-            and self.motion_type is MotionType.COMBINED
-        )
+        two_wave_combined = self.motion_type is MotionType.COMBINED and self.regularity in {
+            MotionRegularity.TWO_WAVE_PERIOD2, MotionRegularity.TWO_WAVE_LOCAL_Z,
+        }
         if internal_bend and (
                 not self.uses_shape_motion or self.n_objects != 1 or self.object_family != 'cable'
                 or (self.motion_type is MotionType.COMBINED and not two_wave_combined)
@@ -1537,13 +1539,22 @@ def _registered_scenarios() -> list[ScenarioConfig]:
                 rigid_drive_version='surface_velocity_v1',
                 arm_motion_start_delay=.82,
             )
-        elif name in {'cable_periodic_deformation_v1', 'cable_combined_motion_v1'}:
+        elif name == 'cable_periodic_deformation_v1':
+            overrides['regularity'] = MotionRegularity.SINGLE_WAVE_LOCAL_Z
+        elif name in {'cable_two_wave_deformation_v1', 'cable_combined_motion_v1'}:
             overrides['regularity'] = MotionRegularity.TWO_WAVE_LOCAL_Z
-        elif name == 'cable_random_deformation_v1':
-            overrides['regularity'] = MotionRegularity.RANDOM_BEND_LOCAL_Z
         scenes_base = by_name[source]
         scenarios.append(replace(scenes_base, name=name, description=label,
                                  tags=scenes_base.tags + (CABLE_MOTION_FAMILY,), **overrides))
+    # Keep the original random-bend scene addressable for saved runs.
+    scenarios.append(replace(
+        two_wave,
+        name='cable_random_deformation_v1',
+        description='纯形变 · 随机',
+        regularity=MotionRegularity.RANDOM_BEND_LOCAL_Z,
+        cable_discretization='spacing_020_v1',
+        tags=two_wave.tags + (CABLE_MOTION_FAMILY,),
+    ))
     return scenarios
 
 
@@ -1606,7 +1617,7 @@ CABLE_MOTION_SCENES = (
     ('cable_directed_motion_v1', 'S2a', '整体运动 · 定向'),
     ('cable_random_motion_v1', 'S2b', '整体运动 · 随机'),
     ('cable_periodic_deformation_v1', 'S3a', '纯形变 · 周期'),
-    ('cable_random_deformation_v1', 'S3b', '纯形变 · 随机'),
+    ('cable_two_wave_deformation_v1', 'S3b', '纯形变 · 双波'),
     ('cable_combined_motion_v1', 'S4', '整体运动＋形变'),
 )
 CABLE_MOTION_SOURCE_NAMES = (

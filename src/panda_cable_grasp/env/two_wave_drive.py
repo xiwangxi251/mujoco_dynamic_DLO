@@ -1,4 +1,4 @@
-"""Internal bending torque commands for the two-wave and random drives."""
+"""Internal bending torque commands for cable motion scenes."""
 
 import numpy as np
 
@@ -26,6 +26,31 @@ def body_torques_z(joint_material_s, time_s, phases_rad):
     body[:-1] -= joint
     body[1:] += joint
     return body
+
+
+class SingleBendWave:
+    """Open-loop local-Z bending wave with a phase-matched initial shape."""
+
+    frequency_hz = .53
+    torque_amplitude_nm = .018
+    initial_bend_amplitude_rad = .128
+    torque_phase_lead_rad = 1.228
+    settle_seconds = .08
+    center_stiffness_n_per_m = 19.
+    center_damping_ns_per_m = 5.
+    center_force_limit_n = 1.8
+    center_release_height_m = .051
+
+    def __init__(self, joint_count: int, phase_rad: float):
+        self.phase_rad = phase_rad
+        self.joint_phase_rad = phase_rad + 2 * np.pi * np.arange(joint_count) / joint_count
+
+    def initial_bends(self) -> np.ndarray:
+        return self.initial_bend_amplitude_rad * np.sin(self.joint_phase_rad)
+
+    def torques(self, time_s: float) -> np.ndarray:
+        phase = 2 * np.pi * self.frequency_hz * time_s + self.torque_phase_lead_rad
+        return self.torque_amplitude_nm * np.sin(self.joint_phase_rad + phase)
 
 
 class RandomBendTorque:
