@@ -101,9 +101,13 @@ def main():
 
     lines = ['# benchmark v2 规则策略：正式评测与消融', '',
         f"评测源码提交 `{receipt['source_commit']}`；资产保存 1 级，原始视频与轨迹位于 node130。",
-        f"冻结原始 50 形状库 SHA-256：`{receipt['frozen_original_bank_sha256']}`；预烘焙库 SHA-256：`{receipt['baked_bank_sha256']}`。",
-        '每场景种子从 20260804 开始；严格禁止缺失种子回退。控制 25 Hz、预热 0–0.80 s、6.3 s 上限；所有回合保留全局高清录像及原始轨迹。',
+        f"冻结原始 50 形状库 SHA-256：`{receipt['frozen_original_bank_sha256']}`；在 node130 使用该原库与冻结代码的标准烘焙器生成预烘焙库，其 SHA-256：`{receipt['baked_bank_sha256']}`。",
+        '每场景种子从 20260804 开始；严格禁止缺失种子回退。NERO 主评测 12×50，NERO 两档消融各 6×50，Panda 6×20，共 1320 回合。',
+        '控制 25 Hz、预热 0–0.80 s、6.3 s 上限；五阶段执行器使用竖直向下 5D 解码和 enhanced7 护栏。所有回合保留具名全局相机原生 1280×960、50 fps 的录像及原始轨迹。',
+        '几何选点采用沿线至少 0.10 m 的非局部净空、几何代价、工作区掩码和 0.015 代价阈值滞回；时机规则使用净空阈值 0.04307924 m、切向角速度阈值 3.02971838 rad/s 与进入工作区后 2 s 超时。25 Hz 采样时角速度窗口按实际时间计算，离散步长可使窗口超过 0.10 s。',
         'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次闭爪尝试的比例，闭爪次数由记录的 5D 夹爪动作及 ±0.35 滞回阈值逐步计算。Time-to-Grasp 为所有出现实测确认夹持的回合从仿真开始到首次确认的平均时间（含预热），括号中为样本数；无确认的回合不计入平均。',
+        '策略目标以轨迹内逐步记录的策略目标为准；环境用于配对的中点字段不代表每步策略选点。夹持点来自独立确认的接触记录，决策和夹持观测分别使用记录时间戳。',
+        f"原始运行及逐回合文件：`{args.formal}`；来源归档 SHA-256：`{receipt['source_tar_sha256']}`。",
         f'代表性配对录像：[统一画廊]({args.gallery})。', '', '## NERO：12 场景 geom_timing', '',
         '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） | 失败归因（回合数） |', '|---|---:|---:|---:|---|']
     for scene in CORE + OOD:
@@ -121,7 +125,10 @@ def main():
         key = ('panda', 'geom_timing', scene); c = groups[key]
         t = f"{c['time']:.3f}（n={c['time_n']}）" if c['time'] is not None else '—'
         lines.append(f"| {NAMES[scene]} | {rate(key,'success')} | {rate(key,'one')} | {t} |")
-    lines += ['', '每个消融配对种子的初始场景指纹已逐项核对；Panda 与 NERO 使用各自机器人模型。数据按实际仿真结果汇总，未将新结果替换既有论文表。', '']
+    warnings = sum(p.read_text(encoding='utf-8', errors='replace').count('RuntimeWarning: Values in x were outside bounds')
+                   for p in (args.formal/'logs').glob('*.log'))
+    lines += ['', '每个消融配对种子的初始场景指纹已逐项核对；Panda 与 NERO 使用各自机器人模型。数据按实际仿真结果汇总，未将新结果替换既有论文表。',
+              f'SciPy SLSQP 在评测日志中记录了 {warnings} 条迭代点越界后裁剪的 RuntimeWarning；各单元运行结果和控制恢复事件分别保留，不能将该警告数等同于回合失败数。', '']
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text('\n'.join(lines), encoding='utf-8')
 
