@@ -53,10 +53,31 @@ def main():
         failures = Counter()
         for row in rows:
             path = csv_path.parent / row['trajectory']
+            if not row['global_video'] or not (csv_path.parent / row['global_video']).is_file() or row['wrist_video']:
+                raise ValueError(f'missing global video or unexpected wrist video: {csv_path}')
             with np.load(path, allow_pickle=False) as trajectory:
+                times = trajectory['state_times']
+                decision_times = trajectory['extra_decision_time']
+                observation_times = trajectory['extra_grasp_observation_time']
+                ids = trajectory['extra_target_body_id']
+                changes = trajectory['extra_rule_target_changes']
+                confirmed = trajectory['extra_confirmed_grasp_mask'].astype(bool)
+                if (len(times) != len(ids) + 1 or
+                    not np.allclose(decision_times, times[:-1]) or
+                    not np.allclose(observation_times, times[1:]) or
+                    not np.isfinite(trajectory['extra_target_position']).all() or
+                    not np.isfinite(trajectory['extra_confirmed_grasp_positions'][confirmed]).all() or
+                    not np.isfinite(trajectory['policy_actions']).all() or
+                    not np.array_equal(np.diff(changes), np.diff(ids) != 0)):
+                    raise ValueError(f'incomplete or misaligned decision trajectory: {path}')
+                warm = decision_times < .8 - 1e-8
+                if (np.count_nonzero(warm) != min(20, len(decision_times)) or
+                    not np.all(trajectory['extra_controller_phase'][warm] == 'READY') or
+                    not np.all(trajectory['extra_rule_raw_action'][warm] == 0)):
+                    raise ValueError(f'warmup contract mismatch: {path}')
                 close_attempts = count_close_attempts(trajectory['extra_rule_raw_action'][:, 4])
                 row['_close_attempts'] = close_attempts
-                mask = trajectory['extra_confirmed_grasp_mask'].astype(bool).any(axis=1)
+                mask = confirmed.any(axis=1)
                 if row['task_success'] == 'True':
                     if not mask.any() or not close_attempts:
                         raise ValueError(f'success without recorded confirmed grasp: {path}')
