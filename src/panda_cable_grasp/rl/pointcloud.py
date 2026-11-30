@@ -212,6 +212,13 @@ class DLOPointCloudObservation(gym.Wrapper):
             }
         )
 
+    def __getattr__(self, name):
+        try:
+            core = object.__getattribute__(self, "env")
+        except AttributeError:
+            raise AttributeError(name)
+        return getattr(core, name)
+
     def _capture(self) -> tuple[np.ndarray, float]:
         started = perf_counter()
 

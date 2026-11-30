@@ -67,6 +67,23 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def env_config_from_args(args, seed=None):
+    from ..env.factory import build_env_config
+    from ..env.control_pipeline import configure_env_from_args
+    from ..scenarios.registry import get_scenario
+
+    config = build_env_config(
+        get_scenario(args.scenario), seed=args.seed if seed is None else seed,
+        episode_seconds=args.episode_seconds, robot=args.robot,
+        record_cameras=True, initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+        target_selection="middle",
+    )
+    if args.rigid_speed is not None:
+        config.rigid_motion_nominal_speed = args.rigid_speed
+    configure_env_from_args(config, args)
+    return config
+
+
 def run(args: argparse.Namespace) -> Path:
     import numpy as np
     import mujoco
@@ -82,18 +99,9 @@ def run(args: argparse.Namespace) -> Path:
     from ..scenarios.registry import get_scenario
 
     scenario = get_scenario(args.scenario)
-    from ..env.factory import build_env_config
+    from ..dynamicvla.adapter import DynamicVLATaskSpaceAdapter
     from ..evaluation.protocol import episode_outcome
-    config = build_env_config(
-        scenario, seed=args.seed, episode_seconds=args.episode_seconds,
-        robot=args.robot, record_cameras=True,
-        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
-        target_selection="middle",
-    )
-    if args.rigid_speed is not None:
-        config.rigid_motion_nominal_speed = args.rigid_speed
-    from ..env.control_pipeline import configure_env_from_args
-    configure_env_from_args(config, args)
+    config = env_config_from_args(args)
     env = CableGraspEnv(config)
     run_name = args.run_name or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_seed{args.seed}"
     run_dir = args.video_dir.expanduser().resolve() / run_name
@@ -117,6 +125,15 @@ def run(args: argparse.Namespace) -> Path:
         )
         for trial_offset in range(args.trials):
             seed = args.seed + trial_offset
+            if scenario.requires_per_episode_model:
+                if trial_offset:
+                    env.close()
+                    config = env_config_from_args(args, seed=seed)
+                    env = CableGraspEnv(config)
+                    policy.env = env
+                    policy.adapter = DynamicVLATaskSpaceAdapter(env)
+                compiled_model = model_dir / f"{scenario.name}_seed_{seed}.mjb"
+                mujoco.mj_saveModel(env.model, str(compiled_model), None)
             _, initial_info = env.reset(seed=seed)
             policy.reset(seed=seed)
             recorder = None
@@ -203,6 +220,14 @@ def run(args: argparse.Namespace) -> Path:
         "checkpoint": str(args.model.expanduser().resolve()),
         "checkpoint_sha256": sha256_file(args.model),
         "scenario": scenario.asdict(),
+        "episode_physics": [
+            {key: row.get(key) for key in (
+                "actual_episode_seed", "scenario_id", "cable_length_scale", "cable_stiffness_scale",
+                "cable_damping_scale", "cable_density_scale", "cable_friction_scale",
+                "two_wave_torque_nm", "two_wave_frequencies_hz", "rigid_motion_nominal_speed",
+                "compiled_model")}
+            for row in rows
+        ],
         "seeds": [args.seed + index for index in range(args.trials)],
         "recording": recording,
         "camera_input": {

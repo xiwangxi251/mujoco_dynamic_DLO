@@ -304,6 +304,8 @@ class EnvConfig:
     # 线缆 OOD 参数相对 XML 标称值缩放（改变长度、质量、弹性、阻尼和摩擦）
     cable_length_scale: float = 1.0
     cable_discretization: str = "spacing_020_v1"
+    two_wave_torque_nm: float = .0187
+    two_wave_frequencies_hz: tuple[float, float] = (.25, .375)
     cable_density_scale: float = 1.0
     cable_stiffness_scale: float = 1.0
     cable_damping_scale: float = 1.0
@@ -2069,9 +2071,9 @@ class CableGraspEnv:
             "motion_regularity": MotionRegularity(self.config.motion_regularity).value,
             **({"two_wave_drive": {
                 "wavenumbers": two_wave_drive.WAVENUMBERS,
-                "frequencies_hz": two_wave_drive.FREQUENCIES_HZ,
+                "frequencies_hz": self.config.two_wave_frequencies_hz,
                 "directions": two_wave_drive.DIRECTIONS,
-                "torque_nm_per_wave": two_wave_drive.TORQUE_NM_PER_WAVE,
+                "torque_nm_per_wave": self.config.two_wave_torque_nm,
                 "phases_rad": self._two_wave_phases.tolist(),
             }} if self._two_wave_phases is not None else {}),
             **({"bend_torque_axis": "child_local_z"} if self.config.motion_regularity in {
@@ -2147,6 +2149,8 @@ class CableGraspEnv:
             "cable_density_scale": self.config.cable_density_scale,
             "cable_stiffness_scale": self.config.cable_stiffness_scale,
             "cable_damping_scale": self.config.cable_damping_scale,
+            "two_wave_torque_nm": self.config.two_wave_torque_nm,
+            "two_wave_frequencies_hz": self.config.two_wave_frequencies_hz,
             "cable_friction_scale": self.config.cable_friction_scale,
             "arm_joint_velocity_limits": self._arm_velocity_limits.copy(),
             "arm_velocity_limits_enabled": self.config.arm_velocity_limits_enabled,
@@ -2873,6 +2877,7 @@ class CableGraspEnv:
         if self._two_wave_phases is not None:
             self._apply_local_bend_torques(two_wave_drive.joint_torques(
                 self._joint_material_s, float(self.data.time), self._two_wave_phases,
+                torque_nm=self.config.two_wave_torque_nm, frequencies_hz=self.config.two_wave_frequencies_hz,
             ))
         if self.config.motion_mode == "shape":
             self._last_ungated_scene_force[:] = 0.

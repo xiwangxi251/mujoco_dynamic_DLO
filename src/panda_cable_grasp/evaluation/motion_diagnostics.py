@@ -45,7 +45,6 @@ from ..scenarios.registry import (
     list_suite_scenarios,
 )
 from ..paths import PROJECT_ROOT, output_path
-from .defaults import DEFAULT_EVALUATION_SEED
 from .recording import create_unique_run_dir
 from ..env.control_pipeline import CONTROL_PIPELINES, DEFAULT_CONTROL_PIPELINE, apply_env_pipeline
 from ..env.sector_placement import STATIC_SECTOR
@@ -232,7 +231,6 @@ def diagnose_scenario(
     control_pipeline: str | None = None,
     trajectory_root: Path | None = None,
 ) -> dict[str, Any]:
-    scenario = scenario.sample_for_episode(seed)
     robot = robot or "nero"
     pipeline = control_pipeline or DEFAULT_CONTROL_PIPELINE
     config = env_config_for_scenario(scenario, seed=seed, episode_seconds=seconds, robot=robot)
@@ -290,6 +288,13 @@ def diagnose_scenario(
             "motion_type": scenario.motion_type.value, "regularity": scenario.regularity.value,
             "cable_motion_version": CABLE_MOTION_VERSION,
             "seed": seed, "motion_profile_hash": initial_info["motion_profile_hash"],
+            "cable_length_scale": config.cable_length_scale,
+            "cable_stiffness_scale": config.cable_stiffness_scale,
+            "cable_damping_scale": config.cable_damping_scale,
+            "cable_density_scale": config.cable_density_scale,
+            "cable_friction_scale": config.cable_friction_scale,
+            "two_wave_torque_nm": config.two_wave_torque_nm,
+            "two_wave_frequencies_hz": config.two_wave_frequencies_hz,
             "elapsed_seconds": float(env.data.time), "termination_reason": info["termination_reason"],
             "unlock_com_speed_m_s": unlock_speed, "unlock_com_xy_m": unlock_com,
             "nominal_l1_speed_m_s": config.rigid_motion_nominal_speed if env._uses_directed_motion else None,

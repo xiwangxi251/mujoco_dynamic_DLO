@@ -290,10 +290,18 @@ def run_server(args: argparse.Namespace) -> None:
     try:
         for trial_offset in range(args.trials):
             episode_seed = args.seed + trial_offset
+            if scenario.requires_per_episode_model:
+                if trial_offset:
+                    env.close()
+                    episode_args = argparse.Namespace(**(vars(args) | {"seed": episode_seed}))
+                    env = CableGraspEnv(env_config_from_args(episode_args))
+                    adapter = adapter_for_env(env)
+                model_path = models_dir / f"{scenario.name}_seed_{episode_seed}.mjb"
+                mujoco.mj_saveModel(env.model, str(model_path), None)
             _, initial_info = env.reset(seed=episode_seed)
             adapter.reset()
             _recv_latest(act_socket)
-            trial_index = env.trial_index
+            trial_index = trial_offset + 1
             print(
                 f"trial={trial_index} started seed={episode_seed} "
                 f"instruction={args.instruction!r}",
@@ -617,6 +625,14 @@ def run_server(args: argparse.Namespace) -> None:
                 "scenario_dir": str(scenario_dir.resolve()),
             },
             "scenario": scenario.asdict(),
+        "episode_physics": [
+            {key: row.get(key) for key in (
+                "actual_episode_seed", "scenario_id", "cable_length_scale", "cable_stiffness_scale",
+                "cable_damping_scale", "cable_density_scale", "cable_friction_scale",
+                "two_wave_torque_nm", "two_wave_frequencies_hz", "rigid_motion_nominal_speed",
+                "compiled_model")}
+            for row in rows
+        ],
             "seeds": [args.seed + index for index in range(args.trials)],
             "recording": {
                 "enabled": True,

@@ -79,6 +79,15 @@ EPISODE_FIELDS = (
     "scenario_id",
     "scenario_split",
     "motion_profile_version",
+    "cable_length_scale",
+    "cable_stiffness_scale",
+    "cable_damping_scale",
+    "cable_density_scale",
+    "cable_friction_scale",
+    "two_wave_torque_nm",
+    "two_wave_frequencies_hz",
+    "rigid_motion_nominal_speed",
+    "compiled_model",
     "scene_fingerprint",
     "success",
     "failure_type",
@@ -790,6 +799,10 @@ def _episode_row(
         "scenario_id": initial_info.get("scenario_id"),
         "scenario_split": initial_info.get("scenario_split"),
         "motion_profile_version": initial_info.get("motion_profile_version"),
+        **{key: initial_info.get(key) for key in (
+            "cable_length_scale", "cable_stiffness_scale", "cable_damping_scale",
+            "cable_density_scale", "cable_friction_scale", "two_wave_torque_nm",
+            "two_wave_frequencies_hz", "rigid_motion_nominal_speed")},
         "scene_fingerprint": scene_fingerprint(initial_info),
         "success": success,
         "failure_type": failure_type,
@@ -966,30 +979,48 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
     episodes_with_physical_slip = 0
     successful_episodes_with_physical_slip = 0
     task_success_without_confirmed_grasp = 0
-    env = make_rl_env(
-        action_mode=args.action_mode,
-        robot=getattr(args, "robot", "panda"),
-        seed=args.seed,
-        episode_seconds=args.episode_seconds,
-        scenario_names=args.scenario_names,
-        dynamicvla_cameras_enabled=True,
-        frame_skip=getattr(args, "frame_skip", None),
-        rl_config=evaluation_rl_config(args),
-        controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
-        **env_pipeline_kwargs(args),
-        table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
-        table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
-        target_workspace=getattr(args, "target_workspace", None),
-        workspace_mask_key=getattr(args, "workspace_mask_key", "interior"),
-        workspace_entry_seconds=getattr(args, "workspace_entry_seconds", 8.),
-        workspace_start_protocol=getattr(args, "workspace_start_protocol", "policy_from_initial_v2"),
-        workspace_reset_attempts=getattr(args, "workspace_reset_attempts", 50),
-        workspace_reset_seed_pool=getattr(args, 'workspace_reset_seed_pool', None),
-        initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
-        initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
-    )
-    configure_target_evaluation(env, args, model)
-    env = wrap_future_evaluation(env, args, model)
+    from ..env.factory import build_env_config
+    from ..scenarios.registry import get_scenario
+    variable_scenarios = [get_scenario(name) for name in args.scenario_names
+                          if get_scenario(name).requires_per_episode_model]
+
+    def make_episode_env(seed, scenario=None):
+        env = make_rl_env(
+            action_mode=args.action_mode,
+            robot=getattr(args, "robot", "panda"),
+            seed=seed,
+            episode_seconds=args.episode_seconds,
+            scenario_names=args.scenario_names if scenario is None else None,
+            env_config=(None if scenario is None else build_env_config(
+                scenario, seed=seed, robot=getattr(args, "robot", "panda"),
+                episode_seconds=args.episode_seconds, record_cameras=True,
+                initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None))),
+            dynamicvla_cameras_enabled=True,
+            frame_skip=getattr(args, "frame_skip", None),
+            rl_config=evaluation_rl_config(args),
+            controller_profile=getattr(args, "controller_profile", "enhanced7_continuous_v1"),
+            **env_pipeline_kwargs(args),
+            table_execution_guard_enabled=getattr(args, "table_execution_guard", False),
+            table_finger_collision_filter_enabled=not args.disable_table_finger_collision_filter,
+            target_workspace=getattr(args, "target_workspace", None),
+            workspace_mask_key=getattr(args, "workspace_mask_key", "interior"),
+            workspace_entry_seconds=getattr(args, "workspace_entry_seconds", 8.),
+            workspace_start_protocol=getattr(args, "workspace_start_protocol", "policy_from_initial_v2"),
+            workspace_reset_attempts=getattr(args, "workspace_reset_attempts", 50),
+            workspace_reset_seed_pool=getattr(args, 'workspace_reset_seed_pool', None),
+            initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
+            initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
+        )
+        configure_target_evaluation(env, args, model)
+        if hasattr(model.observation_space, "spaces"):
+            from .pointcloud import DLOPointCloudObservation, PointCloudObservationConfig
+            saved = getattr(args, "saved_evaluation_config", {})
+            settings = saved.get("pointcloud") or {}
+            env = DLOPointCloudObservation(env, PointCloudObservationConfig(**settings))
+        return wrap_future_evaluation(env, args, model)
+
+    first_scenario = get_scenario(args.scenario_names[args.seed % len(args.scenario_names)]) if variable_scenarios else None
+    env = make_episode_env(args.seed, first_scenario)
 
 
     run_name = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_seed{args.seed}"
@@ -1031,6 +1062,14 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
 
             for episode in range(1, args.episodes + 1):
                 episode_seed = args.seed + episode - 1
+                if variable_scenarios and episode > 1:
+                    env.close()
+                    scenario = get_scenario(args.scenario_names[episode_seed % len(args.scenario_names)])
+                    env = make_episode_env(episode_seed, scenario)
+                    if not args.no_video:
+                        mjb_path = output_dir / f"episode_{episode:03d}_model.mjb"
+                        mujoco.mj_saveModel(env.model, str(mjb_path), None)
+                        state_size = mujoco.mj_stateSize(env.model, state_spec)
                 observation, info = env.reset(seed=episode_seed)
                 initial_info = dict(info)
                 diagnostics = EpisodeDiagnostics()
@@ -1193,6 +1232,15 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
                     diagnostics=diagnostics,
                     break_events=env.base_env.grasp_break_history,
                 )
+                row["compiled_model"] = mjb_path.name if mjb_path is not None else None
+                manifest.setdefault("episode_physics", []).append({
+                    key: row.get(key) for key in (
+                        "seed", "scenario_id", "cable_length_scale", "cable_stiffness_scale",
+                        "cable_damping_scale", "cable_density_scale", "cable_friction_scale",
+                        "two_wave_torque_nm", "two_wave_frequencies_hz",
+                        "rigid_motion_nominal_speed", "compiled_model")
+                })
+                _write_json(manifest_path, manifest)
                 csv_writer.writerow(row)
                 csv_stream.flush()
                 recovery_report.observe(info, task_success)
@@ -1435,15 +1483,36 @@ def run_headless(args: argparse.Namespace, model: PPO) -> None:
         env.close()
 
 
-def run_viewer(args: argparse.Namespace, model: PPO) -> None:
+def run_viewer(args: argparse.Namespace, model: PPO, *, variable_scenario=None) -> bool:
     from mujoco import viewer
+    from ..env.factory import build_env_config
+    from ..scenarios.registry import get_scenario
+
+    if variable_scenario is None and any(
+        get_scenario(name).requires_per_episode_model for name in args.scenario_names
+    ):
+        # A passive viewer is bound to its compiled model. Reopen it per episode,
+        # while keeping the already-loaded policy alive across the entire run.
+        import copy
+        for offset in range(args.episodes):
+            episode_args = copy.copy(args)
+            episode_args.seed = args.seed + offset
+            episode_args.episodes = 1
+            scenario = get_scenario(args.scenario_names[episode_args.seed % len(args.scenario_names)])
+            if not run_viewer(episode_args, model, variable_scenario=scenario):
+                return False
+        return True
 
     env = make_rl_env(
         action_mode=args.action_mode,
         robot=getattr(args, "robot", "panda"),
         seed=args.seed,
         episode_seconds=args.episode_seconds,
-        scenario_names=args.scenario_names,
+        scenario_names=args.scenario_names if variable_scenario is None else None,
+        env_config=(None if variable_scenario is None else build_env_config(
+            variable_scenario, seed=args.seed, robot=getattr(args, "robot", "panda"),
+            episode_seconds=args.episode_seconds, record_cameras=True,
+            initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None))),
         dynamicvla_cameras_enabled=True,
         frame_skip=getattr(args, "frame_skip", None),
         rl_config=evaluation_rl_config(args),
@@ -1460,72 +1529,81 @@ def run_viewer(args: argparse.Namespace, model: PPO) -> None:
         initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
         initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
     )
-    configure_target_evaluation(env, args, model)
-    env = wrap_future_evaluation(env, args, model)
+    try:
+        configure_target_evaluation(env, args, model)
+        if hasattr(model.observation_space, "spaces"):
+            from .pointcloud import DLOPointCloudObservation, PointCloudObservationConfig
+            settings = getattr(args, "saved_evaluation_config", {}).get("pointcloud") or {}
+            env = DLOPointCloudObservation(env, PointCloudObservationConfig(**settings))
+        env = wrap_future_evaluation(env, args, model)
 
-    observation, info = env.reset(seed=args.seed)
-    episode = 1
-    episode_return = 0.0
-    steps = 0
-    completed = 0
-    wall_anchor = time.perf_counter()
-    sim_anchor = float(env.data.time)
-    reset_at: float | None = None
+        observation, info = env.reset(seed=args.seed)
+        episode = 1
+        episode_return = 0.0
+        steps = 0
+        completed = 0
+        wall_anchor = time.perf_counter()
+        sim_anchor = float(env.data.time)
+        reset_at: float | None = None
 
-    print("RL viewer: Space由MuJoCo查看器暂停；关闭窗口结束测试", flush=True)
-    with viewer.launch_passive(
-        env.model, env.data, show_left_ui=False, show_right_ui=False
-    ) as handle:
-        handle.cam.lookat[:] = [0.55, 0.0, 0.30]
-        handle.cam.distance = 1.65
-        handle.cam.azimuth = 135
-        handle.cam.elevation = -25
-        handle.sync()
-
-        while handle.is_running():
-            frame_start = time.perf_counter()
-            now = frame_start
-
-            if reset_at is not None and now >= reset_at:
-                completed += 1
-                if completed >= args.episodes:
-                    reset_at = None
-                else:
-                    episode += 1
-                    observation, info = env.reset(seed=args.seed + episode - 1)
-                    episode_return = 0.0
-                    steps = 0
-                    wall_anchor = now
-                    sim_anchor = float(env.data.time)
-                    reset_at = None
-
-            if reset_at is None and completed < args.episodes:
-                target_sim_time = sim_anchor + args.speed * (now - wall_anchor)
-                advances = 0
-                while env.data.time < target_sim_time and advances < 8:
-                    if env.base_env.policy_ready:
-                        action, _ = model.predict(
-                            observation, deterministic=not args.stochastic
-                        )
-                    else:
-                        action = np.zeros(env.action_space.shape, dtype=np.float32)
-                    observation, reward, terminated, truncated, info = env.step(action)
-                    episode_return += reward
-                    steps += 1
-                    advances += 1
-                    if terminated or truncated:
-                        print_episode(episode, episode_return, steps, info)
-                        reset_at = now + 1.0
-                        break
-                if advances >= 8:
-                    wall_anchor = now
-                    sim_anchor = float(env.data.time)
-
+        print("RL viewer: Space由MuJoCo查看器暂停；关闭窗口结束测试", flush=True)
+        with viewer.launch_passive(
+            env.model, env.data, show_left_ui=False, show_right_ui=False
+        ) as handle:
+            handle.cam.lookat[:] = [0.55, 0.0, 0.30]
+            handle.cam.distance = 1.65
+            handle.cam.azimuth = 135
+            handle.cam.elevation = -25
             handle.sync()
-            remaining = 1.0 / 60.0 - (time.perf_counter() - frame_start)
-            if remaining > 0.0:
-                time.sleep(remaining)
-    env.close()
+
+            while handle.is_running():
+                frame_start = time.perf_counter()
+                now = frame_start
+
+                if reset_at is not None and now >= reset_at:
+                    completed += 1
+                    if completed >= args.episodes:
+                        if variable_scenario is not None:
+                            break
+                        reset_at = None
+                    else:
+                        episode += 1
+                        observation, info = env.reset(seed=args.seed + episode - 1)
+                        episode_return = 0.0
+                        steps = 0
+                        wall_anchor = now
+                        sim_anchor = float(env.data.time)
+                        reset_at = None
+
+                if reset_at is None and completed < args.episodes:
+                    target_sim_time = sim_anchor + args.speed * (now - wall_anchor)
+                    advances = 0
+                    while env.data.time < target_sim_time and advances < 8:
+                        if env.base_env.policy_ready:
+                            action, _ = model.predict(
+                                observation, deterministic=not args.stochastic
+                            )
+                        else:
+                            action = np.zeros(env.action_space.shape, dtype=np.float32)
+                        observation, reward, terminated, truncated, info = env.step(action)
+                        episode_return += reward
+                        steps += 1
+                        advances += 1
+                        if terminated or truncated:
+                            print_episode(episode, episode_return, steps, info)
+                            reset_at = now + 1.0
+                            break
+                    if advances >= 8:
+                        wall_anchor = now
+                        sim_anchor = float(env.data.time)
+
+                handle.sync()
+                remaining = 1.0 / 60.0 - (time.perf_counter() - frame_start)
+                if remaining > 0.0:
+                    time.sleep(remaining)
+    finally:
+        env.close()
+    return completed >= args.episodes
 
 
 def parse_args() -> argparse.Namespace:

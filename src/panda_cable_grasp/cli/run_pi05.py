@@ -158,8 +158,13 @@ def _run_episode(
         initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
     ))
     adapter = DynamicVLATaskSpaceAdapter(env, DynamicVLAAdapterConfig())
-    model_path = run_dir / "models" / f"{scenario.name}.mjb"
+    model_path = run_dir / "models" / (
+        f"{scenario.name}_seed_{seed}.mjb" if scenario.requires_per_episode_model
+        else f"{scenario.name}.mjb")
     try:
+        if scenario.requires_per_episode_model:
+            import mujoco
+            mujoco.mj_saveModel(env.model, str(model_path), None)
         _, initial_info = env.reset(seed=seed)
         adapter.reset()
         episode_index = env.trial_index
@@ -355,6 +360,14 @@ def run(args: argparse.Namespace) -> Path:
     summary = summarize(rows)
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest = {
+        "episode_physics": [
+            {key: row.get(key) for key in (
+                "actual_episode_seed", "scenario_id", "cable_length_scale", "cable_stiffness_scale",
+                "cable_damping_scale", "cable_density_scale", "cable_friction_scale",
+                "two_wave_torque_nm", "two_wave_frequencies_hz", "rigid_motion_nominal_speed",
+                "compiled_model")}
+            for row in rows
+        ],
         "controller_profile": getattr(args, "controller_profile", "enhanced7_continuous_v1"),
         "control_pipeline_configs": pipeline_contracts,
         "table_execution_guard": getattr(args, "table_execution_guard", False),

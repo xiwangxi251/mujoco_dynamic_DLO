@@ -11,7 +11,8 @@ from panda_cable_grasp.scenarios.registry import (
 
 def test_core_registry_round_trip():
     names = tuple(name for name, _, _ in CABLE_MOTION_SCENES)
-    assert list_scenario_names() == list_scenario_names("id") == names
+    assert list_scenario_names("id") == names
+    assert len(list_scenario_names()) == 12
     for name in names:
         scenario = get_scenario(name)
         assert ScenarioConfig.from_dict(scenario.asdict()) == scenario

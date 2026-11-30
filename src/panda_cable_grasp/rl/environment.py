@@ -503,11 +503,13 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self._scenario_configs and env_config is not None:
             raise ValueError("env_config and scenario_names are mutually exclusive")
         if self._scenario_configs:
+            if any(s.requires_per_episode_model for s in self._scenario_configs):
+                raise ValueError("Variable OOD models must be constructed per episode for evaluation")
             # 一个 Gym 环境只编译一次模型；训练分布可切换运动规律，但不能在
             # episode 间偷换需要重新编译的线缆材质/长度。
             physical_scales = {
                 (scenario.cable_length_scale, scenario.cable_stiffness_scale,
-                 scenario.to_env_overrides()["table_half_size"])
+                 scenario.cable_damping_scale, scenario.to_env_overrides()["table_half_size"])
                 for scenario in self._scenario_configs
             }
             if len(physical_scales) != 1:

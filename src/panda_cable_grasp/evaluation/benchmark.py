@@ -101,8 +101,6 @@ def _scenario_config(
     seconds: float,
     robot: str = "panda",
 ) -> EnvConfig:
-    if scenario is not None:
-        scenario = scenario.sample_for_episode(seed)
     return build_env_config(scenario, seed=seed, robot=robot, episode_seconds=seconds)
 
 
@@ -275,6 +273,9 @@ def _base_row(
         "cable_friction_scale": float(
             initial_info.get("cable_friction_scale", 1.0)
         ),
+        "two_wave_torque_nm": initial_info.get("two_wave_torque_nm"),
+        "two_wave_frequencies_hz": json.dumps(initial_info.get("two_wave_frequencies_hz")),
+        "rigid_motion_nominal_speed": initial_info.get("rigid_motion_nominal_speed"),
         "control_pipeline_config": initial_info.get("control_pipeline_config"),
         "robot_motion_limit_profile": initial_info.get(
             "robot_motion_limit_profile", "unspecified"
@@ -629,6 +630,11 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
 
     recorder: EpisodeRecorder | None = None
     try:
+        if scenario is not None and scenario.requires_per_episode_model:
+            import mujoco
+            model_path = Path(job["output_dir"]) / "models" / f"{scenario.name}_{method}_seed_{seed}.mjb"
+            mujoco.mj_saveModel(base_env.model, str(model_path), None)
+            job["compiled_model"] = str(model_path.relative_to(Path(job["output_dir"])))
         observation, initial_info = env.reset(seed=seed)
         if method != "ppo":
             if method == "diffusion_policy":
@@ -662,7 +668,11 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                 if policy.finished:
                     break
                 action = policy.action()
-            observation, reward, terminated, truncated, info = env.step(action)
+            if method == "diffusion_policy":
+                observation, reward, terminated, truncated, info = env.step(
+                    action, ik_command=policy.adapter.ik_command)
+            else:
+                observation, reward, terminated, truncated, info = env.step(action)
             episode_return += float(reward)
             steps += 1
             target_distance = info.get("target_distance")
@@ -1179,6 +1189,14 @@ def run_benchmark(args: argparse.Namespace) -> Path:
         )
     git_status = _git_text("status", "--porcelain=v1")
     manifest = {
+        "episode_physics": [
+            {key: row.get(key) for key in (
+                "actual_episode_seed", "scenario_id", "cable_length_scale", "cable_stiffness_scale",
+                "cable_damping_scale", "cable_density_scale", "cable_friction_scale",
+                "two_wave_torque_nm", "two_wave_frequencies_hz", "rigid_motion_nominal_speed",
+                "compiled_model")}
+            for row in rows
+        ],
         "schema_version": 4,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "command": [sys.executable, *sys.argv],

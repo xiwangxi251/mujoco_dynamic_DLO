@@ -8,13 +8,12 @@ FREQUENCIES_HZ = (0.25, 0.375)
 DIRECTIONS = (1, -1)
 TORQUE_NM_PER_WAVE = 0.0187
 _SPATIAL_OMEGA = 2 * np.pi * np.asarray(WAVENUMBERS)
-_SIGNED_OMEGA = np.asarray(DIRECTIONS) * 2 * np.pi * FREQUENCIES_HZ
 
 
-def joint_torques(joint_material_s, time_s, phases_rad):
+def joint_torques(joint_material_s, time_s, phases_rad, *, torque_nm=TORQUE_NM_PER_WAVE, frequencies_hz=FREQUENCIES_HZ):
     spatial = np.multiply.outer(_SPATIAL_OMEGA, joint_material_s)
-    angles = spatial - (_SIGNED_OMEGA * time_s)[:, None] + np.asarray(phases_rad)[:, None]
-    return np.sin(angles).sum(axis=0) * TORQUE_NM_PER_WAVE
+    angles = spatial - (np.asarray(DIRECTIONS) * 2 * np.pi * np.asarray(frequencies_hz) * time_s)[:, None] + np.asarray(phases_rad)[:, None]
+    return np.sin(angles).sum(axis=0) * torque_nm
 
 
 class SingleBendWave:

@@ -27,6 +27,7 @@ def spaced_cable_xml(xml: str, length: float) -> str:
         raise ValueError('spacing model requires the canonical cable composite')
     count = segment_count(length)
     cable.set('count', f'{count + 1} 1 1')
+    cable.set('size', str(length))
     geom = cable.find('geom')
     radius = float(geom.get('size').split()[0])
     ds = length / count
@@ -42,9 +43,13 @@ def spaced_cable_xml(xml: str, length: float) -> str:
     joint.set('damping', str(float(joint.get('damping')) * REFERENCE_SPACING / ds))
     contact = root.find('contact')
     for pair in list(contact.findall('pair')):
-        name = pair.get('geom2', '')
-        if name.startswith('cableG') and int(name[6:]) >= count:
+        geom1, geom2 = pair.get('geom1', ''), pair.get('geom2', '')
+        if ((geom1 == 'table' and geom2.startswith('cableG') and geom2[6:].isdigit())
+                or (geom2 == 'table' and geom1.startswith('cableG') and geom1[6:].isdigit())):
             contact.remove(pair)
+    for i in range(count):
+        ET.SubElement(contact, 'pair', geom1='table', geom2=f'cableG{i}',
+                      friction='0.12 0.12 0.003 0.0001 0.0001')
 
     def body(index):
         return 'cableB_first' if index == 0 else ('cableB_last' if index == count - 1 else f'cableB_{index}')

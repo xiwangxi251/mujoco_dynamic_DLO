@@ -19,7 +19,8 @@ def build_env_config(
     **overrides,
 ) -> EnvConfig:
     """Build the same physical scene for all strategies."""
-    scene = {} if scenario is None else scenario.to_env_overrides() | {
+    sampled = scenario.sample_for_episode(seed) if scenario is not None else None
+    scene = {} if sampled is None else sampled.to_env_overrides() | {
         "scenario_name": scenario.name,
         "scenario_id": scenario.scenario_id,
         "scenario_split": scenario.split.value,
@@ -34,4 +35,8 @@ def build_env_config(
         "initial_shape_bank_dir": str(initial_shape_bank_dir) if initial_shape_bank_dir else None,
         "initial_shape_seed_fallback": initial_shape_seed_fallback,
     }
-    return EnvConfig(**(config | scene | overrides))
+    result = EnvConfig(**(config | scene | overrides))
+    if scenario is not None and scenario.split.value == "ood" and (
+            result.cable_density_scale != 1. or result.cable_friction_scale != 1.):
+        raise ValueError("Calibrated OOD scenarios require nominal density and friction")
+    return result
