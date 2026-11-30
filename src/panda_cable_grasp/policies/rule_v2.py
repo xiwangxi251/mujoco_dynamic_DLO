@@ -6,6 +6,7 @@ import numpy as np
 from .rule_executor import GraspExecutor
 from .rule_geometry import select_target
 from .rule_timing import RuleTiming
+from ..env.control import IKSolveError
 
 MODES = ('mid_immediate', 'geom_immediate', 'geom_timing')
 
@@ -34,6 +35,7 @@ class RuleV2Policy:
         self.first_descent_time = None
         self._selected = False
         self.raw_action = np.zeros(5, dtype=np.float32)
+        self.decision = 'ready'
 
     @property
     def finished(self):
@@ -46,6 +48,7 @@ class RuleV2Policy:
         self.timing.observe(now, positions)
         if not base.policy_ready:
             self.phase = 'READY'
+            self.decision = 'ready'
             self.ik_command = None
             return base.ready_ctrl.copy()
         previous_phase = self.executor.phase
@@ -74,11 +77,16 @@ class RuleV2Policy:
             self.attempts += 1
             if self.first_descent_time is None:
                 self.first_descent_time = now
+        self.decision = reason or ('wait' if previous_phase == 'TRACK' else 'execute')
         self.phase = previous_phase
         self.raw_action = self.executor.action(self.target_index, reason is not None)
         if previous_phase == 'RECOVER' and self.executor.phase == 'TRACK':
             self.timing.reset_wait()
-        action = env._convert_action(self.raw_action)
+        base._execution_recovery_request = None
+        try:
+            action = env._convert_action(self.raw_action)
+        except IKSolveError as error:
+            action = env._recover_ik_failure(error, self.raw_action)
         self.ik_command = env._ik_execution_command
         env._ik_execution_command = None
         return action
@@ -86,4 +94,4 @@ class RuleV2Policy:
     def policy_info(self):
         return dict(rule_mode=self.mode, rule_target_changes=self.changes,
                     rule_attempts=self.attempts, first_descent_time=self.first_descent_time,
-                    rule_slips=self.executor.slips)
+                    rule_slips=self.executor.slips, policy_success_source='environment')

@@ -732,8 +732,16 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
                               np.zeros(env.action_space.shape, dtype=np.float32)
                               if method == "ppo" else base_env.ready_ctrl.copy())
             if method == "rule_v2":
+                step_start = float(base_env.data.time)
                 observation, reward, terminated, truncated, info = base_env.step(
                     action, ik_command=policy.ik_command)
+                status = env._last_ik_solver_diagnostics.get('status')
+                if status not in (None, 'converged'):
+                    from ..env.recovery import recovery_log
+                    recovery_log(base_env).observe(
+                        'ik_reference_repair' if status == 'reference_repair' else 'ik_feasible_backup',
+                        step_start, float(base_env.data.time), status)
+                    info.update(recovery_log(base_env).info())
             elif pose_policy:
                 observation, reward, terminated, truncated, info = env.step(
                     action, ik_command=policy.adapter.ik_command)
@@ -749,11 +757,14 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
             min_target_distance = min(min_target_distance, float(target_distance))
             if recorder is not None:
                 phase = getattr(policy, "phase", None)
+                confirmed = set(base_env.confirmed_grasp_body_ids())
                 recorder.record_step(action, reward, terminated, truncated, info,
                     extras={"controller_phase": str(getattr(phase, "name", phase) or "unavailable"),
                             "rule_raw_action": (policy.raw_action.copy() if method == "rule_v2" else np.full(5, np.nan)),
+                            "rule_decision": (policy.decision if method == "rule_v2" else "unavailable"),
                             "rule_target_changes": (policy.changes if method == "rule_v2" else -1),
-                            "confirmed_grasp_mask": np.asarray([int(i in base_env.confirmed_grasp_body_ids()) for i in base_env.cable_ids]),
+                            "confirmed_grasp_mask": np.asarray([int(i in confirmed) for i in base_env.cable_ids]),
+                            "confirmed_grasp_positions": np.asarray([base_env.data.xpos[i].copy() if i in confirmed else np.full(3, np.nan) for i in base_env.cable_ids]),
                             "target_body_id": -1 if decision_target_body is None else decision_target_body,
                             "target_position": decision_target_position,
                             "policy_filtered_target": policy_target,
@@ -770,7 +781,7 @@ def _run_policy_episode(job: dict[str, Any]) -> dict[str, Any]:
         if method in ("dynamicvla", "pi05"):
             policy.finish_episode(config.scenario_name, episode, terminated)
         if method != "ppo":
-            info["policy_internal_success"] = policy.result == "success"
+            info["policy_internal_success"] = bool(terminated) if method == "rule_v2" else policy.result == "success"
             if terminated:
                 policy.result = "success"
             info["ever_pinched"] = base_env.last_grasped_body_id is not None
@@ -1390,6 +1401,10 @@ def run_benchmark(args: argparse.Namespace) -> Path:
                 "pose_yaw_control": ROOT / "src" / "panda_cable_grasp" / "env" / "pose_yaw_control.py",
                 "failure_taxonomy": ROOT / "src" / "panda_cable_grasp" / "evaluation" / "failure_taxonomy.py",
                 "rl_environment": ROOT / "src" / "panda_cable_grasp" / "rl" / "environment.py",
+                "rule_v2_policy": ROOT / "src" / "panda_cable_grasp" / "policies" / "rule_v2.py",
+                "rule_executor": ROOT / "src" / "panda_cable_grasp" / "policies" / "rule_executor.py",
+                "rule_geometry": ROOT / "src" / "panda_cable_grasp" / "policies" / "rule_geometry.py",
+                "rule_timing": ROOT / "src" / "panda_cable_grasp" / "policies" / "rule_timing.py",
                 "diffusion_policy": ROOT / "src" / "panda_cable_grasp" / "diffusion_policy" / "runner.py",
             }.items()
         },
