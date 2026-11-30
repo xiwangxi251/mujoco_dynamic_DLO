@@ -19,6 +19,9 @@ from typing import Any
 
 
 SCENARIO_SCHEMA_VERSION = 1
+RIGID_MOTION_START_TIME = .80
+BOUNDED_OU_PROFILE = "bounded_ou_rigid_v1"
+CABLE_MOTION_VERSION = "converged_v1"
 
 
 class MotionType(str, Enum):
@@ -164,6 +167,8 @@ class ScenarioConfig:
     motion_profile_version: str = "factorized_v2"
     # rigid_replay_v1 场景专用的轨迹库名；非回放场景必须为 None。
     replay_bank: str | None = None
+    cable_motion_version: str | None = None
+    rigid_motion_start_time: float = RIGID_MOTION_START_TIME
     replay_controller_version: str = "legacy_pd_v1"
     replay_weld_shape: bool = True
     rigid_drive_version: str = "feedback_v1"
@@ -255,6 +260,17 @@ class ScenarioConfig:
         if self.initial_placement_version not in {'legacy_v1', 'sector_fraction_v1', 'sector_fraction_yaw_v2', 'simple_rigid_yaw_v3', 'sector_center_yaw_v1'}:
             raise ValueError('Unsupported initial placement version')
         internal_bend = self.regularity.uses_internal_bend_torque
+        bounded_ou = self.motion_profile_version == BOUNDED_OU_PROFILE
+        if self.cable_motion_version not in {None, CABLE_MOTION_VERSION}:
+            raise ValueError("Unsupported cable motion version")
+        if not math.isfinite(self.rigid_motion_start_time) or self.rigid_motion_start_time < 0:
+            raise ValueError("rigid_motion_start_time must be finite and non-negative")
+        if bounded_ou and (
+            self.cable_motion_version != CABLE_MOTION_VERSION
+            or self.motion_type is not MotionType.RIGID
+            or self.rigid_drive_version != "surface_velocity_v1"
+        ):
+            raise ValueError("Bounded OU requires the converged rigid-motion protocol")
         if self.initial_placement_version == 'sector_center_yaw_v1' and not internal_bend:
             raise ValueError('Center-in-sector placement requires an internal bending drive')
         two_wave_combined = self.motion_type is MotionType.COMBINED and self.regularity in {
@@ -279,7 +295,7 @@ class ScenarioConfig:
                 or self.initial_shape_bank is not None
                 or self.n_objects != 1 or self.object_family != 'cable'):
             raise ValueError('Simple rigid yaw requires a single simple-initial L1 cable')
-        if self.initial_placement_version in {'sector_fraction_v1', 'sector_fraction_yaw_v2'} and self.motion_type is not MotionType.STATIC:
+        if self.initial_placement_version in {'sector_fraction_v1', 'sector_fraction_yaw_v2'} and self.motion_type is not MotionType.STATIC and not bounded_ou:
             raise ValueError('Sector placement requires static motion')
         if not 0 < self.initial_placement_fallback_fraction <= self.initial_placement_min_fraction <= 1:
             raise ValueError('Invalid static placement fractions')
@@ -297,6 +313,7 @@ class ScenarioConfig:
             "rigid_level1_single_pass_v2",
             "rigid_level2_single_pass_v2",
             "rigid_replay_v1",
+            BOUNDED_OU_PROFILE,
         }
         if self.motion_profile_version not in allowed_profiles:
             raise ValueError(
@@ -307,6 +324,7 @@ class ScenarioConfig:
             "rigid_level1_single_pass_v2",
             "rigid_level2_single_pass_v2",
             "rigid_replay_v1",
+            BOUNDED_OU_PROFILE,
         }
         if uses_rigid_trajectory and self.motion_type not in {
             MotionType.RIGID, MotionType.COMBINED,
@@ -330,7 +348,7 @@ class ScenarioConfig:
         }:
             raise ValueError("rigid_drive_version requires L1/L2 motion")
         if self.rigid_drive_version == "surface_velocity_v1" and (
-            self.motion_profile_version not in {"rigid_level1_single_pass_v2", "rigid_replay_v1"}
+            self.motion_profile_version not in {"rigid_level1_single_pass_v2", "rigid_replay_v1", BOUNDED_OU_PROFILE}
             or self.motion_type not in {MotionType.RIGID, MotionType.COMBINED}
             or self.replay_controller_version == "force_tape_v5"
         ):
@@ -370,7 +388,7 @@ class ScenarioConfig:
                     )
             elif self.motion_type is not MotionType.STATIC and not (
                 self.motion_type is MotionType.RIGID
-                and self.motion_profile_version == "rigid_level1_single_pass_v2"
+                and self.motion_profile_version in {"rigid_level1_single_pass_v2", BOUNDED_OU_PROFILE}
             ):
                 raise ValueError(
                     "initial_shape_bank requires static, simple rigid motion "
@@ -702,6 +720,8 @@ class ScenarioConfig:
             "gait_frequency_scale": 1.0,
             "gait_swim_speed": None,
             "replay_bank": None,
+            "cable_motion_version": None,
+            "rigid_motion_start_time": RIGID_MOTION_START_TIME,
             "replay_controller_version": "legacy_pd_v1",
             "replay_weld_shape": True,
             "rigid_drive_version": "feedback_v1",
@@ -758,6 +778,13 @@ class ScenarioConfig:
             "motion_mode": self.motion_type.value,
             "motion_profile_version": self.motion_profile_version,
             "replay_bank": self.replay_bank,
+            "cable_motion_version": self.cable_motion_version,
+            "rigid_motion_start_time": self.rigid_motion_start_time,
+            **({"rigid_rotation_scale": 0.0,
+                "rigid_velocity_gain": 224.0 if self.rigid_motion_speed_range else 32.0,
+                "rigid_shape_stiffness": 2200.0, "rigid_shape_damping": 90.0,
+                "rigid_shape_max_acceleration": 65.0,
+                "table_half_size": (1.20, 1.65)} if self.cable_motion_version else {}),
             "replay_controller_version": self.replay_controller_version,
             "replay_weld_shape": self.replay_weld_shape,
             "rigid_drive_version": self.rigid_drive_version,
@@ -1529,22 +1556,24 @@ def _registered_scenarios() -> list[ScenarioConfig]:
         description="The period-2 internal bending drive with a left-side L1 start and table-supported translation and rotation.",
     )))
     by_name = {scene.name: scene for scene in scenarios}
-    for (name, _, label), source in zip(CABLE_MOTION_SCENES, CABLE_MOTION_SOURCE_NAMES, strict=True):
-        overrides = {"cable_discretization": "spacing_020_v1"}
-        if name == 'cable_random_motion_v1':
-            bank = by_name[CABLE_MOTION_SOURCE_NAMES[0]].initial_shape_bank
+    for (name, mode, label), source in zip(CABLE_MOTION_SCENES, CABLE_MOTION_SOURCE_NAMES, strict=True):
+        overrides = dict(cable_discretization="spacing_020_v1",
+                         cable_motion_version=CABLE_MOTION_VERSION, arm_motion_start_delay=.82)
+        if mode in {"S2a", "S4"}:
+            overrides.update(rigid_motion_start_time=0., rigid_motion_speed_range=CABLE_MOTION_L1_SPEED_RANGE)
+        if mode == "S2b":
             overrides.update(
-                initial_shape_bank=bank,
-                replay_bank=bank,
-                replay_controller_version='continuous_ff_v2',
-                replay_weld_shape=False,
-                rigid_drive_version='surface_velocity_v1',
-                arm_motion_start_delay=.82,
+                motion_profile_version=BOUNDED_OU_PROFILE, rigid_motion_start_time=0.,
+                initial_shape_bank=by_name[CABLE_MOTION_SOURCE_NAMES[0]].initial_shape_bank,
+                initial_placement_version="sector_fraction_yaw_v2",
+                initial_placement_min_fraction=.3, initial_placement_fallback_fraction=.3,
+                replay_bank=None, replay_controller_version="legacy_pd_v1",
+                replay_use_snapshot_position=False, rigid_drive_version="surface_velocity_v1",
             )
-        elif name == 'cable_periodic_deformation_v1':
-            overrides['regularity'] = MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z
-        elif name in {'cable_two_wave_deformation_v1', 'cable_combined_motion_v1'}:
-            overrides['regularity'] = MotionRegularity.TWO_WAVE_LOCAL_Z
+        elif mode == "S3a":
+            overrides["regularity"] = MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z
+        elif mode in {"S3b", "S4"}:
+            overrides["regularity"] = MotionRegularity.TWO_WAVE_LOCAL_Z
         scenes_base = by_name[source]
         scenarios.append(replace(scenes_base, name=name, description=label,
                                  tags=scenes_base.tags + (CABLE_MOTION_FAMILY,), **overrides))
@@ -1613,10 +1642,12 @@ CABLE_X075_TWO_WAVE_PERIOD2_SCENARIO_NAMES = tuple(
     for name in CABLE_X075_FIXED080_COLLISION_SCENARIO_NAMES
 )
 CABLE_MOTION_FAMILY = 'cable_motion_v1'
+CABLE_MOTION_L1_SPEED_RANGE = (.19, .36)
+CABLE_MOTION_EPISODE_SECONDS = 6.3
 CABLE_MOTION_FAMILY_LABEL = '线缆运动场景族'
 CABLE_MOTION_SCENES = (
     ('cable_static_v1', 'S1', '静态'),
-    ('cable_directed_motion_v1', 'S2a', '整体运动 · 定向'),
+    ('cable_directed_motion_v1', 'S2a', '整体运动 · 匀速直线'),
     ('cable_random_motion_v1', 'S2b', '整体运动 · 随机'),
     ('cable_periodic_deformation_v1', 'S3a', '纯形变 · 周期'),
     ('cable_two_wave_deformation_v1', 'S3b', '纯形变 · 双波'),
@@ -1831,6 +1862,8 @@ __all__ = [
     "CABLE_MOTION_FAMILY",
     "CABLE_MOTION_FAMILY_LABEL",
     "CABLE_MOTION_SCENES",
+    "CABLE_MOTION_EPISODE_SECONDS",
+    "CABLE_MOTION_L1_SPEED_RANGE",
     "LEGACY_PPO_SIX_SOURCE_NAMES",
     "SCENARIO_FAMILIES",
     "ACTIVE_SCENARIO_FAMILIES",

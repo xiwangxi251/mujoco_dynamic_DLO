@@ -59,11 +59,11 @@ class ScenarioRegistryTests(unittest.TestCase):
             "factorized_v2",
         )
 
-    def test_all_registered_rigid_motion_is_explicit_l1_or_l2_id(self) -> None:
+    def test_legacy_rigid_motion_is_explicit_l1_l2_or_replay(self) -> None:
         scenarios = list_scenarios()
         rigid_scenarios = [
             item for item in scenarios
-            if item.motion_type.value in {"rigid", "combined"}
+            if item.motion_type.value in {"rigid", "combined"} and item.cable_motion_version is None
         ]
         self.assertTrue(rigid_scenarios)
         self.assertTrue(all(

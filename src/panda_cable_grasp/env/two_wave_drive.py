@@ -46,8 +46,12 @@ class SingleBendWave:
     center_force_limit_n = 1.8
     center_release_height_m = .051
 
-    def __init__(self, joint_count: int, phase_rad: float, *, angle_tracking: bool = False):
+    def __init__(self, joint_count: int, phase_rad: float, *, angle_tracking: bool = False,
+                 match_initial_target: bool = False):
         self.angle_tracking = angle_tracking
+        if match_initial_target:
+            self.frequency_hz = .49
+            self.initial_bend_amplitude_rad = self.target_amplitude_rad
         self.phase_rad = phase_rad
         self.joint_phase_rad = phase_rad + 2 * np.pi * np.arange(joint_count) / joint_count
 

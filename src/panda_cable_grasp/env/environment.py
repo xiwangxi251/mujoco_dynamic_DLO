@@ -7,19 +7,23 @@ from .control import FULL6_CONTROLLER_PROFILES, DEFAULT_CONTROLLER_PROFILE
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 
 from ..paths import PROJECT_ROOT, output_path
 from ..runtime import configure_mujoco_runtime
-from ..scenarios.registry import INTERNAL_BEND_REGULARITIES, MotionRegularity
+from ..scenarios.registry import (
+    BOUNDED_OU_PROFILE, CABLE_MOTION_VERSION, INTERNAL_BEND_REGULARITIES,
+    MotionRegularity, RIGID_MOTION_START_TIME,
+)
 from .control import (
     CONTROLLER_PROFILES, IKExecutionCommand, configure_profile, compose_bounded_pd_gravity,
 )
 from .contact_cache import cached_contact_reads
 from .recovery import RecoveryLog, recovery_log
-from . import two_wave_drive
+from . import bounded_random_walk, two_wave_drive
 from .objects import (
     DeformableSpec,
     LaneDrive,
@@ -279,7 +283,6 @@ def _robot_assets(asset_dir_text: str) -> dict[str, bytes]:
 # rigid 场景的公共参数
 # -------------------------------------------------------------------------
 
-RIGID_MOTION_START_TIME = 0.80
 RIGID_MOTION_START_Y = -0.70
 RIGID_MOTION_TRAVEL = 1.40
 RIGID_MOTION_ROTATION = math.radians(24.0)
@@ -290,7 +293,7 @@ RIGID_MOTION_PROFILES = {
 # rigid_replay_v1 用轨迹库中单个材料节点的平面轨迹驱动冻结形状的整根线缆，
 # 提供与形变场景目标点运动学一致的随机整体运动对照。
 REPLAY_MOTION_PROFILE = "rigid_replay_v1"
-RIGID_STYLE_PROFILES = RIGID_MOTION_PROFILES | {REPLAY_MOTION_PROFILE}
+RIGID_STYLE_PROFILES = RIGID_MOTION_PROFILES | {REPLAY_MOTION_PROFILE, BOUNDED_OU_PROFILE}
 
 # traveling_wave / standing_wave regularity：单模态形状波驱动参数。
 # 时间角频率 3.0 rad/s（frequency_scale=1 时周期约 2.1 s）。侧向系数
@@ -386,6 +389,8 @@ class EnvConfig:
     rigid_rotation_scale: float = 1.0
     rigid_motion_nominal_speed: float = 0.25 # L1/L2标称平均速度，单位m/s
     rigid_motion_speed_range: tuple[float, float] | None = None
+    rigid_motion_start_time: float = RIGID_MOTION_START_TIME
+    cable_motion_version: str | None = None
     initial_placement_version: str = "legacy_v1"
     initial_placement_min_fraction: float = 0.5
     initial_placement_fallback_fraction: float = 0.4
@@ -628,6 +633,17 @@ class EnvConfig:
         }:
             raise ValueError('Unsupported initial placement version')
         internal_bend = self.motion_regularity in INTERNAL_BEND_REGULARITIES
+        bounded_ou = self.motion_profile_version == BOUNDED_OU_PROFILE
+        if self.cable_motion_version not in {None, CABLE_MOTION_VERSION}:
+            raise ValueError("Unsupported cable motion version")
+        if not math.isfinite(self.rigid_motion_start_time) or self.rigid_motion_start_time < 0:
+            raise ValueError("rigid_motion_start_time must be finite and non-negative")
+        if bounded_ou and (
+            self.cable_motion_version != CABLE_MOTION_VERSION
+            or self.motion_mode != "rigid"
+            or self.rigid_drive_version != "surface_velocity_v1"
+        ):
+            raise ValueError("Bounded OU requires the converged rigid-motion protocol")
         if self.initial_placement_version == two_wave_drive.PLACEMENT and not internal_bend:
             raise ValueError('Center-in-sector placement requires an internal bending drive')
         two_wave_combined = self.motion_mode == 'combined' and self.motion_regularity in {
@@ -653,7 +669,7 @@ class EnvConfig:
                 or self.n_objects != 1 or self.object_family != 'cable'):
             raise ValueError('Simple rigid yaw requires a single simple-initial L1 cable')
         if self.initial_placement_version in {'sector_fraction_v1', 'sector_fraction_yaw_v2'} and (
-                self.motion_mode != 'static' or self.n_objects != 1 or self.object_family != 'cable'):
+                (self.motion_mode != 'static' and not bounded_ou) or self.n_objects != 1 or self.object_family != 'cable'):
             raise ValueError('Sector placement requires a single static cable')
         if not 0 < self.initial_placement_fallback_fraction <= self.initial_placement_min_fraction <= 1:
             raise ValueError('Invalid static placement fractions')
@@ -677,7 +693,7 @@ class EnvConfig:
             "legacy_v1", "factorized_v1", "factorized_v2",
             "factorized_hidden_velocity_v1",
             "rigid_level1_single_pass_v2", "rigid_level2_single_pass_v2",
-            REPLAY_MOTION_PROFILE,
+            REPLAY_MOTION_PROFILE, BOUNDED_OU_PROFILE,
         }:
             raise ValueError(
                 "unsupported motion_profile_version: "
@@ -705,7 +721,7 @@ class EnvConfig:
         ):
             raise ValueError("rigid_drive_version requires canonical L1/L2 rigid or combined motion")
         if self.rigid_drive_version == "surface_velocity_v1" and (
-            self.motion_profile_version not in {"rigid_level1_single_pass_v2", REPLAY_MOTION_PROFILE}
+            self.motion_profile_version not in {"rigid_level1_single_pass_v2", REPLAY_MOTION_PROFILE, BOUNDED_OU_PROFILE}
             or self.motion_mode not in {"rigid", "combined"} or self._uses_object_scene
             or self.replay_controller_version == FORCE_REPLAY_CONTROLLER
         ):
@@ -1429,6 +1445,8 @@ class CableGraspEnv:
         if config is None:
             config = EnvConfig(control_pipeline=DEFAULT_CONTROLLER_PROFILE)
         self.config = config
+        if self._converged_cable_motion and config.robot == "panda" and config.controller_profile == "legacy":
+            raise ValueError("The converged cable motion family requires enhanced7_continuous_v1 for Panda's calibrated base")
         self.robot_spec = execution_robot_spec(self.config)
         self.robot = self.robot_spec.name
         self.GRASP_CENTER_LOCAL = np.asarray(
@@ -1778,6 +1796,8 @@ class CableGraspEnv:
         self._stochastic_shape_phase = np.zeros(8)
         node_count = len(self.cable_ids)
         self._last_shape_acceleration = np.zeros((node_count, 3))
+        self._internal_bend_torque_rms = 0.
+        self._ou_episode_rng = np.random.default_rng([int(self.config.seed or 0), bounded_random_walk.STREAM_ID])
         self._last_rigid_translation_acceleration = np.zeros((node_count, 3))
         self._last_rigid_rotation_acceleration = np.zeros((node_count, 3))
         self._last_rigid_shape_hold_acceleration = np.zeros((node_count, 3))
@@ -1926,6 +1946,17 @@ class CableGraspEnv:
     @property
     def _uses_l12_motion(self) -> bool:
         return self.config.motion_profile_version in RIGID_MOTION_PROFILES
+
+    @property
+    def _converged_cable_motion(self) -> bool:
+        return self.config.cable_motion_version == CABLE_MOTION_VERSION
+
+    def _l1_spawn_y(self) -> float:
+        lead_time = max(0., RIGID_MOTION_START_TIME - self.config.rigid_motion_start_time)
+        return RIGID_MOTION_START_Y - self._rigid_motion_speed() * lead_time
+
+    def _l1_travel(self) -> float:
+        return RIGID_MOTION_START_Y + RIGID_MOTION_TRAVEL - self._l1_spawn_y()
 
     def _replay_bank_dir(self) -> Path:
         if self.config.replay_bank_dir:
@@ -2224,6 +2255,10 @@ class CableGraspEnv:
             self._initial_shape_entry = None
             self._initial_shape_source_seed = None
         self._single_bend_wave = None
+        self._bounded_walk = None
+        if self.config.motion_profile_version == BOUNDED_OU_PROFILE:
+            walk_seed = int(seed) if seed is not None else int(self._ou_episode_rng.integers(2**32))
+            self._bounded_walk = bounded_random_walk.BoundedRandomWalkDrive(walk_seed)
         if self.config.motion_regularity in {
             MotionRegularity.SINGLE_WAVE_LOCAL_Z, MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z,
         }:
@@ -2232,6 +2267,7 @@ class CableGraspEnv:
             angle_tracking = self.config.motion_regularity == MotionRegularity.SINGLE_WAVE_ANGLE_LOCAL_Z
             self._single_bend_wave = two_wave_drive.SingleBendWave(
                 len(self.cable_ball_qadr), phase, angle_tracking=angle_tracking,
+                match_initial_target=self._converged_cable_motion and angle_tracking,
             )
             if angle_tracking:
                 self._single_bend_angle_dofs = self.model.jnt_dofadr[self.cable_ball_joint_ids] + 2
@@ -2278,9 +2314,10 @@ class CableGraspEnv:
             self.initial_cable_translation[:] = 0.0
             heading = math.atan2(*(base_cable_xy[-1] - base_cable_xy[0])[::-1])
             desired_com = base_cable_xy.mean(axis=0)
-            if combined:
+            directed = combined and self._uses_l12_motion
+            if directed:
                 heading += math.radians(self._initial_rigid_yaw_deg)
-                desired_com = np.array([base_com_xy[0] + dx, RIGID_MOTION_START_Y])
+                desired_com = np.array([base_com_xy[0] + dx, self._l1_spawn_y()])
                 self.initial_cable_translation[:] = desired_com - base_com_xy
             tangents = np.full(len(self.cable_ids) - 1, heading)
             if self._single_bend_wave is not None:
@@ -2305,14 +2342,19 @@ class CableGraspEnv:
             for _ in range(round(settle_seconds / self.model.opt.timestep)):
                 if self._single_bend_wave is not None:
                     self.data.xfrc_applied[:] = 0.
-                    self._apply_local_bend_torques(self._single_bend_wave.torques(0.))
+                    if self._converged_cable_motion and self._single_bend_wave.angle_tracking:
+                        self._apply_single_bend_feedback(0.)
+                    else:
+                        self._apply_local_bend_torques(self._single_bend_wave.torques(0.))
                 mujoco.mj_step(self.model, self.data)
             if self._single_bend_wave is not None:
                 self.data.xfrc_applied[:] = 0.
                 self.data.qacc_warmstart[:] = 0.
             self.data.time = 0.0
             self.data.qvel[:] = 0.0
-            if combined:
+            if self._converged_cable_motion:
+                self.data.qfrc_applied[self.cable_free_dadr:] = 0.
+            if directed:
                 # Passive settling may move the COM slightly. Anchor the L1
                 # path at its canonical start using the actual settled shape.
                 mujoco.mj_forward(self.model, self.data)
@@ -2322,10 +2364,13 @@ class CableGraspEnv:
                 shift = desired_com - settled_com
                 self.data.qpos[self.cable_free_qadr:self.cable_free_qadr + 2] += shift
                 self.initial_cable_translation[:] += shift
+                if self._converged_cable_motion:
+                    mujoco.mj_forward(self.model, self.data)
+                    self._check_directed_spawn()
         elif uses_curved_initial_shape:
             # 所有新实验场景共享随机弯曲初始分布；相同seed可配对比较。
             if self._uses_l12_motion:
-                dy = RIGID_MOTION_START_Y - float(base_com_xy[1])
+                dy = self._l1_spawn_y() - float(base_com_xy[1])
                 desired_com_xy = base_com_xy + np.array([dx, dy])
                 self.initial_cable_translation[:] = [dx, dy]
             elif self._uses_replay_motion:
@@ -2401,12 +2446,24 @@ class CableGraspEnv:
             f"{self.config.shape_motion_scale:.17g}|"
             f"{self.phase_offset:.17g}|{self.spatial_phase:.17g}"
         ).encode("ascii")
+        if self._converged_cable_motion:
+            profile_header = (
+                f"{self.config.cable_motion_version}|{self.config.motion_profile_version}|"
+                f"{self.config.motion_mode}|{self.config.motion_regularity}|{self.config.rigid_motion_start_time}|"
+                f"{self.phase_offset:.17g}|{self.spatial_phase:.17g}"
+            ).encode("ascii")
+        if self._bounded_walk is not None:
+            profile_header += json.dumps(self._bounded_walk.metadata(), sort_keys=True).encode("ascii")
         if self._initial_rigid_yaw_deg is not None:
             profile_header += f'|simple_rigid_yaw_v3|{self._initial_rigid_yaw_deg:.17g}'.encode('ascii')
         self._two_wave_phases = None
         self._random_bend_torque = None
         if self._single_bend_wave is not None:
             profile_header += np.float64(self._single_bend_wave.phase_rad).tobytes()
+            if self._converged_cable_motion:
+                profile_header += np.asarray([
+                    self._single_bend_wave.frequency_hz, self._single_bend_wave.target_amplitude_rad,
+                ]).tobytes()
         if self.config.motion_regularity == MotionRegularity.RANDOM_BEND_LOCAL_Z:
             rng = None
             if randomize:
@@ -2420,6 +2477,22 @@ class CableGraspEnv:
             profile_header += self._two_wave_phases.tobytes()
         self._invalidate_contact_cache()
         mujoco.mj_forward(self.model, self.data)
+        if self._converged_cable_motion and self._uses_initial_shape_bank:
+            # Planar reconstruction can leave a little contact stress. Relax
+            # before selecting the placement and storing the motion reference.
+            center_before = np.average(self.data.xpos[self.cable_ids, :2], axis=0, weights=self.cable_mass)
+            settle_seconds = 15.0 if self.config.motion_mode == "static" else 2.5
+            for _ in range(round(settle_seconds / self.model.opt.timestep)):
+                mujoco.mj_step(self.model, self.data)
+            self.data.time = 0.
+            self.data.qvel[:] = 0.
+            self.data.qacc_warmstart[:] = 0.
+            self.data.qpos[:9] = self.ready_qpos
+            mujoco.mj_forward(self.model, self.data)
+            center_after = np.average(self.data.xpos[self.cable_ids, :2], axis=0, weights=self.cable_mass)
+            self.data.qpos[self.cable_free_qadr:self.cable_free_qadr+2] += center_before - center_after
+            self._invalidate_contact_cache()
+            mujoco.mj_forward(self.model, self.data)
         self._rigid_reference_xy[:] = self.data.xpos[self.cable_ids, :2]
         self._initial_sector_coverage = None
         self._initial_sector_fraction_used = None
@@ -2475,10 +2548,16 @@ class CableGraspEnv:
             profile_header += f'|{placement}|{yaw:.17g}|{coverage:.17g}|{fraction:.17g}'.encode('ascii')
         if self.config.rigid_motion_speed_range is not None:
             profile_header += f'|rigid_speed_range|{self.config.rigid_motion_nominal_speed:.17g}'.encode('ascii')
+        if self._converged_cable_motion and self._uses_l12_motion:
+            self._check_directed_spawn()
+            self.data.qvel[self.cable_free_dadr + 1] = self._rigid_motion_speed()
+            mujoco.mj_forward(self.model, self.data)
         self._rigid_reference_com_xy[:] = np.average(
             self._rigid_reference_xy, axis=0, weights=self.cable_mass
         )
-        if self._single_bend_wave is not None:
+        if self._single_bend_wave is not None or (
+            self._converged_cable_motion and self.config.motion_mode == "shape"
+        ):
             self._single_bend_weights = self.cable_mass / self.cable_mass.sum()
             self._single_bend_anchor_xy = self._single_bend_weights @ self.data.xipos[self.cable_ids, :2]
             self._single_bend_release_reason = None
@@ -2554,6 +2633,7 @@ class CableGraspEnv:
         self.last_termination_reason = None
         self._last_contact_count = 0
         self._last_shape_acceleration[:] = 0.0
+        self._internal_bend_torque_rms = 0.
         self._last_rigid_translation_acceleration[:] = 0.0
         self._last_rigid_rotation_acceleration[:] = 0.0
         self._last_rigid_shape_hold_acceleration[:] = 0.0
@@ -2646,6 +2726,9 @@ class CableGraspEnv:
         for _ in range(max(1, self.config.frame_skip)):
             # 扰动线缆
             self.data.xfrc_applied[:] = 0.0
+            if self._converged_cable_motion:
+                # The arm gravity feedforward owns its separate applied-force slice.
+                self.data.qfrc_applied[self.cable_free_dadr:] = 0.
             self._apply_cable_disturbance()
             # 执行动作
             continuous_execution = self._uses_continuous_execution_reference()
@@ -2791,7 +2874,7 @@ class CableGraspEnv:
             # rigid/combined 源沿用 0.8 s 延迟。
             if self._replay_source_motion_mode == "shape":
                 return 0.0
-        return RIGID_MOTION_START_TIME + control_dt
+        return self.config.rigid_motion_start_time + control_dt
 
     def _accept_ik_command(
         self, requested_action: np.ndarray, command: IKExecutionCommand,
@@ -3429,6 +3512,11 @@ class CableGraspEnv:
             "scenario_split": self.config.scenario_split,
             "motion_mode": self.config.motion_mode,
             "motion_profile_version": self.config.motion_profile_version,
+            "rigid_motion_start_time": self.config.rigid_motion_start_time,
+            "internal_bend_torque_rms_nm": self._internal_bend_torque_rms,
+            **({"bounded_random_walk": {**self._bounded_walk.metadata(),
+                                        "use_shape_hold": self.config.motion_mode == "rigid"}}
+               if self._bounded_walk is not None else {}),
             "motion_regularity": self.config.motion_regularity,
             **({"two_wave_drive": {
                 "wavenumbers": two_wave_drive.WAVENUMBERS,
@@ -3526,9 +3614,9 @@ class CableGraspEnv:
                     float(self._replay_yaw[-1])
                     if self._uses_replay_motion
                     else self._rigid_motion_rotation_target(
-                        RIGID_MOTION_START_TIME + self._rigid_motion_duration()
+                        self.config.rigid_motion_start_time + self._rigid_motion_duration()
                     )
-                ) if uses_rigid_motion else None
+                ) if uses_rigid_motion and self._bounded_walk is None else None
             ),
             "replay_bank": (
                 self.config.replay_bank if self._uses_replay_motion else None
@@ -4430,8 +4518,8 @@ class CableGraspEnv:
         if check_rigid_motion_sweep:
             duration = self._rigid_motion_duration()
             for time_value in np.linspace(
-                RIGID_MOTION_START_TIME,
-                RIGID_MOTION_START_TIME + duration,
+                self.config.rigid_motion_start_time,
+                self.config.rigid_motion_start_time + duration,
                 101,
             ):
                 path = self._rigid_motion_target(float(time_value))
@@ -4456,7 +4544,7 @@ class CableGraspEnv:
             raise ValueError("sampled curved cable does not fit on the table")
         start_com = np.clip(desired_com_xy, feasible_min, feasible_max)
         if check_rigid_motion_sweep and not math.isclose(
-            float(start_com[1]), RIGID_MOTION_START_Y, abs_tol=1e-12
+            float(start_com[1]), self._l1_spawn_y(), abs_tol=1e-12
         ):
             raise ValueError(
                 "sampled L1/L2 curve does not fit the Y sweep on the table"
@@ -4490,7 +4578,15 @@ class CableGraspEnv:
                 mask[self.cable_index[body]] = True
         return mask
 
+    def _check_directed_spawn(self) -> None:
+        points = self.data.xpos[self.cable_ids, :2]
+        if np.any(points < self.table_xy_min + self.cable_radius) or np.any(
+            points > self.table_xy_max - self.cable_radius
+        ):
+            raise ValueError("The early-start cable does not fit on the tabletop")
+
     def _apply_local_bend_torques(self, torques: np.ndarray) -> None:
+        self._internal_bend_torque_rms = float(np.sqrt(np.mean(np.square(torques))))
         # Read the current child axes before the next physics step.
         mujoco.mj_kinematics(self.model, self.data)
         axis = self.data.xmat[self.cable_ids[1:]].reshape(-1, 3, 3)[:, :, 2]
@@ -4498,21 +4594,31 @@ class CableGraspEnv:
         self.data.xfrc_applied[self.cable_ids[:-1], 3:] -= torque_world
         self.data.xfrc_applied[self.cable_ids[1:], 3:] += torque_world
 
+    def _apply_single_bend_feedback(self, time_s: float) -> None:
+        wave = self._single_bend_wave
+        dofs = self._single_bend_angle_dofs
+        for index, address in enumerate(self.cable_ball_qadr):
+            mujoco.mju_quat2Vel(self._single_bend_rotvec, self.data.qpos[address:address + 4], 1.)
+            self._single_bend_angles[index] = self._single_bend_rotvec[2]
+        error = wave.target_bends(time_s) - self._single_bend_angles
+        torque = wave.angle_stiffness_nm_per_rad * error - wave.angle_damping_nm_s_per_rad * self.data.qvel[dofs]
+        applied = np.clip(torque, -wave.angle_torque_limit_nm, wave.angle_torque_limit_nm)
+        self.data.qfrc_applied[dofs] = applied
+        self._internal_bend_torque_rms = float(np.sqrt(np.mean(np.square(applied))))
+
     def _apply_single_bend_wave(self) -> None:
         wave = self._single_bend_wave
         time_s = float(self.data.time)
         if wave.angle_tracking:
-            mujoco.mj_kinematics(self.model, self.data)
-            for index, address in enumerate(self.cable_ball_qadr):
-                mujoco.mju_quat2Vel(self._single_bend_rotvec, self.data.qpos[address:address + 4], 1.)
-                self._single_bend_angles[index] = self._single_bend_rotvec[2]
-            dofs = self._single_bend_angle_dofs
-            error = wave.target_bends(time_s) - self._single_bend_angles
-            torque = wave.angle_stiffness_nm_per_rad * error - wave.angle_damping_nm_s_per_rad * self.data.qvel[dofs]
-            self.data.qfrc_applied[dofs] = np.clip(torque, -wave.angle_torque_limit_nm, wave.angle_torque_limit_nm)
+            if not self._converged_cable_motion:
+                mujoco.mj_kinematics(self.model, self.data)
+            self._apply_single_bend_feedback(time_s)
         else:
             self._apply_local_bend_torques(wave.torques(time_s))
         self._last_ungated_scene_force[:] = 0.
+        if self._converged_cable_motion:
+            self._apply_bend_sector_restoration()
+            return
         if self._single_bend_release_reason is not None:
             return
 
@@ -4543,9 +4649,42 @@ class CableGraspEnv:
         self._last_ungated_scene_force[middle, :2] = force
         self.data.xfrc_applied[self.cable_ids[middle], :2] += force
 
+    def _apply_bend_sector_restoration(self) -> None:
+        positions = self.data.xipos[self.cable_ids]
+        center = self._single_bend_weights @ positions
+        table_z = self.data.geom_xpos[self.table_geom_id, 2] + self.model.geom_size[self.table_geom_id, 2]
+        wave = two_wave_drive.SingleBendWave
+        if self.rigid_motion_suspended or self.grasp_confirmed:
+            self._single_bend_release_reason = "confirmed_grasp"
+            return
+        if center[2] > table_z + wave.center_release_height_m:
+            self._single_bend_release_reason = "lift"
+            return
+        grounded = self._surface_table_support_mask()
+        if not np.any(grounded):
+            self._single_bend_release_reason = "airborne"
+            return
+        self._single_bend_release_reason = None
+        ids = np.asarray(self.cable_ids)
+        velocity = (self._single_bend_weights @ self._cable_world_linear_velocities(ids))[:2]
+        target = bounded_random_walk.inward_velocity(
+            np.zeros(2), bounded_random_walk.sector_boundaries(center[:2]),
+        )
+        # Only restore when approaching a boundary. Apply a mass-weighted net
+        # force on the grounded subset without imposing any node's shape.
+        if not np.any(target):
+            return
+        force = wave.center_damping_ns_per_m * (target - velocity)
+        force *= min(1., wave.center_force_limit_n / max(1e-12, float(np.linalg.norm(force))))
+        weights = self._single_bend_weights[grounded]
+        forces = weights[:, None] / weights.sum() * force
+        self._last_ungated_scene_force[grounded, :2] = forces
+        self.data.xfrc_applied[ids[grounded], :2] += forces
+
     def _apply_cable_disturbance(self) -> None:
         """按场景组合静止、整体运动和局部形变三个可审计分量。"""
 
+        self._internal_bend_torque_rms = 0.
         if self._single_bend_wave is not None:
             self._apply_single_bend_wave()
             return
@@ -4559,6 +4698,15 @@ class CableGraspEnv:
             self.data.xfrc_applied[self.cable_ids, 5] += two_wave_drive.body_torques_z(
                 self._joint_material_s, float(self.data.time), self._two_wave_phases,
             )
+        if self._converged_cable_motion and self.config.motion_mode == "shape":
+            self._last_ungated_scene_force[:] = 0.
+            self._apply_bend_sector_restoration()
+            return
+        if self._two_wave_phases is not None and not self._internal_bend_torque_rms:
+            torques = two_wave_drive.joint_torques(
+                self._joint_material_s, float(self.data.time), self._two_wave_phases,
+            )
+            self._internal_bend_torque_rms = float(np.sqrt(np.mean(np.square(torques))))
         if self._uses_surface_drive:
             self._apply_surface_velocity_drive()
             return
@@ -4668,19 +4816,45 @@ class CableGraspEnv:
         self._surface_supported[:] = table_support_mask(self._surface_table_gaps, self._surface_supported)
         return self._surface_supported.copy()
 
+    def _cable_world_linear_velocities(self, ids: np.ndarray) -> np.ndarray:
+        # MuJoCo cvel is at the root subtree COM; mjOBJ_BODY uses xipos.
+        spatial = self.data.cvel[ids]
+        origins = self.data.xipos[ids] - self.data.subtree_com[self.model.body_rootid[ids]]
+        return spatial[:, 3:] + np.cross(spatial[:, :3], origins)
+
     def _apply_surface_velocity_drive(self) -> None:
         from .surface_drive import surface_accelerations
         grounded = self._surface_table_support_mask()
+        if self._converged_cable_motion and self.rigid_motion_suspended:
+            grounded[:] = False
         self._last_replay_force_grounded[:] = grounded
         positions = self.data.xpos[self.cable_ids]
         velocities = np.zeros_like(positions)
-        for index in np.flatnonzero(grounded):
-            velocities[index] = self.body_linear_velocity(int(self.cable_ids[index]))
+        if self._converged_cable_motion:
+            velocities[grounded] = self._cable_world_linear_velocities(np.asarray(self.cable_ids)[grounded])
+        else:
+            for index in np.flatnonzero(grounded):
+                velocities[index] = self.body_linear_velocity(int(self.cable_ids[index]))
         target_velocity = np.zeros(2)
         target_rate = target_alpha = 0.
         velocity_gain = self.config.rigid_velocity_gain
         yaw_gain = 9.
-        if self._uses_replay_motion:
+        if self._bounded_walk is not None:
+            target_velocity, target_rate, target_alpha = self._bounded_walk.at_time(float(self.data.time))
+            if np.any(grounded):
+                center = np.average(positions[grounded, :2], axis=0, weights=self.cable_mass[grounded])
+                target_velocity = bounded_random_walk.inward_velocity(
+                    target_velocity, bounded_random_walk.sector_boundaries(center),
+                )
+                table_limits = tuple(bounded_random_walk.table_boundaries(
+                    positions[:, :2], self.table_xy_min + self.cable_radius,
+                    self.table_xy_max - self.cable_radius,
+                ))
+                target_velocity = bounded_random_walk.inward_velocity(target_velocity, table_limits)
+                spin_scale = float(np.clip(min(clearance / margin for clearance, _, margin in table_limits), 0., 1.))
+                target_rate *= spin_scale
+                target_alpha *= spin_scale
+        elif self._uses_replay_motion:
             # Read only current-time derivatives; ignore position and yaw errors.
             self._replay_elapsed = float(self.data.time)*self.config.replay_time_scale
             _, target_velocity, _, yaw, target_rate, target_alpha = self._continuous_replay_targets()
@@ -4690,7 +4864,7 @@ class CableGraspEnv:
                 target_velocity = target_velocity+target_rate*np.array([-offset[1], offset[0]])
             velocity_gain = self.config.replay_velocity_gain
             yaw_gain = self.config.replay_yaw_velocity_gain
-        elif self.data.time >= RIGID_MOTION_START_TIME:
+        elif self.data.time >= self.config.rigid_motion_start_time:
             target_velocity = np.array([0., self._rigid_motion_speed()])
             if np.any(grounded):
                 m = self.cable_mass[grounded]
@@ -5413,7 +5587,7 @@ class CableGraspEnv:
             self._rigid_motion_path_state(current_offset)
         )
 
-        if time_value < RIGID_MOTION_START_TIME:
+        if time_value < self.config.rigid_motion_start_time:
             acceleration_xy = np.zeros(2)
         else:
             path_error = path_point - current_offset
@@ -5437,7 +5611,7 @@ class CableGraspEnv:
         desired_yaw, desired_yaw_rate = self._rigid_motion_rotation_state(
             progress, progress_metric, tangent, current_velocity,
         )
-        if time_value < RIGID_MOTION_START_TIME:
+        if time_value < self.config.rigid_motion_start_time:
             desired_yaw = 0.0
             desired_yaw_rate = 0.0
         _, current_yaw = self._current_rigid_pose()
@@ -5639,6 +5813,8 @@ class CableGraspEnv:
         return translation, rotation
 
     def _rigid_motion_speed(self) -> float:
+        if self._converged_cable_motion:
+            return self.config.rigid_motion_nominal_speed
         return (
             self.config.rigid_motion_nominal_speed
             * (self.config.motion_frequency_scale if self.config.rigid_frequency_scale is None
@@ -5656,13 +5832,13 @@ class CableGraspEnv:
 
         if self.config.motion_profile_version == "rigid_level1_single_pass_v2":
             distance = float(np.clip(
-                current_offset[1], 0.0, RIGID_MOTION_TRAVEL,
+                current_offset[1], 0.0, self._l1_travel(),
             ))
             return (
                 np.array([0.0, distance]),
                 np.array([0.0, 1.0]),
-                distance / RIGID_MOTION_TRAVEL,
-                RIGID_MOTION_TRAVEL,
+                distance / self._l1_travel(),
+                self._l1_travel(),
             )
 
         x_sign = 1.0 if math.cos(self.phase_offset) >= 0.0 else -1.0
@@ -5718,12 +5894,12 @@ class CableGraspEnv:
     def _rigid_motion_target(self, time_value: float) -> np.ndarray:
         """返回同起终点、无折返的L1直线或L2三次曲线质心位移。"""
 
-        elapsed = max(0.0, float(time_value) - RIGID_MOTION_START_TIME)
+        elapsed = max(0.0, float(time_value) - self.config.rigid_motion_start_time)
         speed = self._rigid_motion_speed()
         x_sign = 1.0 if math.cos(self.phase_offset) >= 0.0 else -1.0
 
         if self.config.motion_profile_version == "rigid_level1_single_pass_v2":
-            progress = min(speed * elapsed, RIGID_MOTION_TRAVEL)
+            progress = min(speed * elapsed, self._l1_travel())
             return np.array([0.0, progress])
 
         duration = RIGID_MOTION_L2_ARC_LENGTH / speed
@@ -5734,7 +5910,7 @@ class CableGraspEnv:
     def _rigid_motion_rotation_target(self, time_value: float) -> float:
         """Return the nominal scheduled yaw for diagnostics only."""
 
-        elapsed = max(0.0, float(time_value) - RIGID_MOTION_START_TIME)
+        elapsed = max(0.0, float(time_value) - self.config.rigid_motion_start_time)
         progress = float(np.clip(elapsed / self._rigid_motion_duration(), 0.0, 1.0))
         return self._rigid_motion_rotation_from_progress(progress)
 
@@ -5743,7 +5919,7 @@ class CableGraspEnv:
             return self._replay_valid_steps * self._replay_dt / self.config.replay_time_scale
         speed = self._rigid_motion_speed()
         path_length = (
-            RIGID_MOTION_TRAVEL
+            self._l1_travel()
             if self.config.motion_profile_version == "rigid_level1_single_pass_v2"
             else RIGID_MOTION_L2_ARC_LENGTH
         )
@@ -5760,7 +5936,7 @@ class CableGraspEnv:
         return bool(
             self.config.motion_profile_version in RIGID_MOTION_PROFILES
             and self.data.time
-            >= RIGID_MOTION_START_TIME + self._rigid_motion_duration()
+            >= self.config.rigid_motion_start_time + self._rigid_motion_duration()
         )
 
     @property
@@ -5823,7 +5999,7 @@ class CableGraspEnv:
             target_yaw, target_yaw_rate = self._rigid_motion_rotation_state(
                 progress, progress_metric, tangent, com_velocity,
             )
-            if time_value < RIGID_MOTION_START_TIME:
+            if time_value < self.config.rigid_motion_start_time:
                 target_yaw = 0.0
                 target_yaw_rate = 0.0
         target_relative = reference_relative @ self._planar_rotation(target_yaw)

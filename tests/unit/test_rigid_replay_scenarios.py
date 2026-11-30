@@ -3,16 +3,17 @@ from dataclasses import replace
 
 from panda_cable_grasp.env.environment import EnvConfig
 from panda_cable_grasp.scenarios import get_scenario, list_scenarios
-from panda_cable_grasp.scenarios.registry import SCENARIO_FAMILIES
+from panda_cable_grasp.scenarios.registry import BOUNDED_OU_PROFILE, SCENARIO_FAMILIES
 
 
 class ReplayScenarioRegistryTests(unittest.TestCase):
-    def test_random_whole_motion_uses_unwelded_surface_replay(self):
+    def test_random_whole_motion_uses_ou_and_legacy_replay_retains_its_weld(self):
         scenario = get_scenario("cable_random_motion_v1")
         config = EnvConfig(**scenario.to_env_overrides())
         self.assertEqual(config.rigid_drive_version, "surface_velocity_v1")
-        self.assertEqual(config.replay_controller_version, "continuous_ff_v2")
-        self.assertFalse(config.replay_weld_shape)
+        self.assertEqual(config.motion_profile_version, BOUNDED_OU_PROFILE)
+        self.assertIsNone(config.replay_bank)
+        self.assertEqual(config.initial_shape_bank, get_scenario("cable_static_v1").initial_shape_bank)
         legacy = get_scenario("dev_rigid_replay_midshape_v1_x075_v1")
         self.assertTrue(EnvConfig(**legacy.to_env_overrides()).replay_weld_shape)
 

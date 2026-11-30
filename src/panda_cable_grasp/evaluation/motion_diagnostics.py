@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,9 @@ from ..env.environment import (
     resolve_menagerie_panda_dir,
 )
 from ..scenarios.registry import (
+    ACTIVE_SCENARIO_FAMILIES,
+    CABLE_MOTION_EPISODE_SECONDS,
+    INTERNAL_BEND_REGULARITIES,
     SCENARIO_SUITE_NAMES,
     ScenarioConfig,
     get_scenario,
@@ -40,6 +46,9 @@ from ..scenarios.registry import (
 )
 from ..paths import PROJECT_ROOT, output_path
 from .defaults import DEFAULT_EVALUATION_SEED
+from .recording import create_unique_run_dir
+from ..env.control_pipeline import CONTROL_PIPELINES, DEFAULT_CONTROL_PIPELINE, apply_env_pipeline
+from ..env.sector_placement import STATIC_SECTOR
 
 
 ROOT = PROJECT_ROOT
@@ -111,85 +120,107 @@ def _kinematics(
     return current_com, angle, shape_rms
 
 
+def _rms(values) -> float:
+    return float(np.sqrt(np.mean(np.square(values)))) if len(values) else 0.
+
+
+def _autocorrelation_time(values: np.ndarray, time: np.ndarray) -> float | None:
+    """First 1/e crossing of the mean-centered vector autocorrelation."""
+    if len(values) < 4:
+        return None
+    centered = (values - values.mean(axis=0)).reshape(len(values), -1)
+    energy = float(np.mean(np.sum(centered**2, axis=1)))
+    if energy < 1e-12:
+        return None
+    threshold = math.exp(-1.)
+    previous = 1.
+    dt = float(np.median(np.diff(time)))
+    for lag in range(1, len(values) // 2 + 1):
+        correlation = float(np.mean(np.sum(centered[:-lag] * centered[lag:], axis=1)) / energy)
+        if correlation <= threshold:
+            return dt * (lag - 1 + (previous - threshold) / (previous - correlation))
+        previous = correlation
+    return None
+
+
 @dataclass
 class MotionTracker:
     reference: np.ndarray
     mass: np.ndarray
+    table_min: np.ndarray | None = None
+    table_max: np.ndarray | None = None
+    table_top_z: float = 0.
 
     def __post_init__(self) -> None:
         self.reference = np.asarray(self.reference, dtype=float).copy()
         self.mass = np.asarray(self.mass, dtype=float).copy()
-        self.reference_com = np.average(
-            self.reference[:, :2], axis=0, weights=self.mass
-        )
-        self.previous_com = self.reference_com.copy()
-        self.previous_time = 0.0
-        self.com_displacements: list[float] = []
-        self.com_speeds: list[float] = []
-        self.rotation_angles: list[float] = []
-        self.shape_residuals: list[float] = []
-        self.shape_force_rms: list[float] = []
-        self.translation_force_rms: list[float] = []
-        self.rotation_force_rms: list[float] = []
-        self.rigid_shape_hold_force_rms: list[float] = []
-        self.com_path_length = 0.0
+        self.times = [0.]
+        self.positions = [self.reference]
+        self.forces = [(0., 0., 0., 0., 0.)]
 
     def record(self, time: float, positions: np.ndarray, info: dict[str, Any]) -> None:
-        com, angle, shape_rms = _kinematics(
-            self.reference, np.asarray(positions), self.mass
-        )
-        dt = float(time) - self.previous_time
-        step_distance = float(np.linalg.norm(com - self.previous_com))
-        self.com_path_length += step_distance
-        self.com_displacements.append(float(np.linalg.norm(com - self.reference_com)))
-        if dt > 0.0:
-            self.com_speeds.append(step_distance / dt)
-        self.rotation_angles.append(abs(angle))
-        self.shape_residuals.append(shape_rms)
-        self.shape_force_rms.append(float(info["shape_acceleration_rms"]))
-        self.translation_force_rms.append(
-            float(info["rigid_translation_acceleration_rms"])
-        )
-        self.rotation_force_rms.append(float(info["rigid_rotation_acceleration_rms"]))
-        self.rigid_shape_hold_force_rms.append(
-            float(info.get("rigid_shape_hold_acceleration_rms", 0.0))
-        )
-        self.previous_com = com
-        self.previous_time = float(time)
+        self.times.append(float(time))
+        self.positions.append(np.asarray(positions).copy())
+        self.forces.append(tuple(float(info.get(key, 0.)) for key in (
+            "shape_acceleration_rms", "rigid_translation_acceleration_rms",
+            "rigid_rotation_acceleration_rms", "rigid_shape_hold_acceleration_rms",
+            "internal_bend_torque_rms_nm",
+        )))
 
-    @staticmethod
-    def _mean(values: list[float]) -> float:
-        return float(np.mean(values)) if values else 0.0
-
-    @staticmethod
-    def _rms(values: list[float]) -> float:
-        return float(np.sqrt(np.mean(np.square(values)))) if values else 0.0
-
-    @staticmethod
-    def _max(values: list[float]) -> float:
-        return float(np.max(values)) if values else 0.0
-
-    def summary(self) -> dict[str, float | int]:
+    def summary(self, start_seconds: float = 0.) -> dict[str, Any]:
+        times = np.asarray(self.times)
+        positions = np.asarray(self.positions)
+        conformation = [_kinematics(self.reference, step, self.mass) for step in positions]
+        com = np.asarray([row[0] for row in conformation])
+        yaw = np.unwrap([row[1] for row in conformation])
+        residuals = np.asarray([row[2] for row in conformation])
+        mask = (times >= start_seconds - 1e-9) & (times > 0.)
+        dt = np.diff(times)
+        node_velocity = np.diff(positions, axis=0) / dt[:, None, None]
+        node_speed = np.linalg.norm(node_velocity, axis=-1)
+        node_accel = np.diff(node_velocity, axis=0) / ((dt[1:] + dt[:-1]) / 2)[:, None, None]
+        yaw_rate = np.diff(yaw) / dt
+        com_steps = np.linalg.norm(np.diff(com, axis=0), axis=1)
+        coverage = STATIC_SECTOR.contains_xy(positions[..., :2]).mean(axis=1)
+        duration = np.maximum(0., times[1:] - np.maximum(times[:-1], start_seconds))
+        # Trapezoid rule on the measured binary reachability mask.
+        reachable = (coverage >= .2).astype(float)
+        dwell = float(duration @ ((reachable[:-1] + reachable[1:]) / 2))
+        table_exit = False
+        if self.table_min is not None:
+            table_exit = bool(np.any(positions[..., :2] < self.table_min)
+                              or np.any(positions[..., :2] > self.table_max)
+                              or np.any(positions[..., 2] < self.table_top_z - .01))
+        def peak(values):
+            return float(np.max(values)) if len(values) else 0.
+        force_metrics = dict(zip((
+            "shape_acceleration_rms_m_s2", "rigid_translation_acceleration_rms_m_s2",
+            "rigid_rotation_acceleration_rms_m_s2", "rigid_shape_hold_acceleration_rms_m_s2",
+            "internal_bend_torque_rms_nm",
+        ), (_rms(values[mask]) for values in np.asarray(self.forces).T), strict=True))
+        middle = node_speed.shape[1] // 4
         return {
-            "samples": len(self.com_displacements),
-            "com_path_length_m": self.com_path_length,
-            "com_displacement_rms_m": self._rms(self.com_displacements),
-            "com_displacement_max_m": self._max(self.com_displacements),
-            "com_speed_rms_m_s": self._rms(self.com_speeds),
-            "rigid_rotation_rms_rad": self._rms(self.rotation_angles),
-            "rigid_rotation_max_rad": self._max(self.rotation_angles),
-            "shape_change_rms_m": self._rms(self.shape_residuals),
-            "shape_change_max_m": self._max(self.shape_residuals),
-            "shape_acceleration_rms_m_s2": self._rms(self.shape_force_rms),
-            "rigid_translation_acceleration_rms_m_s2": self._rms(
-                self.translation_force_rms
-            ),
-            "rigid_rotation_acceleration_rms_m_s2": self._rms(
-                self.rotation_force_rms
-            ),
-            "rigid_shape_hold_acceleration_rms_m_s2": self._rms(
-                self.rigid_shape_hold_force_rms
-            ),
+            "samples": int(mask.sum()),
+            "com_path_length_m": float(com_steps[mask[1:]].sum()),
+            "com_displacement_rms_m": _rms(np.linalg.norm(com[mask] - com[0], axis=1)),
+            "com_displacement_max_m": peak(np.linalg.norm(com[mask] - com[0], axis=1)),
+            "com_speed_rms_m_s": _rms((com_steps / dt)[mask[1:]]),
+            "node_speed_rms_m_s": _rms(node_speed[mask[1:]]),
+            "node_speed_p90_m_s": float(np.quantile(node_speed[mask[1:]], .90)) if np.any(mask) else 0.,
+            "mid50_node_speed_rms_m_s": _rms(node_speed[mask[1:], middle:node_speed.shape[1]-middle]),
+            "node_accel_rms_m_s2": _rms(np.linalg.norm(node_accel[mask[2:]], axis=-1)),
+            "vel_autocorr_time_s": _autocorrelation_time(node_velocity[mask[1:]], times[mask]),
+            "yaw_rate_rms_rad_s": _rms(yaw_rate[mask[1:]]),
+            "yaw_autocorr_time_s": _autocorrelation_time(yaw_rate[mask[1:]], times[mask]),
+            "rigid_rotation_rms_rad": _rms(yaw[mask]),
+            "rigid_rotation_max_rad": peak(np.abs(yaw[mask])),
+            "shape_change_rms_m": _rms(residuals[mask]),
+            "shape_change_max_m": peak(residuals[mask]),
+            "sector_dwell_time_s": dwell,
+            "sector_coverage_mean": float(coverage[mask].mean()) if np.any(mask) else 0.,
+            "sector_coverage_min": float(coverage[mask].min()) if np.any(mask) else 0.,
+            "table_exit_rate": float(table_exit),
+            **force_metrics,
         }
 
 
@@ -199,42 +230,124 @@ def diagnose_scenario(
     seed: int,
     seconds: float,
     sample_hz: float,
-    robot: str = "panda",
+    robot: str | None = None,
+    replay_bank_dir: Path | None = None,
+    control_pipeline: str | None = None,
+    trajectory_root: Path | None = None,
 ) -> dict[str, Any]:
-    env = CableGraspEnv(env_config_for_scenario(
-        scenario,
-        seed=seed,
-        episode_seconds=seconds,
-        robot=robot,
-    ))
+    scenario = scenario.sample_for_episode(seed)
+    converged = scenario.cable_motion_version is not None
+    robot = robot or ("nero" if converged else "panda")
+    pipeline = control_pipeline or (DEFAULT_CONTROL_PIPELINE if converged else None)
+    if converged and pipeline == "legacy":
+        raise ValueError(f"{scenario.name} requires an enhanced control pipeline")
+    config = env_config_for_scenario(scenario, seed=seed, episode_seconds=seconds, robot=robot)
+    config.replay_bank_dir = str(replay_bank_dir) if replay_bank_dir else None
+    if converged:
+        config.replay_seed_fallback = "error"
+    if pipeline is not None:
+        apply_env_pipeline(config, pipeline)
+        config.__post_init__()
+    env = CableGraspEnv(config)
+    state_spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
+    states, state_times, cable_positions, drive_rms, applied_actions = [], [], [], [], []
+    def capture(observation, info):
+        state = np.empty(mujoco.mj_stateSize(env.model, state_spec))
+        mujoco.mj_getState(env.model, env.data, state, state_spec)
+        states.append(state)
+        state_times.append(float(observation["time"]))
+        cable_positions.append(observation["cable_positions"].copy())
+        drive_rms.append([info[key] for key in (
+            "shape_acceleration_rms", "rigid_translation_acceleration_rms",
+            "rigid_rotation_acceleration_rms", "internal_bend_torque_rms_nm",
+        )])
+
     try:
         observation, initial_info = env.reset(seed=seed)
-        tracker = MotionTracker(observation["cable_positions"], env.cable_mass)
+        table_top = float(env.data.geom_xpos[env.table_geom_id, 2] + env.model.geom_size[env.table_geom_id, 2])
+        tracker = MotionTracker(observation["cable_positions"], env.cable_mass,
+                                env.table_xy_min + env.cable_radius, env.table_xy_max - env.cable_radius, table_top)
+        if trajectory_root is not None:
+            episode_dir = trajectory_root / scenario.name / str(seed)
+            episode_dir.mkdir(parents=True, exist_ok=False)
+            capture(observation, initial_info)
         control_hz = 1.0 / (env.model.opt.timestep * env.config.frame_skip)
         sample_every = max(1, int(round(control_hz / sample_hz)))
         steps = int(math.ceil(seconds * control_hz))
+        unlock = float(config.arm_motion_start_delay)
+        unlock_speed = unlock_com = None
+        info = initial_info
         for step in range(steps):
             observation, _, _, truncated, info = env.step(env.ready_ctrl)
-            if step % sample_every == 0 or truncated:
-                tracker.record(
-                    float(observation["time"]), observation["cable_positions"], info
-                )
+            time = float(observation["time"])
+            if (step + 1) % sample_every == 0 or truncated or step + 1 == steps:
+                tracker.record(time, observation["cable_positions"], info)
+            if unlock_speed is None and time >= unlock - 1e-9:
+                velocities = np.asarray([env.body_linear_velocity(body)[:2] for body in env.cable_ids])
+                unlock_speed = float(np.linalg.norm(np.average(velocities, axis=0, weights=env.cable_mass)))
+                unlock_com = np.average(observation["cable_positions"][:, :2], axis=0, weights=env.cable_mass).tolist()
+            if trajectory_root is not None:
+                capture(observation, info)
+                applied_actions.append(env.data.ctrl.copy())
             if truncated:
                 break
-        return {
-            "scenario_name": scenario.name,
-            "scenario_id": scenario.scenario_id,
-            "split": scenario.split.value,
-            "motion_type": scenario.motion_type.value,
-            "regularity": scenario.regularity.value,
+        row = {
+            "scenario_name": scenario.name, "scenario_id": scenario.scenario_id,
+            "scenario_hash": scenario.scenario_hash, "split": scenario.split.value,
+            "motion_type": scenario.motion_type.value, "regularity": scenario.regularity.value,
+            "cable_motion_version": scenario.cable_motion_version,
             "amplitude_level": scenario.amplitude_level.value,
             "frequency_level": scenario.frequency_level.value,
-            "seed": seed,
-            "motion_profile_hash": initial_info["motion_profile_hash"],
-            **tracker.summary(),
+            "seed": seed, "motion_profile_hash": initial_info["motion_profile_hash"],
+            "elapsed_seconds": float(env.data.time), "termination_reason": info["termination_reason"],
+            "unlock_com_speed_m_s": unlock_speed, "unlock_com_xy_m": unlock_com,
+            "nominal_l1_speed_m_s": config.rigid_motion_nominal_speed if env._uses_l12_motion else None,
+            "robot_base_xyzm": env.data.xpos[env.model.body(env.robot_spec.base_body_name).id].tolist(),
+            **tracker.summary(unlock if converged else 0.),
+            **{f"full_{key}": value for key, value in tracker.summary().items()},
         }
+        if trajectory_root is not None:
+            model_key = hashlib.sha256(json.dumps({
+                "robot": robot, "pipeline": pipeline,
+                "scenario": None if converged else scenario.name,
+                "discretization": config.cable_discretization,
+                "table_half_size": config.table_half_size,
+                "physical_scales": [getattr(config, f"cable_{key}_scale")
+                                    for key in ("length", "density", "stiffness", "damping", "friction")],
+            }, sort_keys=True).encode()).hexdigest()
+            model_dir = trajectory_root / "models"
+            model_dir.mkdir(exist_ok=True)
+            model_path = model_dir / f"{model_key}.mjb"
+            if not model_path.exists():
+                temporary = model_dir / f".{model_key}.{os.getpid()}.tmp"
+                try:
+                    mujoco.mj_saveModel(env.model, str(temporary), None)
+                    os.replace(temporary, model_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            trajectory_path = episode_dir / "trajectory.npz"
+            np.savez_compressed(
+                trajectory_path, state_spec=np.int64(int(state_spec)), states=np.asarray(states),
+                state_times=np.asarray(state_times), cable_positions=np.asarray(cable_positions),
+                applied_actions=np.asarray(applied_actions), requested_action=env.ready_ctrl,
+                drive_rms=np.asarray(drive_rms), drive_rms_fields=np.asarray([
+                    "shape_acceleration_rms", "rigid_translation_acceleration_rms",
+                    "rigid_rotation_acceleration_rms", "internal_bend_torque_rms_nm",
+                ]),
+            )
+            row["trajectory"] = str(trajectory_path.relative_to(trajectory_root))
+            row["compiled_model"] = str(model_path.relative_to(trajectory_root))
+            metadata = {
+                **row, "scenario_config": scenario.asdict(),
+                "control_pipeline_config": env.control_pipeline_configuration(),
+                "robot": robot, "robot_execution_layout": env.robot_execution_layout(),
+                "initial_target_body_id": int(initial_info["target_body_id"]),
+                "model_state_format": "mujoco_mjSTATE_FULLPHYSICS",
+            }
+            (episode_dir / "episode.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        return row
     finally:
-        del env
+        env.close()
 
 
 def validate_force_decomposition(rows: list[dict[str, Any]]) -> list[str]:
@@ -244,7 +357,8 @@ def validate_force_decomposition(rows: list[dict[str, Any]]) -> list[str]:
     tolerance = 1e-10
     for row in rows:
         motion_type = str(row["motion_type"])
-        shape = float(row["shape_acceleration_rms_m_s2"])
+        shape = float(row["internal_bend_torque_rms_nm"] if row.get("regularity") in INTERNAL_BEND_REGULARITIES
+                      else row["shape_acceleration_rms_m_s2"])
         rigid = math.hypot(
             float(row["rigid_translation_acceleration_rms_m_s2"]),
             float(row["rigid_rotation_acceleration_rms_m_s2"]),
@@ -272,7 +386,8 @@ def validate_core_motion_semantics(rows: list[dict[str, Any]]) -> list[str]:
         rotation_max = float(row["rigid_rotation_max_rad"])
         shape_rms = float(row["shape_change_rms_m"])
         motion_type = str(row["motion_type"])
-        if name == "id_static":
+        converged = row.get("cable_motion_version") is not None
+        if motion_type == "static":
             if com_max >= 0.002 or rotation_max >= 0.02 or shape_rms >= 0.002:
                 errors.append(f"{name}: actual motion exceeds static tolerance")
         elif motion_type == "shape":
@@ -281,14 +396,14 @@ def validate_core_motion_semantics(rows: list[dict[str, Any]]) -> list[str]:
         elif motion_type == "rigid":
             if float(row["com_speed_rms_m_s"]) < 0.10:
                 errors.append(f"{name}: L1/L2 translation is still too slow")
-            if rotation_max < 0.25:
+            if not converged and rotation_max < 0.25:
                 errors.append(f"{name}: commanded L1/L2 rotation is too small")
             if shape_rms >= 0.002:
                 errors.append(f"{name}: fixed-shape rigid motion deforms too much")
         elif motion_type == "combined":
             if float(row["com_speed_rms_m_s"]) < 0.10:
                 errors.append(f"{name}: combined L1/L2 translation is too slow")
-            if rotation_max < 0.25:
+            if not converged and rotation_max < 0.25:
                 errors.append(f"{name}: combined L1/L2 rotation is too small")
             if shape_rms < 0.02:
                 errors.append(f"{name}: combined L1/L2 lacks actual shape change")
@@ -312,15 +427,20 @@ def parse_args() -> argparse.Namespace:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--suite", choices=SCENARIO_SUITE_NAMES, default="core")
     selection.add_argument("--scenarios", nargs="+")
-    parser.add_argument("--seed", type=int, default=DEFAULT_EVALUATION_SEED)
+    selection.add_argument("--scene-family", choices=tuple(ACTIVE_SCENARIO_FAMILIES))
+    parser.add_argument("--replay-bank-dir", type=Path)
+    parser.add_argument("--control-pipeline", choices=CONTROL_PIPELINES)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--trajectory-root", type=Path, help="optional separate root for original episodes")
+    parser.add_argument("--seed", type=int)
     parser.add_argument(
         "--seeds", type=int, default=1,
         help="number of consecutive seeds evaluated for every scenario",
     )
-    parser.add_argument("--seconds", type=float, default=4.0)
-    parser.add_argument("--sample-hz", type=float, default=10.0)
+    parser.add_argument("--seconds", type=float)
+    parser.add_argument("--sample-hz", type=float)
     parser.add_argument(
-        "--robot", choices=tuple(sorted(ROBOT_SPECS)), default="panda",
+        "--robot", choices=tuple(sorted(ROBOT_SPECS)),
         help="robot model used by the MuJoCo environment",
     )
     parser.add_argument(
@@ -329,37 +449,70 @@ def parse_args() -> argparse.Namespace:
         default=DIAGNOSTIC_OUTPUT_ROOT / "runs",
     )
     args = parser.parse_args()
-    if args.seconds <= 0.0 or args.sample_hz <= 0.0 or args.seeds < 1:
-        parser.error("--seconds, --sample-hz and --seeds must be positive")
+    names = args.scenarios or (ACTIVE_SCENARIO_FAMILIES[args.scene_family] if args.scene_family else None)
+    args.selected_scenarios = tuple(get_scenario(name) for name in names) if names else list_suite_scenarios(args.suite)
+    converged = any(scenario.cable_motion_version for scenario in args.selected_scenarios)
+    if args.robot is None:
+        args.robot = "nero" if converged else "panda"
+    if args.control_pipeline is None and converged:
+        args.control_pipeline = DEFAULT_CONTROL_PIPELINE
+    if args.seconds is None:
+        args.seconds = CABLE_MOTION_EPISODE_SECONDS if converged else 4.
+    if args.sample_hz is None:
+        args.sample_hz = 50. if converged else 10.
+    if args.seed is None:
+        args.seed = 20260804 if converged else DEFAULT_EVALUATION_SEED
+    if args.seconds <= 0.0 or args.sample_hz <= 0.0 or min(args.seeds, args.workers) < 1:
+        parser.error("--seconds, --sample-hz, --seeds and --workers must be positive")
     return args
+
+
+def _diagnostic_job(job, **kwargs):
+    scenario, seed = job
+    return diagnose_scenario(scenario, seed=seed, **kwargs)
 
 
 def main() -> None:
     args = parse_args()
-    scenarios = (
-        tuple(get_scenario(name) for name in args.scenarios)
-        if args.scenarios
-        else list_suite_scenarios(args.suite)
-    )
+    scenarios = args.selected_scenarios
     seeds = [args.seed + index for index in range(args.seeds)]
-    rows = [
-        diagnose_scenario(
-            scenario, seed=seed, seconds=args.seconds, sample_hz=args.sample_hz,
-            robot=args.robot,
-        )
-        for scenario in scenarios
-        for seed in seeds
-    ]
+    output = create_unique_run_dir(args.output)
+    trajectory_root = None
+    if args.seeds * len(scenarios) < 500 or args.trajectory_root is not None:
+        trajectory_root = (args.trajectory_root / output.name if args.trajectory_root else output / "trajectories")
+        trajectory_root.mkdir(parents=True)
+    worker = partial(_diagnostic_job, seconds=args.seconds, sample_hz=args.sample_hz, robot=args.robot,
+                     replay_bank_dir=args.replay_bank_dir, control_pipeline=args.control_pipeline,
+                     trajectory_root=trajectory_root)
+    jobs = [(scenario, seed) for scenario in scenarios for seed in seeds]
+    print(f"motion_diagnostics_output={output.resolve()}", flush=True)
+    def collect(results):
+        rows = []
+        for row in results:
+            rows.append(row)
+            if len(rows) % 10 == 0 or len(rows) == len(jobs):
+                print(f"completed_episodes={len(rows)}/{len(jobs)}", flush=True)
+        return rows
+
+    if args.workers > 1:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            rows = collect(pool.map(worker, jobs))
+    else:
+        rows = collect(map(worker, jobs))
     force_errors = validate_force_decomposition(rows)
     motion_errors = validate_core_motion_semantics(rows)
-    run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
-    output = args.output / run_name
-    output.mkdir(parents=True)
     _write_csv(output / "motion_metrics.csv", rows)
     report = {
         "schema_version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "suite": args.suite if not args.scenarios else None,
+        "suite": args.suite if not (args.scenarios or args.scene_family) else None,
+        "scene_family": args.scene_family,
+        "control_pipeline": args.control_pipeline,
+        "trajectory_root": str(trajectory_root.resolve()) if trajectory_root else None,
+        "replay_bank_dir": str((args.replay_bank_dir or output_path("motion_banks")).resolve()),
+        "banks": {name: _sha256((args.replay_bank_dir or output_path("motion_banks")) / f"{name}.npz")
+                  for scene in scenarios for name in (scene.initial_shape_bank, scene.replay_bank)
+                  if name is not None},
         "scenario_names": [scenario.name for scenario in scenarios],
         "scenario_configs": [scenario.asdict() for scenario in scenarios],
         "seed": args.seed,
@@ -390,6 +543,8 @@ def main() -> None:
                 "motion_diagnostics": Path(__file__),
                 "base_environment": ROOT / "src" / "panda_cable_grasp" / "env" / "environment.py",
                 "scenario_registry": ROOT / "src" / "panda_cable_grasp" / "scenarios" / "registry.py",
+                "bounded_walk": ROOT / "src" / "panda_cable_grasp" / "env" / "bounded_random_walk.py",
+                "wave_drive": ROOT / "src" / "panda_cable_grasp" / "env" / "two_wave_drive.py",
             }.items()
         },
         "mujoco": mujoco.__version__,
@@ -399,7 +554,7 @@ def main() -> None:
     (output / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    print(f"{len(rows)} episodes, {len(force_errors)} force errors, {len(motion_errors)} motion errors", flush=True)
     print(f"motion_diagnostics_output={output.resolve()}", flush=True)
     if force_errors or motion_errors:
         raise SystemExit(1)
