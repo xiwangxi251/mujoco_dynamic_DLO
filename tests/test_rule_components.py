@@ -97,3 +97,40 @@ def test_gate_prioritizes_passing_rule_on_deadline():
     gate.observe(1.88, line())
     gate.observe(2., line())
     assert gate.evaluate(2., 10, True)[0] == 'rule'
+
+
+@pytest.mark.parametrize('dt', [.02, .04])
+def test_executor_close_and_lift_use_time_not_frame_count(dt):
+    xyz = line()
+    data = SimpleNamespace(xpos=xyz, geom_xpos=np.zeros((1, 3)),
+                           xmat=np.tile(np.eye(3).ravel(), (20, 1)))
+    model = SimpleNamespace(opt=SimpleNamespace(timestep=.002), geom_size=np.zeros((1, 3)))
+    held = [False]
+    base = SimpleNamespace(config=SimpleNamespace(frame_skip=round(dt/.002)),
+        table_geom_id=0, finger_aperture=.005, cable_ids=np.arange(20), hand_id=0,
+        gripper_closing_axis_local=np.array([0., 1., 0.]),
+        body_linear_velocity=lambda _: np.zeros(3),
+        confirmed_grasp_body_ids=lambda: (10,) if held[0] else ())
+    env = SimpleNamespace(base_env=base, data=data, model=model,
+        _grasp_center_position=lambda: np.array([.5, 0., .11]),
+        rl_config=SimpleNamespace(translation_delta_scale=.036, yaw_delta_scale=.16))
+    executor = GraspExecutor(env)
+    executor.set_phase('CLOSE')
+    for _ in range(round(.08/dt)-1):
+        executor.action(10)
+        assert executor.phase == 'CLOSE'
+    executor.action(10)
+    assert executor.phase == 'RECOVER'
+    executor.set_phase('CLOSE')
+    held[0] = True
+    for _ in range(int((.1 + 1e-9)/dt)):
+        executor.action(10)
+        assert executor.phase == 'CLOSE'
+    executor.action(10)
+    assert executor.phase == 'LIFT'
+    held[0] = False
+    for _ in range(round(.16/dt)-1):
+        executor.action(10)
+        assert executor.phase == 'LIFT'
+    executor.action(10)
+    assert executor.phase == 'RECOVER'
