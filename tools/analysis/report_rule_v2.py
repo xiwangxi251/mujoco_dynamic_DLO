@@ -15,6 +15,14 @@ OOD = ('ood_s4_length_low', 'ood_s4_length_high', 'ood_s4_stiffness_low',
        'ood_s4_stiffness_high', 'ood_s4_speed_low', 'ood_s4_speed_high')
 NAMES = dict(zip(CORE + OOD, ('复杂静态', '复杂形状整体运动 L1', '随机整体运动',
     '周期形变', '双波形变', '形变＋整体运动', '长度低', '长度高', '刚度低', '刚度高', '速度低', '速度高')))
+FAILURES = {
+    'never_bilateral_candidate': '未形成双侧夹持候选',
+    'bilateral_not_confirmed': '双侧接触未确认',
+    'active_open_after_confirmed_grasp': '确认后主动张爪',
+    'physical_slip_after_confirmed_grasp': '确认后物理滑脱',
+    'open_during_contact_loss_after_confirmed_grasp': '确认后接触丢失期间张爪',
+    'confirmed_grasp_but_no_task_success': '已确认夹持但未达任务成功',
+}
 
 
 def count_close_attempts(gripper_actions):
@@ -114,7 +122,7 @@ def main():
     for scene in CORE + OOD:
         key = ('nero', 'geom_timing', scene); c = groups[key]
         t = f"{c['time']:.3f}（n={c['time_n']}）" if c['time'] is not None else '—'
-        failures = '、'.join(f'{name}: {n}' for name, n in sorted(c['failures'].items())) or '无'
+        failures = '、'.join(f'{FAILURES.get(name, name)}: {n}' for name, n in sorted(c['failures'].items())) or '无'
         lines.append(f"| {NAMES[scene]}（`{scene}`） | {rate(key,'success')} | {rate(key,'one')} | {t} | {failures} |")
     lines += ['', '## NERO：核心场景三档消融', '', '| 场景 | 中点＋立即抓 SR / OSSR | 几何＋立即抓 SR / OSSR | 几何＋时机 SR / OSSR |', '|---|---|---|---|']
     for scene in CORE:
