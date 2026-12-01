@@ -16,10 +16,15 @@ import shutil
 import mujoco
 import numpy as np
 
-from report_rule_v2 import CORE, NAMES, count_close_attempts
+from report_rule_v2 import CORE, OOD, NAMES, count_close_attempts
 
 MODES = ('mid_immediate', 'geom_immediate', 'geom_timing')
 LABELS = {'mid_immediate': '中点＋立即抓', 'geom_immediate': '几何＋立即抓', 'geom_timing': '几何＋时机'}
+OOD_PAIRS = (
+    ('ood_s4_length', 'S4 OOD · 长度（低 vs 高）', 'ood_s4_length_low', '长度低（0.55–0.85×）', 'ood_s4_length_high', '长度高（1.15–1.50×）'),
+    ('ood_s4_stiffness', 'S4 OOD · 刚度（低 vs 高）', 'ood_s4_stiffness_low', '刚度低', 'ood_s4_stiffness_high', '刚度高'),
+    ('ood_s4_speed', 'S4 OOD · 速度（低 vs 高）', 'ood_s4_speed_low', '速度低（0.70×）', 'ood_s4_speed_high', '速度高（1.35×）'),
+)
 WIDTH, HEIGHT = 1280, 960
 
 
@@ -70,31 +75,39 @@ def workspace(data, model, camera, fovy, definition):
             'camera_name': 'dynamicvla_opst_camera'}
 
 
-def pick_seeds(rows):
+def pick_seeds(rows, keys=None):
+    arm_keys = tuple(keys or rows.keys())
+    first_key, last_key = arm_keys[0], arm_keys[-1]
     selected = []
     tests = [lambda v: all(v), lambda v: not any(v),
-             lambda v: not v[0] and v[2], lambda v: v[0] and not v[2],
+             lambda v: not v[0] and v[-1], lambda v: v[0] and not v[-1],
              lambda v: any(v), lambda v: not all(v)]
+    common_seeds = sorted(set.intersection(*(set(rows[k]) for k in arm_keys)))
     for test in tests:
-        for seed in sorted(rows[MODES[0]]):
-            flags = [rows[m][seed]['task_success'] == 'True' for m in MODES]
+        for seed in common_seeds:
+            flags = [rows[k][seed]['task_success'] == 'True' for k in arm_keys]
             if seed not in selected and test(flags):
                 selected.append(seed)
                 break
         if len(selected) == 4:
             break
-    if not selected:
-        raise ValueError('no representative episodes')
+    for seed in common_seeds:
+        if len(selected) == 4:
+            break
+        if seed not in selected:
+            selected.append(seed)
+    if len(selected) != 4:
+        raise ValueError(f'fewer than four paired episodes for {first_key}/{last_key}')
     return sorted(selected)
 
 
-def read_cell(root, mode, scene):
-    matches = list(root.glob(f'*_nero_{mode}_{scene}/run_*/episodes.csv'))
+def read_cell(root, mode, scene, robot='nero', expected_count=50):
+    matches = list(root.glob(f'*_{robot}_{mode}_{scene}/run_*/episodes.csv'))
     if len(matches) != 1:
-        raise ValueError(f'missing completed cell: {mode}/{scene}')
+        raise ValueError(f'missing completed cell: {robot}/{mode}/{scene}')
     file = matches[0]
     rows = list(csv.DictReader(file.open(encoding='utf-8', newline='')))
-    if len(rows) != 50 or sorted(int(r['actual_episode_seed']) for r in rows) != list(range(20260804, 20260854)):
+    if len(rows) != expected_count or sorted(int(r['actual_episode_seed']) for r in rows) != list(range(20260804, 20260804 + expected_count)):
         raise ValueError(f'wrong seed population: {file}')
     for row in rows:
         with np.load(file.parent / row['trajectory'], allow_pickle=False) as recorded:
@@ -166,7 +179,7 @@ def convert(row, mode, out, definition):
             reward_cumsum_diff=abs(total-float(row['episode_return'])),
             step_rewards=rewards.tolist(), cumulative_rewards=np.cumsum(rewards).tolist(),
             step_times=observation_t.tolist(), frames=frames, decisions=sorted(events, key=lambda e:e['t']),
-            attempts=int(row['rule_attempts']))
+            attempts=int(row['rule_attempts']), node_count=len(bodies))
     video = episode / 'global.mp4'
     recording = json.loads((episode / 'episode.json').read_text(encoding='utf-8'))['human_recording']
     if recording['cameras'][0]['name'] != 'dynamicvla_opst_camera':
@@ -185,6 +198,88 @@ def convert(row, mode, out, definition):
     return meta, ws
 
 
+def summary_row(scene_label, arm_label, rows):
+    rs = list(rows)
+    return dict(scene=scene_label, label=arm_label, total=len(rs),
+                first=sum(r['task_success'] == 'True' and r['_close_attempts'] == 1 for r in rs),
+                success=sum(r['task_success'] == 'True' for r in rs),
+                attempts=sum(int(r['rule_attempts']) for r in rs),
+                never=sum(int(r['rule_attempts']) == 0 for r in rs))
+
+
+def build_scene_options(groups, active_slug):
+    parts = []
+    for group_label, items in groups:
+        opts = ''.join(
+            f'<option value="../{slug}/index.html"' + (' selected' if slug == active_slug else '') + f'>{label}</option>'
+            for slug, label in items
+        )
+        parts.append(f'<optgroup label="{group_label}">{opts}</optgroup>')
+    return ''.join(parts)
+
+
+def cable_initial_state(row):
+    """Extract cable-only state and material target, independent of robot body IDs."""
+    run = row['run_dir']
+    model = mujoco.MjModel.from_binary_path(str(run / row['compiled_model']))
+    bodies = [i for i in range(model.nbody)
+              if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, i) or '').startswith('cableB')]
+    root_joint = next(j for j in range(model.njnt) if model.jnt_bodyid[j] == bodies[0])
+    with np.load(run / row['trajectory'], allow_pickle=False) as recorded:
+        data = mujoco.MjData(model)
+        mujoco.mj_setState(model, data, recorded['states'][0], int(recorded['state_spec']))
+        mujoco.mj_forward(model, data)
+        return (data.qpos[model.jnt_qposadr[root_joint]:].copy(),
+                data.qvel[model.jnt_dofadr[root_joint]:].copy(),
+                data.xpos[bodies].copy(), bodies.index(int(row['target_body_id'])))
+
+
+def verify_cross_robot_pair(first, second):
+    """Check the actual initial cable state, not robot-dependent body-ID hashes."""
+    fields = ('actual_episode_seed', 'scenario_name', 'initial_cable_dx', 'initial_cable_dy',
+              'disturbance_phase', 'disturbance_spatial_phase', 'cable_length_scale',
+              'cable_stiffness_scale', 'cable_damping_scale', 'cable_density_scale',
+              'cable_friction_scale', 'rigid_motion_nominal_speed')
+    for field in fields:
+        if first[field] != second[field]:
+            raise ValueError(f'cross-robot initial condition mismatch: {field}')
+    a, b = cable_initial_state(first), cable_initial_state(second)
+    if a[3] != b[3] or any(x.shape != y.shape or not np.allclose(x, y, atol=1e-9, rtol=0)
+                           for x, y in zip(a[:3], b[:3], strict=True)):
+        raise ValueError('cross-robot initial cable state or material target differs')
+
+
+def publish_page(out_root, slug, scene_label, arm_specs, arm_rows, seeds, summary, summary_title,
+                 definition, page_template, option_groups, fingerprint_field=None):
+    if fingerprint_field:
+        for seed in seeds:
+            if fingerprint_field == 'cross_robot_initial_state':
+                verify_cross_robot_pair(*(arm_rows[arm_id][seed] for arm_id, _ in arm_specs))
+            else:
+                fps = {arm_rows[arm_id][seed][fingerprint_field] for arm_id, _ in arm_specs}
+                if len(fps) != 1:
+                    raise ValueError(f'unpaired scene {slug}/{seed} ({fingerprint_field})')
+    directory = out_root / slug
+    directory.mkdir()
+    metadata = {arm_id: {} for arm_id, _ in arm_specs}
+    workspaces = []
+    for arm_id, _ in arm_specs:
+        for seed in seeds:
+            metadata[arm_id][str(seed)], ws = convert(arm_rows[arm_id][seed], arm_id, directory, definition)
+            workspaces.append(ws)
+    if any(w != workspaces[0] for w in workspaces):
+        raise ValueError(f'workspace/camera differs across paired recordings in {slug}')
+    arms = [dict(id=arm_id, label=arm_label, short=arm_label, total=len(arm_rows[arm_id]),
+                 strict_count=sum(r['task_success'] == 'True' for r in arm_rows[arm_id].values()))
+            for arm_id, arm_label in arm_specs]
+    manifest = dict(scene=slug, scene_label=scene_label, seeds=seeds,
+                    arms=arms, episodes=metadata, summary=summary, summary_title=summary_title)
+    save(directory / 'manifest.json', manifest)
+    save(directory / 'workspace_3d.json', workspaces[0])
+    options = build_scene_options(option_groups, slug)
+    (directory / 'index.html').write_text(page_template.replace('__SCENE_OPTIONS__', options), encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('formal', type=Path)
@@ -192,49 +287,74 @@ def main():
     parser.add_argument('--workspace', type=Path, required=True)
     parser.add_argument('--template', type=Path, default=Path(__file__).with_name('rule_v2_gallery_template.html'))
     args = parser.parse_args()
-    if json.loads((args.formal/'status.json').read_text()).get('state') != 'complete':
+    if json.loads((args.formal / 'status.json').read_text()).get('state') != 'complete':
         raise ValueError('cannot publish an incomplete formal run')
     args.output.mkdir(parents=True, exist_ok=False)
     definition = json.loads(args.workspace.read_text(encoding='utf-8'))
     page = args.template.read_text(encoding='utf-8')
-    all_rows = {scene: {mode: read_cell(args.formal, mode, scene) for mode in MODES} for scene in CORE}
-    summary = []
-    for scene, modes in all_rows.items():
-        for mode, rows in modes.items():
-            rs = list(rows.values())
-            summary.append(dict(scene=NAMES[scene], label=LABELS[mode], total=len(rs),
-                first=sum(r['task_success']=='True' and r['_close_attempts']==1 for r in rs),
-                success=sum(r['task_success']=='True' for r in rs),
-                attempts=sum(int(r['rule_attempts']) for r in rs),
-                never=sum(int(r['rule_attempts'])==0 for r in rs)))
-    for mode in MODES:
-        rs = [row for scene in CORE for row in all_rows[scene][mode].values()]
-        summary.append(dict(scene='核心场景合计', label=LABELS[mode], total=len(rs),
-            first=sum(r['task_success']=='True' and r['_close_attempts']==1 for r in rs),
-            success=sum(r['task_success']=='True' for r in rs),
-            attempts=sum(int(r['rule_attempts']) for r in rs),
-            never=sum(int(r['rule_attempts'])==0 for r in rs)))
-    for scene, modes in all_rows.items():
-        seeds = pick_seeds(modes)
-        for seed in seeds:
-            if len({modes[m][seed]['scene_fingerprint'] for m in MODES}) != 1:
-                raise ValueError(f'unpaired scene {scene}/{seed}')
-        directory = args.output / scene; directory.mkdir()
-        metadata = {mode: {} for mode in MODES}; workspaces = []
-        for mode in MODES:
-            for seed in seeds:
-                metadata[mode][str(seed)], ws = convert(modes[mode][seed], mode, directory, definition)
-                workspaces.append(ws)
-        if any(w != workspaces[0] for w in workspaces):
-            raise ValueError('workspace/camera differs across paired recordings')
-        arms = [dict(id=m, label=LABELS[m], short=LABELS[m], total=50,
-                     strict_count=sum(r['task_success']=='True' for r in modes[m].values())) for m in MODES]
-        manifest = dict(scene=scene, scene_label=NAMES[scene], seeds=seeds,
-                        arms=arms, episodes=metadata, summary=summary)
-        save(directory/'manifest.json', manifest); save(directory/'workspace_3d.json', workspaces[0])
-        options = ''.join(f'<option value="../{s}/index.html"'+(' selected' if s == scene else '')+f'>{NAMES[s]}</option>' for s in CORE)
-        (directory/'index.html').write_text(page.replace('__SCENE_OPTIONS__', options), encoding='utf-8')
-    (args.output/'index.html').write_text(f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url={CORE[0]}/index.html"><a href="{CORE[0]}/index.html">打开规则策略回放</a>', encoding='utf-8')
+
+    nero_core = {scene: {mode: read_cell(args.formal, mode, scene, robot='nero', expected_count=50) for mode in MODES} for scene in CORE}
+    panda_core = {scene: read_cell(args.formal, 'geom_timing', scene, robot='panda', expected_count=20) for scene in CORE}
+    nero_ood = {scene: read_cell(args.formal, 'geom_timing', scene, robot='nero', expected_count=50) for scene in OOD}
+
+    core_summary = [summary_row(NAMES[scene], LABELS[mode], nero_core[scene][mode].values())
+                    for scene in CORE for mode in MODES]
+    core_summary.extend(
+        summary_row('核心场景合计', LABELS[mode], [r for scene in CORE for r in nero_core[scene][mode].values()])
+        for mode in MODES
+    )
+
+    panda_summary = []
+    for scene in CORE:
+        nero20 = {s: nero_core[scene]['geom_timing'][s] for s in range(20260804, 20260824)}
+        panda_summary.append(summary_row(NAMES[scene], 'NERO 几何＋时机（20 种子）', nero20.values()))
+        panda_summary.append(summary_row(NAMES[scene], 'Panda 几何＋时机（20 种子）', panda_core[scene].values()))
+    panda_summary.append(summary_row('核心场景合计（20 种子）', 'NERO 几何＋时机',
+        [nero_core[s]['geom_timing'][seed] for s in CORE for seed in range(20260804, 20260824)]))
+    panda_summary.append(summary_row('核心场景合计（20 种子）', 'Panda 几何＋时机',
+        [r for s in CORE for r in panda_core[s].values()]))
+
+    ood_summary = [summary_row(NAMES[scene], 'NERO 几何＋时机', nero_ood[scene].values()) for scene in OOD]
+    ood_summary.append(summary_row('S4 OOD 合计', 'NERO 几何＋时机', [r for s in OOD for r in nero_ood[s].values()]))
+
+    option_groups = [
+        ('NERO 核心 6 场景三档消融（50 种子）', [(s, f'NERO 消融 · {NAMES[s]}') for s in CORE]),
+        ('Panda vs NERO 跨本体配对（20 种子）', [(f'panda_vs_nero_{s}', f'Panda vs NERO · {NAMES[s]}') for s in CORE]),
+        ('NERO S4 OOD 三轴低/高对比（50 种子）', [(slug, title) for slug, title, *_ in OOD_PAIRS]),
+    ]
+
+    for scene in CORE:
+        modes = nero_core[scene]
+        seeds = pick_seeds(modes, MODES)
+        publish_page(args.output, scene, f'NERO 消融 · {NAMES[scene]}',
+                     [(m, LABELS[m]) for m in MODES], modes, seeds,
+                     core_summary, 'NERO 6 个核心场景三档消融结果（50 种子）',
+                     definition, page, option_groups, fingerprint_field='scene_fingerprint')
+
+    for scene in CORE:
+        paired = {
+            'nero_geom_timing': {s: nero_core[scene]['geom_timing'][s] for s in range(20260804, 20260824)},
+            'panda_geom_timing': panda_core[scene],
+        }
+        seeds = pick_seeds(paired, ('nero_geom_timing', 'panda_geom_timing'))
+        publish_page(args.output, f'panda_vs_nero_{scene}', f'Panda vs NERO · {NAMES[scene]}',
+                     [('nero_geom_timing', 'NERO 几何＋时机'), ('panda_geom_timing', 'Panda 几何＋时机')],
+                     paired, seeds, panda_summary, 'Panda vs NERO 6 个核心场景配对结果（20 种子）',
+                     definition, page, option_groups, fingerprint_field='cross_robot_initial_state')
+
+    for slug, title, low_scene, low_label, high_scene, high_label in OOD_PAIRS:
+        paired = {low_scene: nero_ood[low_scene], high_scene: nero_ood[high_scene]}
+        seeds = pick_seeds(paired, (low_scene, high_scene))
+        publish_page(args.output, slug, title,
+                     [(low_scene, low_label), (high_scene, high_label)],
+                     paired, seeds, ood_summary, 'NERO 6 个 S4 OOD 场景评测结果（50 种子）',
+                     definition, page, option_groups, fingerprint_field=None)
+
+    (args.output / 'index.html').write_text(
+        f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url={CORE[0]}/index.html">'
+        f'<a href="{CORE[0]}/index.html">打开规则策略回放</a>',
+        encoding='utf-8',
+    )
 
 
 if __name__ == '__main__':

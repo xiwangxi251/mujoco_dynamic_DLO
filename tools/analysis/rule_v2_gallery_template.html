@@ -103,7 +103,7 @@ tbody tr.selected-row{background:#1b385a;outline:1px solid var(--cyan)}
 </head>
 <body>
 <main>
-  <h1>Benchmark v2 · 规则策略配对回放</h1><p>相同场景与种子，0.80 秒预热；展示规则选点及抓取时机的三档对照；每场景为代表性配对回合，百分比使用完整 50 回合。目标节点身份及位置取最近一次 25 Hz 决策记录；容差邻域由对应视频帧的原始物理状态复原，实夹标记使用最近一次 25 Hz 确认记录。</p>
+  <h1>Benchmark v2 · 规则策略配对回放</h1><p>相同种子、0.80 秒预热；展示核心消融、跨本体和 S4 OOD 对照。每页选取代表性配对回合，成功率分母见各页汇总。目标节点身份及位置取最近一次 25 Hz 决策记录；容差邻域由对应视频帧的原始物理状态复原，实夹标记使用最近一次 25 Hz 确认记录。</p>
   <div class="meta" id="summary-pills"></div>
 
   
@@ -240,7 +240,7 @@ tbody tr.selected-row{background:#1b385a;outline:1px solid var(--cyan)}
   </section>
 
   <section class="section-card">
-    <h2>6 个核心场景评测结果</h2><div class="table-wrap"><table><thead><tr><th>场景</th><th>方法</th><th>首抓成功</th><th>整回合成功</th><th>下探次数</th><th>未下探</th></tr></thead><tbody id="arms-table"></tbody>
+    <h2 id="summary-heading">评测结果汇总</h2><div class="table-wrap"><table><thead><tr><th>场景</th><th>方法</th><th>首抓成功</th><th>整回合成功</th><th>下探次数</th><th>未下探</th></tr></thead><tbody id="arms-table"></tbody>
       </table>
     </div>
   </section>
@@ -365,7 +365,7 @@ function renderNodeOverlay(side, ep, t){
   const f = frameAt(ep, Math.min(t, ep.duration));
   if(!f) return;
 
-  const tolLo = Math.max(0, f.tgt - 2), tolHi = Math.min(39, f.tgt + 2);
+  const tolLo = Math.max(0, f.tgt - 2), tolHi = Math.min(ep.node_count - 1, f.tgt + 2);
   const phase = {ready:'启动锁定',READY:'启动锁定',TRACK:'跟踪',DESCEND:'下探',CLOSE:'闭爪',LIFT:'抬升',RECOVER:'恢复'}[f.phase] || f.phase;
   const starts = ep.decisions.filter(d => d.start && d.t <= f.t + 1e-4).length;
   const holdText = f.hold && f.gnode !== null
@@ -872,9 +872,12 @@ async function boot(){
 
   const choice = new URLSearchParams(window.location.search);
   if(armById(choice.get('left'))) leftArm = choice.get('left');
+  if(!armById(leftArm)) leftArm = MANIFEST.arms[0].id;
   if(armById(choice.get('right')) && choice.get('right') !== leftArm) rightArm = choice.get('right');
-  if(leftArm === rightArm) rightArm = MANIFEST.arms.find(a => a.id !== leftArm).id;
+  if(!armById(rightArm) || leftArm === rightArm) rightArm = MANIFEST.arms.find(a => a.id !== leftArm).id;
   if(MANIFEST.seeds.includes(Number(choice.get('seed')))) currentSeed = Number(choice.get('seed'));
+  else if(!MANIFEST.seeds.includes(currentSeed)) currentSeed = MANIFEST.seeds[0];
+  if(MANIFEST.summary_title && $('summary-heading')) $('summary-heading').textContent = MANIFEST.summary_title;
   $('summary-pills').innerHTML = MANIFEST.arms.map(a => `<span class="pill">${a.label} <strong>${pct(a.strict_count, a.total)}</strong></span>`).join('');
   $('scene-select').onchange = () => { window.location.href = `${$('scene-select').value}?left=${leftArm}&right=${rightArm}&seed=${currentSeed}`; };
   for(const selId of ['left-arm', 'right-arm']){
