@@ -65,15 +65,15 @@ def main():
             if not row['global_video'] or not (csv_path.parent / row['global_video']).is_file() or row['wrist_video']:
                 raise ValueError(f'missing global video or unexpected wrist video: {csv_path}')
             with np.load(path, allow_pickle=False) as trajectory:
-                times = trajectory['state_times']
+                state_times = trajectory['state_times']
                 decision_times = trajectory['extra_decision_time']
                 observation_times = trajectory['extra_grasp_observation_time']
                 ids = trajectory['extra_target_body_id']
                 changes = trajectory['extra_rule_target_changes']
                 confirmed = trajectory['extra_confirmed_grasp_mask'].astype(bool)
-                if (len(times) != len(ids) + 1 or
-                    not np.allclose(decision_times, times[:-1]) or
-                    not np.allclose(observation_times, times[1:]) or
+                if (len(state_times) != len(ids) + 1 or
+                    not np.allclose(decision_times, state_times[:-1]) or
+                    not np.allclose(observation_times, state_times[1:]) or
                     not np.isfinite(trajectory['extra_target_position']).all() or
                     not np.isfinite(trajectory['extra_confirmed_grasp_positions'][confirmed]).all() or
                     not np.isfinite(trajectory['policy_actions']).all() or
