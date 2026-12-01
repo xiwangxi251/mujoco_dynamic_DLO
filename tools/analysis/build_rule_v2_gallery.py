@@ -176,7 +176,7 @@ def convert(row, mode, out, definition):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(video, destination)
     save(out / 'data' / mode / (row['actual_episode_seed'] + '.json'), payload)
-    reference = str(run.relative_to(run.parents[2])) + '/' + row['episode_dir']
+    reference = str(run.relative_to(run.parents[3])) + '/' + row['episode_dir']
     meta = dict(strict=row['task_success'] == 'True', pure_lift=False,
         target=frames[-1]['tgt'], attempts=int(row['rule_attempts']), switches=int(row['rule_target_changes']),
         episode_return=total, duration=duration, video=str(relative_video).replace('\\', '/'),
