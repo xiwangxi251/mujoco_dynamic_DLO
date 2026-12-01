@@ -129,11 +129,19 @@ def main():
         cells = [('nero', mode, scene) for mode in ('mid_immediate','geom_immediate','geom_timing')]
         values = [rate(k, 'success') + ' / ' + rate(k, 'one') for k in cells]
         lines.append('| ' + NAMES[scene] + ' | ' + ' | '.join(values) + ' |')
-    lines += ['', '## Panda：核心场景 geom_timing', '', '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） |', '|---|---:|---:|---:|']
+    lines += ['', '## Panda：核心场景 geom_timing', '',
+              'NERO 对照只取与 Panda 相同的前 20 个种子（20260804–20260823）。', '',
+              '| 场景 | NERO 配对 20：SR / OSSR | Panda：SR / OSSR | Panda 首次确认夹持时间（均值，s） |', '|---|---|---|---:|']
     for scene in CORE:
         key = ('panda', 'geom_timing', scene); c = groups[key]
+        nero = [r for r in groups['nero', 'geom_timing', scene]['rows'] if int(r['actual_episode_seed']) < 20260824]
+        if len(nero) != 20:
+            raise ValueError(f'missing paired NERO seeds: {scene}')
+        n_sr = sum(r['task_success'] == 'True' for r in nero)
+        n_one = sum(r['task_success'] == 'True' and r['_close_attempts'] == 1 for r in nero)
+        nero_pair = f'{n_sr}/20（{5*n_sr:.1f}%） / {n_one}/20（{5*n_one:.1f}%）'
         t = f"{c['time']:.3f}（n={c['time_n']}）" if c['time'] is not None else '—'
-        lines.append(f"| {NAMES[scene]} | {rate(key,'success')} | {rate(key,'one')} | {t} |")
+        lines.append(f"| {NAMES[scene]} | {nero_pair} | {rate(key,'success')} / {rate(key,'one')} | {t} |")
     warnings = sum(p.read_text(encoding='utf-8', errors='replace').count('RuntimeWarning: Values in x were outside bounds')
                    for p in (args.formal/'logs').glob('*.log'))
     unconfirmed = sum(c['success_without_confirmation'] for c in groups.values())
