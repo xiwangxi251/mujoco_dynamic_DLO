@@ -390,6 +390,9 @@ def make_configured_env(
         initial_shape_bank_dir=getattr(args, "initial_shape_bank_dir", None),
         initial_shape_seed_fallback=getattr(args, "initial_shape_seed_fallback", "resample"),
     )
+    if getattr(args, 'rollout_ability_curriculum', False):
+        from .rollout_curriculum import configure_env
+        configure_env(env, args.rollout_initial_state)
     env.base_env.config.contact_read_cache_enabled = getattr(args, 'contact_read_cache', True)
     if getattr(args, "workspace_curriculum", False):
         from .workspace import WorkspaceCurriculumCallback
@@ -1061,7 +1064,7 @@ def parse_args() -> argparse.Namespace:
         "--torch-threads", type=int, default=1,
         help="CPU threads used by the small PPO MLP in the learner process",
     )
-    parser.add_argument("--seed", type=int, default=20260804)
+    parser.add_argument("--seed", type=int, default=2026200000)
     parser.add_argument('--worker-affinity', choices=('none','numa'), default='none',
                         help='Linux: pin workers to distinct physical cores balanced across NUMA nodes')
     parser.add_argument('--contact-read-cache', action=argparse.BooleanOptionalAction, default=True,
@@ -1179,6 +1182,8 @@ def parse_args() -> argparse.Namespace:
         "--eval-distribution", choices=("l1", "id"), default="l1",
         help="strict-eval distribution; l1 is the four nominal L1 motion strata",
     )
+    parser.add_argument('--rollout-ability-curriculum', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--rollout-gate-profile', choices=('fast', 'strict'), default='fast')
     parser.add_argument(
         "--training-scenarios", default=None,
         help=(
@@ -1330,6 +1335,15 @@ def parse_args() -> argparse.Namespace:
         configure_training_defaults(args, sys.argv[1:])
     except (ValueError, OSError, TypeError) as error:
         parser.error(str(error))
+    if args.rollout_ability_curriculum:
+        if args.training_distribution != 'id' or args.training_scenarios or args.workspace_scene_family or args.workspace_curriculum or args.target_node_task or args.eval_freq != 0:
+            parser.error('rollout curriculum requires ordinary ID distribution and --eval-freq 0')
+        args.curriculum_stage_steps = 0
+        from .rollout_curriculum import checkpoint_state
+        try:
+            args.rollout_initial_state = checkpoint_state(args.resume, args.rollout_gate_profile)
+        except (ValueError, OSError, KeyError) as error:
+            parser.error(str(error))
     if args.target_selection_course and (args.target_reward_profile != 'session_target_e7_v1'
             or args.initial_shape_bank_dir is None):
         parser.error('--target-selection-course requires E7 target profile and an explicit replay bank')
@@ -1912,6 +1926,9 @@ def main() -> None:
     if args.target_selection_course:
         from .selection_checkpoint import SelectionRecoveryCheckpoint
         callback_items.append(SelectionRecoveryCheckpoint(args.output))
+    if args.rollout_ability_curriculum:
+        from .rollout_curriculum import RolloutMotionCurriculum
+        callback_items.insert(0, RolloutMotionCurriculum(args.output, args.rollout_gate_profile))
     callbacks = CallbackList(callback_items)
     from .workspace import WorkspaceMask, workspace_stages
     resolved_workspace_stages = workspace_stages(args.training_scenario_names) if args.workspace_curriculum else None

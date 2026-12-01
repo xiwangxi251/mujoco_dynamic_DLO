@@ -500,6 +500,8 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
             else ()
         )
         self._motion_difficulty = 1.0
+        self._rollout_pending_phase = 0
+        self._rollout_episode_phase = 0
         if self._scenario_configs and env_config is not None:
             raise ValueError("env_config and scenario_names are mutually exclusive")
         if self._scenario_configs:
@@ -2204,6 +2206,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         options: dict | None = None,
     ) -> tuple[np.ndarray, dict]:
         super().reset(seed=seed)
+        self._rollout_episode_phase = self._rollout_pending_phase
         self.set_preparation_height_band(None)
         # 底层环境只使用自己的 Generator；把显式 seed 透传到底层，既保证并行
         # 环境中的场景可复现，也让评估 CSV/manifest 能准确记录该轮场景。
@@ -2466,6 +2469,7 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
                 self._workspace_inside_steps += int(inside)
         info = self._augment_info(info, base_success=base_success)
         info.update(reward_components)
+        info["rollout_episode_phase"] = self._rollout_episode_phase
         info["episode_return"] = self._episode_return
         info["episode_steps"] = self._episode_steps
         info["mujoco_action"] = mujoco_action.copy()
@@ -2758,6 +2762,10 @@ class RLCableGraspEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.goal is not None:
             result.update(self.goal.info())
         return result
+
+    def set_rollout_curriculum(self, phase, names, probabilities):
+        self.set_training_scenario_distribution(names, probabilities)
+        self._rollout_pending_phase = int(phase)
 
     def set_training_scenarios(self, scenario_names: Sequence[str]) -> None:
         """Restrict future resets to a curriculum subset of compiled scenarios."""

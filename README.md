@@ -136,13 +136,13 @@ panda-cable-benchmark \
 ```bash
 # 训练 PPO-State（NERO，6 个核心 ID 场景，使用独立 300 形状训练库）
 panda-cable-rl-train \
-  --robot nero --scene-family cable_motion_v1 \
+  --robot nero --training-distribution id --rollout-ability-curriculum \
   --initial-shape-bank-dir /path/to/train_banks \
   --output outputs/train_ppo_state
 
 # 训练 PPO-PC（RGB-D 点云，默认 25 Hz 每步刷图、0 传感延迟）
 panda-cable-rl-train \
-  --robot nero --observation-mode pointcloud --scene-family cable_motion_v1 \
+  --robot nero --observation-mode pointcloud --training-distribution id \
   --initial-shape-bank-dir /path/to/train_banks \
   --output outputs/train_ppo_pc
 
