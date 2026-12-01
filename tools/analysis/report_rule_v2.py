@@ -108,6 +108,12 @@ def main():
         cell = groups[k]
         return f"{cell[field]}/{cell['n']}（{100*cell[field]/cell['n']:.1f}%）"
 
+    def aggregate(robot, mode, scenes, field):
+        return sum(groups[robot, mode, scene][field] for scene in scenes)
+
+    core_scores = [aggregate('nero', mode, CORE, 'success') for mode in ('mid_immediate', 'geom_immediate', 'geom_timing')]
+    ood_successes = aggregate('nero', 'geom_timing', OOD, 'success')
+    panda_successes = aggregate('panda', 'geom_timing', CORE, 'success')
     lines = ['# benchmark v2 规则策略：正式评测与消融', '',
         f"评测源码提交 `{receipt['source_commit']}`；资产保存 1 级，原始视频与轨迹位于 node130。",
         f"冻结原始 50 形状库 SHA-256：`{receipt['frozen_original_bank_sha256']}`；在 node130 使用该原库与冻结代码的标准烘焙器生成预烘焙库，其 SHA-256：`{receipt['baked_bank_sha256']}`。",
@@ -117,7 +123,11 @@ def main():
         'SR 是公共任务成功率；OSSR 是全部回合中成功且仅一次闭爪尝试的比例，闭爪次数由记录的 5D 夹爪动作及 ±0.35 滞回阈值逐步计算。Time-to-Grasp 为所有出现实测确认夹持的回合从仿真开始到首次确认的平均时间（含预热），括号中为样本数；无确认的回合不计入平均。',
         '策略目标以轨迹内逐步记录的策略目标为准；环境用于配对的中点字段不代表每步策略选点。夹持点来自独立确认的接触记录，决策和夹持观测分别使用记录时间戳。',
         f"原始运行及逐回合文件：`{args.formal}`；来源归档 SHA-256：`{receipt['source_tar_sha256']}`。",
-        f'代表性配对录像：[统一画廊]({args.gallery})。', '', '## NERO：12 场景 geom_timing', '',
+        f'代表性配对录像：[统一画廊]({args.gallery})。', '',
+        '## 主要观察', '',
+        f"- NERO 六个核心场景中，中点＋立即抓、几何＋立即抓、几何＋时机分别成功 {core_scores[0]}/300（{core_scores[0]/3:.1f}%）、{core_scores[1]}/300（{core_scores[1]/3:.1f}%）和 {core_scores[2]}/300（{core_scores[2]/3:.1f}%）。各场景变化并不一致，详见消融表。",
+        f"- NERO 六个 S4 OOD 场景的几何＋时机合计成功 {ood_successes}/300（{ood_successes/3:.1f}%）；Panda 六个核心场景合计成功 {panda_successes}/120（{panda_successes/1.2:.1f}%）。这些是描述性结果，不代表显著性检验。",
+        '', '## NERO：12 场景 geom_timing', '',
         '| 场景 | SR | OSSR | 首次确认夹持时间（均值，s） | 失败归因（回合数） |', '|---|---:|---:|---:|---|']
     for scene in CORE + OOD:
         key = ('nero', 'geom_timing', scene); c = groups[key]
