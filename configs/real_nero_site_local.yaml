@@ -1,0 +1,34 @@
+read_only: true
+can_interface: gs_usb
+channel: 0
+bitrate: 1000000
+send_mode: move_js
+speed_percent: 10
+velocity_rad_s: 0.10
+acceleration_rad_s2: 0.15
+tracking_tol_rad: 0.06
+feedback_timeout_s: 0.15
+tcp_offset_m_rad: [0.1755, 0.0, -0.0235, 0.0, 0.0, 0.0]
+open_width_m: 0.07
+gripper_speed_m_s: 0.02
+gripper_force_n: 1.0
+# Provisional placeholders: never use without independent review.
+joint_min_rad: [-2.6, -1.6, -2.6, -0.1, -2.6, -1.6, -2.6]
+joint_max_rad: [2.6, 1.6, 2.6, 2.6, 2.6, 1.6, 2.6]
+joint_margin_rad: 0.05
+workspace_min_m: [-0.6, -0.6, 0.05]
+workspace_max_m: [0.8, 0.8, 1.0]
+table_min_z_m: 0.05
+tcp_reviewed: false
+workspace_reviewed: false
+joint_limits_reviewed: false
+stopping_test_passed: false
+calibration_reviewed: false
+estop_file: 'C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage1/estop.lock'
+top_serial: '408122071713'
+top_fps: 30
+top_intrinsics_reference: [386.578, 386.180, 324.119, 239.057]
+wrist_serial: 'CC1N16200AG'
+wrist_fps: 30
+wrist_intrinsics_reference: [489.3185, 489.3185, 322.0326, 214.0756]
+extrinsics_note: 'Requires recalibration and verification'

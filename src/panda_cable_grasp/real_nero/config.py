@@ -1,0 +1,62 @@
+from dataclasses import dataclass, fields
+from pathlib import Path
+import math
+import yaml
+
+@dataclass(frozen=True)
+class SiteConfig:
+    read_only: bool
+    can_interface: str
+    channel: int
+    bitrate: int
+    send_mode: str
+    speed_percent: int
+    velocity_rad_s: float
+    acceleration_rad_s2: float
+    tracking_tol_rad: float
+    feedback_timeout_s: float
+    tcp_offset_m_rad: list[float]
+    open_width_m: float
+    gripper_speed_m_s: float
+    gripper_force_n: float
+    joint_min_rad: list[float]
+    joint_max_rad: list[float]
+    joint_margin_rad: float
+    workspace_min_m: list[float]
+    workspace_max_m: list[float]
+    table_min_z_m: float
+    tcp_reviewed: bool
+    workspace_reviewed: bool
+    joint_limits_reviewed: bool
+    stopping_test_passed: bool
+    calibration_reviewed: bool
+    estop_file: str
+    top_serial: str
+    top_fps: int
+    top_intrinsics_reference: list[float]
+    wrist_serial: str
+    wrist_fps: int
+    wrist_intrinsics_reference: list[float]
+    extrinsics_note: str
+
+    def __post_init__(self):
+        for name in ('read_only','tcp_reviewed','workspace_reviewed','joint_limits_reviewed','stopping_test_passed','calibration_reviewed'):
+            if type(getattr(self,name)) is not bool: raise ValueError(f'{name} must be boolean')
+        for name,n in [('tcp_offset_m_rad',6),('joint_min_rad',7),('joint_max_rad',7),('workspace_min_m',3),('workspace_max_m',3),('top_intrinsics_reference',4),('wrist_intrinsics_reference',4)]:
+            v=getattr(self,name)
+            if not isinstance(v,list) or len(v)!=n or any(type(x) not in (int,float) or not math.isfinite(x) for x in v): raise ValueError(f'invalid {name}')
+        for name in ('velocity_rad_s','acceleration_rad_s2','tracking_tol_rad','feedback_timeout_s','gripper_speed_m_s','joint_margin_rad'):
+            v=getattr(self,name)
+            if type(v) not in (int,float) or not math.isfinite(v) or v<=0: raise ValueError(f'invalid {name}')
+        if self.velocity_rad_s>0.25 or self.bitrate!=1000000 or self.can_interface!='gs_usb' or self.send_mode!='move_js': raise ValueError('invalid robot configuration')
+        if type(self.channel) is not int or self.channel<0 or type(self.speed_percent) is not int or not 1<=self.speed_percent<=100: raise ValueError('invalid CAN channel or speed')
+        if not 0<=self.open_width_m<=.075 or not .5<=self.gripper_force_n<=2: raise ValueError('invalid gripper')
+        if self.top_fps not in (30,60) or self.wrist_fps!=30: raise ValueError('invalid camera fps')
+        if any(a+2*self.joint_margin_rad>=b for a,b in zip(self.joint_min_rad,self.joint_max_rad)) or any(a>=b for a,b in zip(self.workspace_min_m,self.workspace_max_m)): raise ValueError('invalid limits')
+        if not all(isinstance(getattr(self,k),str) and getattr(self,k) for k in ('estop_file','top_serial','wrist_serial','extrinsics_note')) or not math.isfinite(self.table_min_z_m): raise ValueError('invalid site data')
+
+def load_config(path=None):
+    if path is None: path=Path(__file__).resolve().parents[3]/'configs'/'real_nero_site_local.yaml'
+    with open(path,encoding='utf-8-sig') as f: data=yaml.safe_load(f)
+    if not isinstance(data,dict) or set(data)!={f.name for f in fields(SiteConfig)}: raise ValueError('missing or unknown configuration fields')
+    return SiteConfig(**data)
