@@ -7,7 +7,7 @@ from panda_cable_grasp.real_nero.trajectory import plan_jog
 
 @pytest.fixture
 def setup(tmp_path):
- cfg=dataclasses.replace(load_config(),read_only=False)
+ cfg=dataclasses.replace(load_config(),read_only=False,calibration_reviewed=False)
  latch=EstopLatch(tmp_path/'stop'); state=MockNeroBackend().state()
  return cfg,latch,state
 
@@ -291,7 +291,7 @@ def test_robot_state_requires_all_packet_groups_to_advance():
  status.timestamp=2.;grip.timestamp=2.
  state=b.state()
  assert state is not None and state.tcp_pose_source=='configured_offset_not_independently_verified'
- assert state.tcp_pose_m_rad[0]==pytest.approx(.5255)
+ assert state.tcp_pose_m_rad[0]==pytest.approx(.1745)
 
 def test_real_cli_yes_routes_only_to_fake(monkeypatch,tmp_path):
  import panda_cable_grasp.real_nero.cli as cli

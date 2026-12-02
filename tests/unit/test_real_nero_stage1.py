@@ -25,7 +25,7 @@ def test_estop(env):
 def test_guard_gates_and_staleness(env):
  c,s,l=env
  with pytest.raises(SafetyError,match='read-only'): SafetyGovernor(c,l).check(s,read_only=False)
- c=dataclasses.replace(c,read_only=False)
+ c=dataclasses.replace(c,read_only=False,calibration_reviewed=False)
  with pytest.raises(SafetyError,match='gates'): SafetyGovernor(c,l).check(s,read_only=False)
  with pytest.raises(SafetyError,match='timeout'): SafetyGovernor(ready(c),l).check(dataclasses.replace(s,host_mono_ns=time.perf_counter_ns()-1_000_000_000),read_only=False)
  with pytest.raises(SafetyError,match='robot fault'): SafetyGovernor(ready(c),l).check(dataclasses.replace(s,comm_errors=[True]*7),read_only=False)

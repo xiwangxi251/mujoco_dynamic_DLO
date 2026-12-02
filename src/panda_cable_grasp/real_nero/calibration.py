@@ -175,7 +175,7 @@ def solve_handeye(samples, mode='eye_to_hand'):
     return {'T': X, 'consistency': _errors(_products(bg, ct, X, mode), Q), 'leave_one_out': loo}
 
 
-def load_archived_session(session_dir):
+def load_archived_session(session_dir, board_spec=None, min_corners=12):
     """Load P*/frame.npz + pose.json; also accepts T_bg and intrinsics in JSON.
 
     A session-level board_spec_used.json or board_spec.json overrides defaults.
@@ -183,7 +183,7 @@ def load_archived_session(session_dir):
     """
     root = Path(session_dir)
     spec_path = next((root / n for n in ('board_spec_used.json', 'board_spec.json') if (root / n).exists()), None)
-    spec = BoardSpec.from_json(spec_path) if spec_path else BoardSpec()
+    spec = board_spec if board_spec is not None else (BoardSpec.from_json(spec_path) if spec_path else BoardSpec())
     samples = []
     for folder in sorted(p for p in root.iterdir() if p.is_dir() and (p / 'pose.json').exists()):
         meta = json.loads((folder / 'pose.json').read_text(encoding='utf-8'))
@@ -200,7 +200,7 @@ def load_archived_session(session_dir):
             bg = np.eye(4)
             bg[:3, :3] = Rotation.from_quat(pose['orientation']).as_matrix()
             bg[:3, 3] = pose['position']
-        n, ct, error = detect_charuco_pose(image, intr, spec)
+        n, ct, error = detect_charuco_pose(image, intr, spec, min_corners=min_corners)
         if ct is None:
             raise ValueError(f'{folder.name}: only {n} corners or PnP failed')
         samples.append({'label': meta.get('label', folder.name), 'T_bg': bg, 'T_ct': ct,

@@ -26,7 +26,7 @@ class TopD436Camera:
         fps=15 if self.degraded else self.cfg.top_fps
         p=rs.pipeline(); c=rs.config(); c.enable_device(self.cfg.top_serial); c.enable_stream(rs.stream.color,640,480,rs.format.bgr8,fps); c.enable_stream(rs.stream.depth,640,480,rs.format.z16,fps)
         profile=p.start(c); self.pipeline=p; self.align=rs.align(rs.stream.color); self.scale=profile.get_device().first_depth_sensor().get_depth_scale()*1000
-        i=profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics(); self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.ppx,cy=i.ppy,distortion=list(i.coeffs))
+        i=profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics(); self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.ppx,cy=i.ppy,coeffs=list(i.coeffs),model=str(i.model),width=i.width,height=i.height)
     def read(self):
         fs=self.align.process(self.pipeline.wait_for_frames(1500)); mono=time.perf_counter_ns(); wall=time.time_ns(); c=fs.get_color_frame(); d=fs.get_depth_frame()
         if not c or not d: return None
@@ -46,7 +46,7 @@ class WristDaBaiCamera:
         self.ctx=ctx; self.usb=device.get_device_info().get_connection_type(); p=ob.Pipeline(device); c=ob.Config()
         color=p.get_stream_profile_list(ob.OBSensorType.COLOR_SENSOR).get_video_stream_profile(640,480,ob.OBFormat.MJPG,30)
         depth=p.get_stream_profile_list(ob.OBSensorType.DEPTH_SENSOR).get_video_stream_profile(640,400,ob.OBFormat.Y11,30)
-        i=color.get_intrinsic(); dist=color.get_distortion(); self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.cx,cy=i.cy,distortion={k:getattr(dist,k) for k in ('k1','k2','k3','k4','k5','k6','p1','p2')})
+        i=color.get_intrinsic(); dist=color.get_distortion(); self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.cx,cy=i.cy,coeffs=[dist.k1,dist.k2,dist.p1,dist.p2,dist.k3,dist.k4,dist.k5,dist.k6],model='orbbec_sdk',width=i.width,height=i.height)
         c.enable_stream(color); c.enable_stream(depth); p.start(c); self.pipeline=p; self.align=ob.AlignFilter(align_to_stream=ob.OBStreamType.COLOR_STREAM)
     def read(self):
         import cv2
