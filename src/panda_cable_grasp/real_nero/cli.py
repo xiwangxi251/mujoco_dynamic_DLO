@@ -4,6 +4,8 @@ from .config import load_config
 from .safety import SafetyGovernor,EstopLatch,SafetyError
 from .robot import MockNeroBackend,RealNeroBackend
 from .cameras import TopD436Camera,WristDaBaiCamera,DualCameraRig
+from pathlib import Path
+STAGE2_RECEIPT_DIR=Path('C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage2')
 
 def doctor(c):
     import importlib.metadata as md, torch, pyrealsense2 as rs, pyorbbecsdk as ob
@@ -40,7 +42,7 @@ def monitor_robot(c,seconds):
             time.sleep(.05)
         if not last: raise RuntimeError('no robot feedback')
         if b.tx_frames!=0: raise RuntimeError('TX observed')
-        print(json.dumps({'samples':count,'tx_frames':b.tx_frames,'blocked_tx_attempts':b.blocked_tx_attempts,'state':dataclasses.asdict(last),'note':'TCP unavailable: reported pose is flange; offset not applied'},ensure_ascii=False))
+        print(json.dumps({'samples':count,'tx_frames':b.tx_frames,'blocked_tx_attempts':b.blocked_tx_attempts,'state':dataclasses.asdict(last),'note':'TCP calculated from flange and configured offset; calibration is not independently verified'},ensure_ascii=False))
     finally: b.close()
 
 def monitor_cameras(c,seconds,allow):
@@ -76,12 +78,83 @@ def monitor_cameras(c,seconds,allow):
         reconnect.append({'cycle':cycle+1,'frames':received,'seq_gaps':gaps,'stop_returned':True})
     print(json.dumps({'dc1_reconnect':reconnect},ensure_ascii=False))
 
+def confirm_operator(description):
+    print(description,flush=True)
+    if not sys.stdin.isatty(): raise RuntimeError('interactive TTY confirmation required')
+    if input('Type YES to continue: ') != 'YES': raise RuntimeError('operator did not confirm')
+
+def stage2_mock(args,cfg):
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from .operations import execute_mock, execute_real, read_initial
+    kwargs=dict(width=getattr(args,'width',.05),force=getattr(args,'force',1.),
+                seconds=getattr(args,'seconds',2.),joint=getattr(args,'joint',1),delta=getattr(args,'delta',.02))
+    if args.mock:
+        with TemporaryDirectory(prefix='nero_mock_') as tmp:
+            print(json.dumps(execute_mock(MockNeroBackend(),cfg,EstopLatch(Path(tmp)/'estop'),args.cmd,**kwargs)))
+        return
+    # No CLI flag can replace this check or supply confirmation.
+    if not sys.stdin.isatty(): raise RuntimeError('interactive TTY confirmation required')
+    import math, uuid
+    from .trajectory import plan_jog
+    backend=None; initial=None
+    receipt={'operation':args.cmd,'start_state':None,'target':kwargs,'result':'started',
+             'exception':None,'final_state':None,'max_tracking_error_rad':None,'tx_frames':0,
+             'blocked_tx_attempts':0}
+    try:
+        preview=RealNeroBackend(cfg,read_only=True)
+        try:
+            preview.connect(); initial=read_initial(preview)
+        finally: preview.close()
+        receipt['start_state']=dataclasses.asdict(initial)
+        details={'operation':args.cmd,'initial_state':receipt['start_state'],'target':kwargs,
+                 'allow_singularity_joint_jog':getattr(args,'allow_singularity_joint_jog',False),
+                 'claim_idle_ethernet':getattr(args,'claim_idle_ethernet',False)}
+        if args.cmd=='jog-joint':
+            points,duration=plan_jog(initial.q_rad,kwargs['joint'],kwargs['delta'])
+            details.update(target_q_rad=points[-1],target_q_deg=[math.degrees(x) for x in points[-1]],duration_s=duration)
+        if (args.cmd=='jog-joint' and initial.arm_status.split('(')[0]=='SINGULARITY_POINT'
+            and details['allow_singularity_joint_jog'] and (kwargs['joint']!=1 or abs(kwargs['delta'])>.02)):
+            raise RuntimeError('singularity exception permits only a J1 jog of at most 0.02 rad')
+        receipt['target']=details
+        confirm_operator(json.dumps(details,ensure_ascii=False))
+        backend=RealNeroBackend(cfg,read_only=False); latch=EstopLatch(cfg.estop_file)
+        result=execute_real(backend,cfg,latch,args.cmd,initial,allow_singularity_joint_jog=getattr(args,'allow_singularity_joint_jog',False),claim_idle_ethernet=getattr(args,'claim_idle_ethernet',False),**kwargs)
+        receipt.update(result); receipt['result']='completed'; print(json.dumps(result,ensure_ascii=False))
+    except BaseException as exc:
+        receipt['result']='error'; receipt['exception']=f'{type(exc).__name__}: {exc}'
+        receipt['exception_notes']=getattr(exc,'__notes__',[])
+        raise
+    finally:
+        if backend is not None:
+            receipt['tx_frames']=backend.tx_frames; receipt['blocked_tx_attempts']=backend.blocked_tx_attempts
+            if receipt['max_tracking_error_rad'] is None and args.cmd in ('hold-verify','jog-joint'):
+                receipt['max_tracking_error_rad']=backend._operation_max_error
+            if receipt['final_state'] is None and backend._last_state is not None:
+                receipt['final_state']=dataclasses.asdict(backend._last_state)
+        STAGE2_RECEIPT_DIR.mkdir(parents=True,exist_ok=True)
+        path=STAGE2_RECEIPT_DIR/(time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex+'.json')
+        path.write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
+        print(f'receipt: {path}',flush=True)
+
+def estop_reset(cfg):
+    latch=EstopLatch(cfg.estop_file)
+    confirm_operator(f'Reset soft estop latch at {latch.path}; current={latch.latched}')
+    latch.reset(); print(json.dumps({'estop_latched':latch.latched}))
+
 def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='cmd',required=True)
     sub.add_parser('doctor'); sub.add_parser('dry-run')
     r=sub.add_parser('monitor-robot'); r.add_argument('--seconds',type=float,default=3)
     c=sub.add_parser('monitor-cameras'); c.add_argument('--seconds',type=float,default=3); c.add_argument('--allow-usb2-fallback',action='store_true')
+    g=sub.add_parser('test-gripper'); g.add_argument('--width',type=float,default=.05); g.add_argument('--force',type=float,default=1.); g.add_argument('--mock',action='store_true'); g.add_argument('--claim-idle-ethernet',action='store_true')
+    h=sub.add_parser('hold-verify'); h.add_argument('--seconds',type=float,default=2.); h.add_argument('--mock',action='store_true'); h.add_argument('--allow-singularity-joint-jog',action='store_true'); h.add_argument('--claim-idle-ethernet',action='store_true')
+    j=sub.add_parser('jog-joint'); j.add_argument('--joint',type=int,required=True); j.add_argument('--delta',type=float,required=True); j.add_argument('--mock',action='store_true'); j.add_argument('--allow-singularity-joint-jog',action='store_true'); j.add_argument('--claim-idle-ethernet',action='store_true')
+    sub.add_parser('estop-status'); sub.add_parser('estop-reset')
     args=parser.parse_args(); cfg=load_config()
     if getattr(args,'seconds',1)<=0: parser.error('seconds must be positive')
+    if args.cmd in ('test-gripper','hold-verify','jog-joint'): return stage2_mock(args,cfg)
+    if args.cmd=='estop-status': return print(json.dumps({'estop_latched':EstopLatch(cfg.estop_file).latched,'path':cfg.estop_file}))
+    if args.cmd=='estop-reset': return estop_reset(cfg)
     {'doctor':lambda:doctor(cfg),'dry-run':lambda:dry_run(cfg),'monitor-robot':lambda:monitor_robot(cfg,args.seconds),'monitor-cameras':lambda:monitor_cameras(cfg,args.seconds,args.allow_usb2_fallback)}[args.cmd]()
 if __name__=='__main__': main()

@@ -44,6 +44,28 @@ class SafetyGovernor:
             if abs(v)>c.velocity_rad_s+1e-9: raise SafetyError('velocity')
             if abs(v-previous_velocity[i])/dt>c.acceleration_rad_s2+1e-9: raise SafetyError('acceleration')
         return list(target)
+    def validate_gripper_test(self,state,width_m,force_n):
+        self.check(state,kind='gripper',jog_whitelisted=True,read_only=False)
+        if not math.isfinite(width_m) or not math.isfinite(force_n) or not 0<=width_m<=.075 or not .5<=force_n<=1.5:
+            raise SafetyError('gripper test limits')
+        return float(width_m),float(force_n)
+    def validate_stage2_jog(self,state,q_target,dt_s,max_delta_rad=.05,max_vel_rad_s=.08,max_accel_rad_s2=.15,*,origin=None,previous_target=None,previous_velocity=None):
+        self.check(state,kind='jog',jog_whitelisted=True,read_only=False)
+        if not (0<max_delta_rad<=.05 and 0<max_vel_rad_s<=.08 and 0<max_accel_rad_s2<=.15): raise SafetyError('invalid jog limits')
+        origin=list(state.q_rad if origin is None else origin)
+        prev=list(state.q_rad if previous_target is None else previous_target)
+        vel=[0.]*7 if previous_velocity is None else list(previous_velocity)
+        if any(len(x)!=7 for x in (q_target,origin,prev,vel,state.q_rad)) or not math.isfinite(dt_s) or dt_s<=0:
+            raise SafetyError('invalid jog vector or interval')
+        if any(not math.isfinite(float(x)) for v in (q_target,origin,prev,vel,state.q_rad) for x in v): raise SafetyError('nonfinite jog')
+        changed=[i for i in range(7) if max(abs(q_target[i]-origin[i]),abs(prev[i]-origin[i]))>1e-9]
+        if len(changed)>1 or any(max(abs(q_target[i]-origin[i]),abs(prev[i]-origin[i]))>max_delta_rad+1e-9 for i in range(7)): raise SafetyError('jog axis or total displacement')
+        if any(not lo+self.cfg.joint_margin_rad<=q<=hi-self.cfg.joint_margin_rad for q,lo,hi in zip(q_target,self.cfg.joint_min_rad,self.cfg.joint_max_rad)): raise SafetyError('joint margin')
+        self.tracking(state.q_rad,prev)
+        next_vel=[(q-p)/dt_s for q,p in zip(q_target,prev)]
+        if any(abs(v)>max_vel_rad_s+1e-9 for v in next_vel): raise SafetyError('velocity')
+        if any(abs(a-b)/dt_s>max_accel_rad_s2+1e-9 for a,b in zip(next_vel,vel)): raise SafetyError('acceleration')
+        return next_vel
     def tracking(self,actual,commanded):
         if len(actual)!=7 or len(commanded)!=7 or any(not math.isfinite(float(x)) for x in [*actual,*commanded]): raise SafetyError('invalid tracking data')
         if max(abs(a-b) for a,b in zip(actual,commanded))>self.cfg.tracking_tol_rad:

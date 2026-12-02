@@ -47,7 +47,7 @@ def test_whitelist_is_bounded(env):
 
 def test_real_hard_block(env,monkeypatch):
  c,_,_=env
- with pytest.raises(ValueError): RealNeroBackend(c,False)
+ assert RealNeroBackend(c,False).read_only is False
  from pyAgxArm.protocols.can_protocol.comms.can_comm import CanCommImpl
  from can.interfaces.gs_usb import GsUsbBus
  from pyAgxArm import AgxArmFactory
