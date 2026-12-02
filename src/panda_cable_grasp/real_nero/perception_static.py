@@ -1,0 +1,64 @@
+"""Offline RGB-D cable candidate extraction; outputs require human review."""
+import cv2
+import numpy as np
+
+
+class PerceptionError(ValueError):
+    pass
+
+
+def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0.):
+    import pyrealsense2 as rs
+    bgr = np.asarray(bgr); depth_mm = np.asarray(depth_mm)
+    T = np.asarray(T_base_cam, dtype=float)
+    lo = np.asarray(workspace_min, dtype=float); hi = np.asarray(workspace_max, dtype=float)
+    if bgr.ndim != 3 or bgr.shape[2] != 3 or depth_mm.shape != bgr.shape[:2] or T.shape != (4, 4):
+        raise PerceptionError('invalid RGB-D input')
+    if not np.isfinite(T).all() or not np.isfinite(lo).all() or not np.isfinite(hi).all():
+        raise PerceptionError('invalid transform or workspace')
+    i = rs.intrinsics()
+    i.width = int(intrinsics['width']); i.height = int(intrinsics['height'])
+    i.fx = float(intrinsics['fx']); i.fy = float(intrinsics['fy'])
+    i.ppx = float(intrinsics['cx']); i.ppy = float(intrinsics['cy'])
+    model = str(intrinsics.get('model', 'none')).split('.')[-1]
+    models = {'none': rs.distortion.none, 'inverse_brown_conrady': rs.distortion.inverse_brown_conrady,
+              'brown_conrady': rs.distortion.brown_conrady}
+    if model not in models:
+        raise PerceptionError(f'unsupported camera distortion {model}')
+    i.model = models[model]; i.coeffs = [float(x) for x in intrinsics.get('coeffs', [0]*5)[:5]]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    green = cv2.inRange(hsv, np.array([35, 70, 45], np.uint8), np.array([90, 255, 255], np.uint8)) > 0
+    # A fallback is deliberately conservative: depth and workspace still have to agree.
+    foreground = (hsv[:, :, 2] > 55) & (hsv[:, :, 1] > 20)
+    for label, mask in (('green', green), ('foreground', foreground)):
+        mask &= np.isfinite(depth_mm) & (depth_mm > 0)
+        ys, xs = np.nonzero(mask)
+        if len(xs) < 30: continue
+        cam = np.array([rs.rs2_deproject_pixel_to_point(i, [float(x), float(y)], float(depth_mm[y, x])/1000.)
+                        for y, x in zip(ys, xs)])
+        pts = cam @ T[:3, :3].T + T[:3, 3]
+        valid = ((pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0]) & (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1]) &
+                 (pts[:, 2] >= table_z + .002) & (pts[:, 2] <= table_z + .045))
+        binary = np.zeros(depth_mm.shape, np.uint8); binary[ys[valid], xs[valid]] = 255
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+        if count <= 1: continue
+        component = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        selected = valid & (labels[ys, xs] == component)
+        if np.count_nonzero(selected) < 30: continue
+        pts = pts[selected]; xy_pixels = np.column_stack((xs[selected], ys[selected]))
+        mean = np.median(pts[:, :2], axis=0)
+        _, _, vh = np.linalg.svd(pts[:, :2] - mean, full_matrices=False)
+        axis = vh[0]; projection = (pts[:, :2] - mean) @ axis
+        extent = np.percentile(projection, [15, 85])
+        central = np.abs(projection - np.mean(extent)) <= max(.025, .25 * (extent[1] - extent[0]))
+        if np.count_nonzero(central) < 10: continue
+        local = pts[central]; pixel = np.median(xy_pixels[central], axis=0).astype(int)
+        _, _, local_v = np.linalg.svd(local[:, :2] - np.mean(local[:, :2], axis=0), full_matrices=False)
+        tangent = float(np.arctan2(local_v[0, 1], local_v[0, 0]))
+        return {'point_xyz_m': np.median(local, axis=0).tolist(), 'pixel_xy': pixel.tolist(),
+                'tangent_yaw': tangent, 'grasp_yaw': tangent + np.pi/2,
+                'point_count': int(len(pts)), 'thickness_m': float(np.ptp(local[:, 2])),
+                'confidence': min(1., len(pts) / 500.), 'segmentation': label,
+                'mask': (labels == component).astype(np.uint8) * 255}
+    raise PerceptionError('no sufficiently large cable candidate in the workspace height band')

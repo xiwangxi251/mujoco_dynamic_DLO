@@ -28,7 +28,7 @@ class MockNeroBackend:
     def close(self): pass
     def send_move_js(self,q_rad): self.q=list(q_rad)
     def set_gripper(self,width_m,force_n): self.width=float(width_m)
-    def state(self): return RobotState(list(self.q),[.35,0,.3,0,0,0],self.width,'mock','mock',[False]*7,[False]*7,time.perf_counter_ns(),time.time_ns(),100.)
+    def state(self): return RobotState(list(self.q),[-.30,.20,.10,0,0,0],self.width,'mock','mock',[False]*7,[False]*7,time.perf_counter_ns(),time.time_ns(),100.)
 
 _can_guard_lock = threading.Lock()
 
@@ -226,6 +226,24 @@ class RealNeroBackend:
         velocity=self._governor.validate_stage2_jog(state,q_rad,.02,origin=self._origin,previous_target=self._previous,previous_velocity=self._velocity)
         with self._allow_output(): self.robot.move_js([float(x) for x in q_rad])
         self._previous=list(q_rad); self._velocity=velocity; self._last_send_ns=now
+
+    def send_move_js_trajectory_point(self,q_rad,*,max_vel=.15,max_accel=.25,tracking_tol=.18):
+        if not self._prepared: raise RuntimeError('streaming not prepared')
+        state=self._checked_state(allow_singularity=False)
+        self._governor.check(state,kind='trajectory',read_only=False)
+        now=time.perf_counter_ns(); dt=(now-self._last_send_ns)/1e9
+        if not .015<=dt<=self.cfg.feedback_timeout_s: raise RuntimeError(f'invalid streaming interval: {dt:.4f}s')
+        if len(q_rad)!=7 or any(not math.isfinite(float(x)) for x in q_rad): raise RuntimeError('invalid joint target')
+        for q,lo,hi in zip(q_rad,self.cfg.joint_min_rad,self.cfg.joint_max_rad):
+            if not lo+self.cfg.joint_margin_rad<=q<=hi-self.cfg.joint_margin_rad: raise RuntimeError('joint margin violated')
+        if max(abs(a-b) for a,b in zip(state.q_rad,self._previous))>tracking_tol:
+            self._governor.latch.trigger(); raise RuntimeError('trajectory tracking error exceeded')
+        if any(abs(q-p)/dt>max_vel+1e-6 for q,p in zip(q_rad,self._previous)): raise RuntimeError('real-time trajectory velocity exceeded')
+        next_vel=[(q-p)/.02 for q,p in zip(q_rad,self._previous)]
+        if any(abs(a-b)/.02>max_accel+1e-6 for a,b in zip(next_vel,self._velocity)): raise RuntimeError('trajectory acceleration exceeded')
+        with self._allow_output(): self.robot.move_js([float(x) for x in q_rad])
+        self._previous=list(q_rad); self._velocity=next_vel; self._last_send_ns=now
+        return state
 
     def try_measured_hold(self):
         if not self._prepared: raise RuntimeError('streaming not prepared')

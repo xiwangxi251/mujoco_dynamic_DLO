@@ -151,8 +151,26 @@ def main():
     h=sub.add_parser('hold-verify'); h.add_argument('--seconds',type=float,default=2.); h.add_argument('--mock',action='store_true'); h.add_argument('--allow-singularity-joint-jog',action='store_true'); h.add_argument('--claim-idle-ethernet',action='store_true')
     j=sub.add_parser('jog-joint'); j.add_argument('--joint',type=int,required=True); j.add_argument('--delta',type=float,required=True); j.add_argument('--mock',action='store_true'); j.add_argument('--allow-singularity-joint-jog',action='store_true'); j.add_argument('--claim-idle-ethernet',action='store_true')
     sub.add_parser('estop-status'); sub.add_parser('estop-reset')
+    capture=sub.add_parser('calib-capture'); capture.add_argument('--camera',choices=('top','wrist'),required=True); capture.add_argument('--session',required=True); capture.add_argument('--board-spec'); capture.add_argument('--min-corners',type=int,default=12)
+    solve=sub.add_parser('calib-solve'); solve.add_argument('--camera',choices=('top','wrist'),required=True); solve.add_argument('--session',required=True); solve.add_argument('--board-spec'); solve.add_argument('--out')
+    workspace=sub.add_parser('record-workspace'); workspace.add_argument('--out',required=True)
+    preview=sub.add_parser('preview-grasp'); preview.add_argument('--out',required=True)
+    run_grasp=sub.add_parser('run-static-grasp'); run_grasp.add_argument('--plan',required=True); run_grasp.add_argument('--hover-only',action='store_true'); run_grasp.add_argument('--claim-idle-ethernet',action='store_true')
     args=parser.parse_args(); cfg=load_config()
     if getattr(args,'seconds',1)<=0: parser.error('seconds must be positive')
+    if args.cmd=='preview-grasp':
+        from .static_grasp import preview_grasp
+        return preview_grasp(cfg,args.out)
+    if args.cmd=='run-static-grasp':
+        from .static_grasp import run_static_grasp
+        return run_static_grasp(cfg,args.plan,hover_only=args.hover_only,claim_idle_ethernet=args.claim_idle_ethernet)
+    if args.cmd in ('calib-capture','calib-solve','record-workspace'):
+        from . import calib_capture
+        if args.cmd=='calib-capture': return calib_capture.capture(args.camera,args.session,cfg,args.board_spec,args.min_corners)
+        if args.cmd=='record-workspace': return calib_capture.record_workspace(args.out,cfg)
+        import uuid
+        out=args.out or (calib_capture.TEMP_ROOT/('solve_'+args.camera+'_'+uuid.uuid4().hex))
+        return print(json.dumps(calib_capture.solve(args.camera,args.session,out,args.board_spec),ensure_ascii=False))
     if args.cmd in ('test-gripper','hold-verify','jog-joint'): return stage2_mock(args,cfg)
     if args.cmd=='estop-status': return print(json.dumps({'estop_latched':EstopLatch(cfg.estop_file).latched,'path':cfg.estop_file}))
     if args.cmd=='estop-reset': return estop_reset(cfg)
