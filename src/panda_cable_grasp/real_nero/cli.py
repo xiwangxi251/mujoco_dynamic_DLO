@@ -156,6 +156,7 @@ def main():
     workspace=sub.add_parser('record-workspace'); workspace.add_argument('--out',required=True)
     preview=sub.add_parser('preview-grasp'); preview.add_argument('--out',required=True)
     run_grasp=sub.add_parser('run-static-grasp'); run_grasp.add_argument('--plan',required=True); run_grasp.add_argument('--hover-only',action='store_true'); run_grasp.add_argument('--claim-idle-ethernet',action='store_true')
+    ready=sub.add_parser('go-ready'); ready.add_argument('--open-gripper',action='store_true'); ready.add_argument('--claim-idle-ethernet',action='store_true')
     args=parser.parse_args(); cfg=load_config()
     if getattr(args,'seconds',1)<=0: parser.error('seconds must be positive')
     if args.cmd=='preview-grasp':
@@ -164,6 +165,9 @@ def main():
     if args.cmd=='run-static-grasp':
         from .static_grasp import run_static_grasp
         return run_static_grasp(cfg,args.plan,hover_only=args.hover_only,claim_idle_ethernet=args.claim_idle_ethernet)
+    if args.cmd=='go-ready':
+        from .static_grasp import go_ready
+        return go_ready(cfg,open_gripper=args.open_gripper,claim_idle_ethernet=args.claim_idle_ethernet)
     if args.cmd in ('calib-capture','calib-solve','record-workspace'):
         from . import calib_capture
         if args.cmd=='calib-capture': return calib_capture.capture(args.camera,args.session,cfg,args.board_spec,args.min_corners)

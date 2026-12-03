@@ -7,8 +7,32 @@ class PerceptionError(ValueError):
     pass
 
 
+def _camera_rays(xs, ys, intrinsics):
+    """Vectorized RealSense deprojection at unit optical-axis depth."""
+    model = str(intrinsics.get('model', 'none')).split('.')[-1]
+    if model not in ('none', 'inverse_brown_conrady', 'brown_conrady'):
+        raise PerceptionError(f'unsupported camera distortion {model}')
+    fx, fy = float(intrinsics['fx']), float(intrinsics['fy'])
+    coeffs = np.asarray(intrinsics.get('coeffs', [0]*5)[:5], dtype=float)
+    if (fx <= 0 or fy <= 0 or not np.isfinite([fx, fy, intrinsics['cx'], intrinsics['cy']]).all()
+            or coeffs.shape != (5,) or not np.isfinite(coeffs).all()):
+        raise PerceptionError('invalid camera intrinsics')
+    xo = (xs.astype(float) - float(intrinsics['cx'])) / fx
+    yo = (ys.astype(float) - float(intrinsics['cy'])) / fy
+    x, y = xo.copy(), yo.copy()
+    if model != 'none':
+        k1, k2, p1, p2, k3 = coeffs
+        for _ in range(10):
+            r2 = x*x + y*y
+            icdist = 1. / (1. + ((k3*r2 + k2)*r2 + k1)*r2)
+            xq, yq = (x / icdist, y / icdist) if model == 'inverse_brown_conrady' else (x, y)
+            dx = 2*p1*xq*yq + p2*(r2 + 2*xq*xq)
+            dy = 2*p2*xq*yq + p1*(r2 + 2*yq*yq)
+            x, y = (xo - dx)*icdist, (yo - dy)*icdist
+    return np.column_stack((x, y, np.ones_like(x)))
+
+
 def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0.):
-    import pyrealsense2 as rs
     bgr = np.asarray(bgr); depth_mm = np.asarray(depth_mm)
     T = np.asarray(T_base_cam, dtype=float)
     lo = np.asarray(workspace_min, dtype=float); hi = np.asarray(workspace_max, dtype=float)
@@ -16,29 +40,27 @@ def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace
         raise PerceptionError('invalid RGB-D input')
     if not np.isfinite(T).all() or not np.isfinite(lo).all() or not np.isfinite(hi).all():
         raise PerceptionError('invalid transform or workspace')
-    i = rs.intrinsics()
-    i.width = int(intrinsics['width']); i.height = int(intrinsics['height'])
-    i.fx = float(intrinsics['fx']); i.fy = float(intrinsics['fy'])
-    i.ppx = float(intrinsics['cx']); i.ppy = float(intrinsics['cy'])
-    model = str(intrinsics.get('model', 'none')).split('.')[-1]
-    models = {'none': rs.distortion.none, 'inverse_brown_conrady': rs.distortion.inverse_brown_conrady,
-              'brown_conrady': rs.distortion.brown_conrady}
-    if model not in models:
-        raise PerceptionError(f'unsupported camera distortion {model}')
-    i.model = models[model]; i.coeffs = [float(x) for x in intrinsics.get('coeffs', [0]*5)[:5]]
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    green = cv2.inRange(hsv, np.array([35, 70, 45], np.uint8), np.array([90, 255, 255], np.uint8)) > 0
+    green = cv2.inRange(hsv, np.array([38, 110, 50], np.uint8), np.array([88, 255, 255], np.uint8)) > 0
     # A fallback is deliberately conservative: depth and workspace still have to agree.
     foreground = (hsv[:, :, 2] > 55) & (hsv[:, :, 1] > 20)
     for label, mask in (('green', green), ('foreground', foreground)):
         mask &= np.isfinite(depth_mm) & (depth_mm > 0)
         ys, xs = np.nonzero(mask)
         if len(xs) < 30: continue
-        cam = np.array([rs.rs2_deproject_pixel_to_point(i, [float(x), float(y)], float(depth_mm[y, x])/1000.)
-                        for y, x in zip(ys, xs)])
-        pts = cam @ T[:3, :3].T + T[:3, 3]
-        valid = ((pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0]) & (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1]) &
-                 (pts[:, 2] >= table_z + .002) & (pts[:, 2] <= table_z + .045))
+        rays = _camera_rays(xs, ys, intrinsics) @ T[:3, :3].T
+        measured = rays * (depth_mm[ys, xs, None] / 1000.) + T[:3, 3]
+        if label == 'green':
+            with np.errstate(divide='ignore', invalid='ignore'):
+                distance = (table_z + .006 - T[2, 3]) / rays[:, 2]
+                pts = rays * distance[:, None] + T[:3, 3]
+            valid = (np.isfinite(pts).all(axis=1) & (distance > 0) &
+                     (measured[:, 2] >= table_z - .035) & (measured[:, 2] <= table_z + .055))
+        else:
+            pts = measured
+            valid = (pts[:, 2] >= table_z + .002) & (pts[:, 2] <= table_z + .045)
+        valid &= ((pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0]) &
+                  (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1]))
         binary = np.zeros(depth_mm.shape, np.uint8); binary[ys[valid], xs[valid]] = 255
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)

@@ -8,7 +8,7 @@ velocity_rad_s: 0.10
 acceleration_rad_s2: 0.15
 tracking_tol_rad: 0.06
 feedback_timeout_s: 0.15
-tcp_offset_m_rad: [-0.1755, 0.0, -0.0235, 0.0, 0.0, 0.0]
+tcp_offset_m_rad: [-0.1710, 0.0, -0.0235, 0.0, 0.0, 0.0]
 open_width_m: 0.07
 gripper_speed_m_s: 0.02
 gripper_force_n: 1.0
@@ -16,11 +16,11 @@ gripper_force_n: 1.0
 joint_min_rad: [-2.70526, -1.74, -2.75, -1.01, -2.75, -0.73, -1.5708]
 joint_max_rad: [2.70526, 1.74, 2.75, 2.14, 2.75, 0.95, 1.5708]
 joint_margin_rad: 0.02
-workspace_min_m: [-0.45, -0.12, -0.008]
-tcp_min: [-0.45, -0.12, -0.008]
-workspace_max_m: [-0.16, 0.48, 0.35]
-tcp_max: [-0.16, 0.48, 0.35]
-table_min_z_m: -0.008
+workspace_min_m: [-0.45, -0.12, 0.001]
+tcp_min: [-0.45, -0.12, 0.001]
+workspace_max_m: [-0.16, 0.48, 0.45]
+tcp_max: [-0.16, 0.48, 0.45]
+table_min_z_m: 0.001
 tcp_reviewed: true
 workspace_reviewed: true
 joint_limits_reviewed: true
@@ -40,5 +40,5 @@ top_calibration_date: '2026-12-02'
 top_consistency_mm: 2.43
 top_consistency_deg: 0.87
 top_leave_one_out_mm: 2.83
-ready_pose_q_rad: [0.13439035240356337, 0.6486167099186527, -1.1660893798424514, 1.5808668765789038, 0.244695161129605, -0.699318524689088, 1.191518827044009]
+ready_pose_q_rad: [-1.396, 0.30, 0.796, 1.25, -0.10, -0.40, 0.61]
 T_base_cam: [[-0.02290717479312107, -0.4649586142540289, 0.8850360152976662, -0.7780087212296035], [-0.9996254219006717, 0.023913647655418063, -0.013309896532902044, 0.29079431153014307], [-0.014975888384380964, -0.8850093923155764, -0.4653322450468191, 0.5410154420519105], [0.0, 0.0, 0.0, 1.0]]

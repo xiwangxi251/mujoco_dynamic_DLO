@@ -161,6 +161,42 @@ def test_prepare_pose_drift_rejects_seed(tmp_path):
  with pytest.raises(RuntimeError,match='pose drift after'): b.prepare_streaming([0.]*7)
  assert all(e[0]!='move_js' for e in events)
 
+@pytest.mark.parametrize('drift,allowed', [(.007, True), (.009, False)])
+def test_confirmation_drift_is_bounded_and_uses_measured_seed(tmp_path, drift, allowed):
+ b,events,_=make_fake_backend(tmp_path); original=b.state
+ b.state=lambda:dataclasses.replace(original(),q_rad=[drift]+[0.]*6,motion_status=0)
+ if allowed:
+  state=b.prepare_streaming([0.]*7,allow_confirmation_drift=True)
+  assert state.q_rad[0]==drift and events[-1]==('move_js',[drift]+[0.]*6)
+ else:
+  with pytest.raises(RuntimeError,match='pose drift before'): b.prepare_streaming([0.]*7,allow_confirmation_drift=True)
+  assert not events
+
+@pytest.mark.parametrize('failures', [1, 2])
+def test_can_open_retries_once_with_cleanup(monkeypatch, failures):
+ from pyAgxArm import AgxArmFactory
+ from panda_cable_grasp.real_nero import robot
+ from pyAgxArm.protocols.can_protocol.comms.can_comm import CanCommImpl
+ from can.interfaces.gs_usb import GsUsbBus
+ events=[]; originals=(CanCommImpl.send,GsUsbBus.send)
+ class Fake:
+  class OPTIONS:
+   class EFFECTOR: AGX_GRIPPER='gripper'
+  def init_effector(self,_): return object()
+  def connect(self):
+   events.append('connect')
+   if events.count('connect') <= failures: raise RuntimeError('Failed to open CAN bus')
+  def disconnect(self): events.append('disconnect')
+ monkeypatch.setattr(AgxArmFactory,'create_arm',lambda *_:Fake())
+ monkeypatch.setattr(robot.time,'sleep',lambda seconds: events.append(('sleep',seconds)))
+ b=RealNeroBackend(load_config())
+ if failures==1:
+  b.connect(); b.close()
+ else:
+  with pytest.raises(RuntimeError,match='其他终端.*USB-CAN'): b.connect()
+ assert events==['connect','disconnect',('sleep',.3),'connect','disconnect']
+ assert (CanCommImpl.send,GsUsbBus.send)==originals
+
 def test_interrupt_attempts_measured_hold_then_latches(tmp_path):
  from panda_cable_grasp.real_nero.operations import execute_real
  cfg=load_config(); latch=EstopLatch(tmp_path/'stop'); state=MockNeroBackend().state(); events=[]
@@ -291,7 +327,8 @@ def test_robot_state_requires_all_packet_groups_to_advance():
  status.timestamp=2.;grip.timestamp=2.
  state=b.state()
  assert state is not None and state.tcp_pose_source=='configured_offset_not_independently_verified'
- assert state.tcp_pose_m_rad[0]==pytest.approx(.1745)
+ assert state.tcp_pose_m_rad[0]==pytest.approx(.1790)
+ assert state.tcp_pose_m_rad[2]==pytest.approx(.2765)
 
 def test_real_cli_yes_routes_only_to_fake(monkeypatch,tmp_path):
  import panda_cable_grasp.real_nero.cli as cli

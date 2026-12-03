@@ -58,7 +58,9 @@ def preview_grasp(cfg, out):
                           cfg.workspace_min_m, cfg.workspace_max_m, cfg.table_z_m)
     raw_target = np.asarray(result['point_xyz_m'], dtype=float)
     clamped_target = raw_target.copy()
-    clamped_target[2] = max(float(raw_target[2]) - 0.010, float(cfg.table_min_z_m) + 0.003)
+    # raw_target[2] is the top surface of the cable; aim fingertip ~3 mm below top surface,
+    # strictly clamped >= table_min_z_m + 1 mm (+2 mm above desk pad) so jaws wrap the belly safely.
+    clamped_target[2] = max(float(raw_target[2]) - 0.003, float(cfg.table_min_z_m) + 0.001)
     result['raw_point_xyz_m'] = raw_target.tolist()
     result['clamped_grasp_xyz_m'] = clamped_target.tolist()
 
@@ -171,8 +173,9 @@ class _TopVideoRecorder:
             self.thread.join(timeout=3.0)
 
 
-def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_vel, max_accel, traj_file):
-    samples = plan_joint_trajectory(q_start, q_goal, dt=0.02, max_vel=max_vel, max_accel=max_accel)
+def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_vel, max_accel, traj_file, samples=None, require_reached=False):
+    if samples is None:
+        samples = plan_joint_trajectory(q_start, q_goal, dt=0.02, max_vel=max_vel, max_accel=max_accel)
     winmm = ctypes.windll.winmm if os.name == 'nt' else None
     if winmm:
         winmm.timeBeginPeriod(1)
@@ -201,23 +204,145 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
                 'cmd_q_rad': [float(x) for x in target], 'meas_q_rad': list(state.q_rad),
                 'meas_tcp': list(state.tcp_pose_m_rad), 'gripper_width_m': state.gripper_width_m,
             }) + '\n')
-        # Settle briefly at goal while holding target
-        settle_end = time.monotonic() + 1.0
-        while time.monotonic() < settle_end:
+        # Stop sending once close: repeated move_js can keep motion_status active.
+        settle_end = time.monotonic() + 2.5
+        hold_end = time.monotonic() + 1.0
+        next_send = time.monotonic() + .02
+        reached = False
+        final_err = None
+        final_motion_status = None
+        while time.monotonic() < hold_end:
             if latch.latched:
                 raise SafetyError('estop latched')
             last_ns = getattr(backend, '_last_send_ns', 0)
-            while last_ns and (time.perf_counter_ns() - last_ns) < 19_000_000:
+            while (time.monotonic() < next_send or
+                   (last_ns and (time.perf_counter_ns() - last_ns) < 20_000_000)):
+                if latch.latched:
+                    raise SafetyError('estop latched')
                 time.sleep(0.0005)
+            if time.monotonic() >= hold_end:
+                break
             state = backend.send_move_js_trajectory_point(
                 list(q_goal), max_vel=0.15, max_accel=0.25
             )
-            if max(abs(a - b) for a, b in zip(state.q_rad, q_goal)) < 0.015 and state.motion_status == 0:
+            next_send = time.monotonic() + .02
+            final_err = max(abs(a - b) for a, b in zip(state.q_rad, q_goal))
+            final_motion_status = state.motion_status
+            max_err = max(max_err, final_err)
+            if final_err < 0.015:
                 break
+        # _checked_state reads backend.state() and checks freshness, faults and latch.
+        while time.monotonic() < settle_end:
+            if latch.latched:
+                raise SafetyError('estop latched')
+            state = backend._checked_state()
+            final_err = max(abs(a - b) for a, b in zip(state.q_rad, q_goal))
+            final_motion_status = state.motion_status
+            max_err = max(max_err, final_err)
+            if final_err < .015 and final_motion_status == 0:
+                reached = True
+                break
+            time.sleep(.02)
+        if require_reached and not reached:
+            raise SafetyError(f'{phase}: goal not reached; max_err_rad={final_err}, motion_status={final_motion_status}')
         return max_err
     finally:
         if winmm:
             winmm.timeEndPeriod(1)
+
+
+def _ready_trajectory(cfg, kinematics, start):
+    from .ik import plan_joint_trajectory
+    start = np.asarray(start, dtype=float)
+    goal = np.asarray(cfg.ready_pose_q_rad, dtype=float)
+    for q in (start, goal):
+        if q.shape != (7,) or not np.isfinite(q).all() or np.any(q < kinematics.lower) or np.any(q > kinematics.upper):
+            raise SafetyError('ready trajectory joint margin violated')
+    samples = plan_joint_trajectory(start, goal, max_vel=.12, max_accel=.18)
+    for q in samples:
+        point, _ = kinematics.fk(q)
+        if (not np.isfinite(point).all() or np.any(point < cfg.workspace_min_m) or
+                np.any(point > cfg.workspace_max_m) or point[2] < cfg.table_min_z_m):
+            raise SafetyError('ready trajectory outside workspace or below table')
+    return samples
+
+
+def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False):
+    import io
+    from .cli import confirm_operator
+    from .ik import NeroKinematics
+    if not sys.stdin.isatty():
+        raise RuntimeError('interactive TTY confirmation required')
+    latch = EstopLatch(cfg.estop_file)
+    if latch.latched:
+        raise SafetyError('estop latched')
+    preview = RealNeroBackend(cfg, read_only=True)
+    try:
+        preview.connect()
+        initial = read_initial(preview)
+    finally:
+        preview.close()
+    if initial.motion_status != 0:
+        raise SafetyError('stationary motion status required')
+    kinematics = NeroKinematics(cfg)
+    _ready_trajectory(cfg, kinematics, initial.q_rad)
+    start_xyz = kinematics.fk(initial.q_rad)[0].tolist()
+    goal_xyz = kinematics.fk(cfg.ready_pose_q_rad)[0].tolist()
+    summary_text = json.dumps({'operation': 'go-ready', 'initial_q_rad': initial.q_rad,
+        'initial_tcp_xyz_m': start_xyz, 'target_q_rad': cfg.ready_pose_q_rad,
+        'target_tcp_xyz_m': goal_xyz, 'open_gripper': open_gripper,
+        'claim_idle_ethernet': claim_idle_ethernet}, ensure_ascii=False)
+    confirm_operator(summary_text)
+    cfg_exec = dataclasses.replace(cfg, read_only=False)
+    backend = RealNeroBackend(cfg_exec, read_only=False)
+    backend.set_governor(SafetyGovernor(cfg_exec, latch))
+    result = {'operation': 'go-ready', 'status': 'started'}
+    try:
+        if latch.latched: raise SafetyError('estop latched')
+        backend.connect()
+        read_initial(backend)
+        prepared = backend.prepare_streaming(initial.q_rad, claim_idle_ethernet=claim_idle_ethernet,
+                                             allow_confirmation_drift=True)
+        _ready_trajectory(cfg, kinematics, prepared.q_rad)
+        if open_gripper:
+            backend.set_gripper(cfg.open_width_m, cfg.gripper_force_n)
+            release_start = time.monotonic()
+            release_deadline = release_start + 1.0
+            while True:
+                if latch.latched: raise SafetyError('estop latched')
+                current = backend._checked_state()
+                if max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .015:
+                    raise SafetyError('pose drift after setup or gripper operation')
+                now = time.monotonic()
+                if now - release_start >= .5 and current.motion_status == 0:
+                    break
+                if now >= release_deadline:
+                    raise SafetyError('arm did not become stationary after gripper operation')
+                time.sleep(min(.02, release_deadline - now))
+        else:
+            current = read_initial(backend)
+            if current.motion_status != 0 or max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .001:
+                raise SafetyError('pose drift after setup or gripper operation')
+        samples = _ready_trajectory(cfg, kinematics, current.q_rad)
+        backend._previous = list(current.q_rad); backend._velocity = [0.] * 7
+        backend._last_send_ns = time.perf_counter_ns()
+        max_error = _stream_segment(backend, latch, current.q_rad, cfg.ready_pose_q_rad,
+                                    phase='go_ready', target_xyz=goal_xyz, max_vel=.12, max_accel=.18,
+                                    traj_file=io.StringIO(), samples=samples, require_reached=True)
+        final = read_initial(backend)
+        result.update(status='completed', max_tracking_error_rad=max_error,
+                      final_tcp_xyz_m=final.tcp_pose_m_rad[:3], tx_frames=backend.tx_frames)
+        return result
+    except BaseException as exc:
+        if backend._prepared:
+            try: backend.try_measured_hold()
+            except Exception as hold_error: exc.add_note(f'measured hold failed: {hold_error}')
+            latch.trigger()
+        result.update(status='error', exception=f'{type(exc).__name__}: {exc}', tx_frames=backend.tx_frames)
+        raise
+    finally:
+        backend.close()
+        print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
 def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=False):
@@ -252,7 +377,8 @@ def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=Fa
         'lift_xyz': wp['lift']['tcp_xyz_m'],
         'run_dir': str(run_dir),
     }
-    print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    summary_text = json.dumps(summary, indent=2, ensure_ascii=False)
+    print(summary_text, flush=True)
     if input('Type YES to execute real robot motion: ') != 'YES':
         raise RuntimeError('operator did not confirm')
 
@@ -268,7 +394,7 @@ def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=Fa
         backend.connect()
         read_initial(backend)
         prepared = backend.prepare_streaming(initial.q_rad, allow_singularity_joint_jog=False,
-                                             claim_idle_ethernet=claim_idle_ethernet)
+                                             claim_idle_ethernet=claim_idle_ethernet, allow_confirmation_drift=True)
         with (run_dir / 'trajectory.jsonl').open('w', encoding='utf-8') as traj_file:
             # 1. Open gripper
             backend.set_gripper(0.07, 1.0)
