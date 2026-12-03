@@ -21,6 +21,26 @@ def test_workspace_and_table_clearance_rejected():
             k.solve(k.cfg.ready_pose_q_rad, target, 2.8)
 
 
+@pytest.mark.parametrize('unsafe', [False, True])
+def test_ik_fallback_and_actual_tcp_workspace(monkeypatch, unsafe):
+    import mujoco
+    from scipy.spatial.transform import Rotation
+    k = NeroKinematics()
+    target = np.array([-.30, .20, .003])
+    desired = np.column_stack(([0., 0., 1.], [0., -1., 0.], [1., 0., 0.]))
+    actual_rot = Rotation.from_rotvec([0., 0., np.deg2rad(3.)]).as_matrix() @ desired
+    point = target + np.array([.003, 0., -.0025 if unsafe else 0.])
+    monkeypatch.setattr(k, 'fk', lambda q: (point.copy(), actual_rot.copy()))
+    monkeypatch.setattr(mujoco, 'mj_jac', lambda *args: None)
+    if unsafe:
+        with pytest.raises(KinematicsError): k.solve(k.cfg.ready_pose_q_rad, target, 0.)
+    else:
+        result = k.solve(k.cfg.ready_pose_q_rad, target, 0.)
+        assert result['position_error_m'] == pytest.approx(.003)
+        assert result['orientation_error_deg'] == pytest.approx(3.)
+        assert np.all(np.array(result['q_rad']) >= k.lower) and np.all(np.array(result['q_rad']) <= k.upper)
+
+
 def test_quintic_joint_trajectory():
     start = np.zeros(7); goal = np.linspace(-.3, .3, 7)
     q = plan_joint_trajectory(start, goal)
@@ -47,10 +67,45 @@ def test_ready_pose_fk_and_trajectory_checks():
         lower, upper = k.lower, k.upper
         def fk(self, q):
             point, rotation = k.fk(q)
-            if .005 < q[0] - cfg.ready_pose_q_rad[0] < .025: point[2] = cfg.workspace_max_m[2] + .01
+            if .005 < q[0] - cfg.ready_pose_q_rad[0] < .025: point[2] = .651
             return point, rotation
     start[0] = cfg.ready_pose_q_rad[0] + .03
     with pytest.raises(SafetyError, match='workspace'): _ready_trajectory(cfg, UnsafeInterior(), start)
+
+
+def test_ready_trajectory_allows_intermediate_xy_but_not_endpoints_or_bad_height():
+    from panda_cable_grasp.real_nero.static_grasp import _ready_trajectory
+    from panda_cable_grasp.real_nero.safety import SafetyError
+    k=NeroKinematics(); cfg=k.cfg; start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.03
+    class Interior:
+        lower,upper=k.lower,k.upper
+        def __init__(self,case): self.case=case
+        def fk(self,q):
+            point,rotation=k.fk(q)
+            if .005 < q[0]-cfg.ready_pose_q_rad[0] < .025:
+                if self.case=='xy': point[0]=cfg.workspace_max_m[0]+.10
+                if self.case=='low': point[2]=cfg.table_min_z_m-.001
+                if self.case=='high': point[2]=.651
+            if self.case=='endpoint' and np.allclose(q,start,atol=1e-12,rtol=0):
+                point[0]=cfg.workspace_max_m[0]+.10
+            return point,rotation
+    assert len(_ready_trajectory(cfg,Interior('xy'),start))>2
+    for case in ('low','high','endpoint'):
+        with pytest.raises(SafetyError): _ready_trajectory(cfg,Interior(case),start)
+
+
+def test_ready_governor_scopes_xy_relaxation(tmp_path):
+    import dataclasses
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import SafetyGovernor, SafetyError, EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(),read_only=False); latch=EstopLatch(tmp_path/'estop')
+    state=dataclasses.replace(MockNeroBackend().state(),tcp_pose_m_rad=[0.,.2,.1,0.,0.,0.])
+    _ReadySafetyGovernor(cfg,latch).check(state,read_only=False)
+    with pytest.raises(SafetyError): SafetyGovernor(cfg,latch).check(state,read_only=False)
+    for z in (cfg.table_min_z_m-.001,.651):
+        with pytest.raises(SafetyError): _ReadySafetyGovernor(cfg,latch).workspace([0.,.2,z,0.,0.,0.])
 
 
 @pytest.mark.parametrize('open_gripper', [False, True])
@@ -111,6 +166,42 @@ def test_go_ready_cli_routes_flags(monkeypatch):
     monkeypatch.setattr(sg, 'go_ready', lambda cfg, **kwargs: calls.append(kwargs))
     cli.main()
     assert calls == [{'open_gripper': True, 'claim_idle_ethernet': True}]
+
+
+@pytest.mark.parametrize('drift,allowed',[(.009,True),(.020,False)])
+def test_go_ready_without_gripper_uses_latest_stationary_seed(monkeypatch,tmp_path,drift,allowed):
+    import dataclasses
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import SafetyError
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'estop'))
+    initial=dataclasses.replace(MockNeroBackend().state(),q_rad=list(cfg.ready_pose_q_rad),motion_status=0)
+    moved=list(initial.q_rad); moved[0]+=drift
+    current=dataclasses.replace(initial,q_rad=moved)
+    sent=[]
+    class Kin:
+        def __init__(self,cfg): pass
+        def fk(self,q): return np.array([-.3,.2,.1]),np.eye(3)
+    class Backend:
+        def __init__(self,cfg,read_only): self.read_only=read_only; self._prepared=False; self.tx_frames=0
+        def connect(self): pass
+        def close(self): pass
+        def set_governor(self,gov): pass
+        def prepare_streaming(self,*args,**kwargs): self._prepared=True; return initial
+        def try_measured_hold(self): sent.append('hold')
+    monkeypatch.setattr(sg,'NeroKinematics',Kin)
+    monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics',Kin)
+    monkeypatch.setattr(sg,'RealNeroBackend',Backend)
+    monkeypatch.setattr(sg,'read_initial',lambda backend:current if backend._prepared else initial)
+    monkeypatch.setattr(sg,'_ready_trajectory',lambda cfg,kin,start:np.asarray([start,cfg.ready_pose_q_rad]))
+    monkeypatch.setattr(sg,'_stream_segment',lambda backend,latch,start,*args,**kwargs:sent.append(list(start)) or 0.)
+    if allowed:
+        result=sg.go_ready(cfg,confirm_fn=lambda _:True)
+        assert result['status']=='completed' and sent==[moved]
+    else:
+        with pytest.raises(SafetyError,match='pose drift'): sg.go_ready(cfg,confirm_fn=lambda _:True)
+        assert sent==['hold']
 
 
 @pytest.mark.parametrize('drift,allowed', [(.005, True), (.03, False)])

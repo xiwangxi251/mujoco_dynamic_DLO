@@ -146,3 +146,58 @@ def test_grasp_callback_exception_never_constructs_write_backend(monkeypatch, tm
     with pytest.raises(RuntimeError,match='cancelled'):
         sg.run_static_grasp(cfg,plan,confirm_fn=refuse)
     assert calls == [True]
+
+
+def test_mouse_confirm_and_failed_preview_visible(console_server, monkeypatch):
+    from panda_cable_grasp.real_nero import static_grasp
+    console, base = console_server
+    html=requests.get(base+'/',timeout=3).text
+    assert 'confirmAccept' in html and 'safeCheck' in html and 'prompt(' not in html
+    def failed(cfg, folder):
+        folder.mkdir(parents=True)
+        (folder/'target_preview.jpg').write_bytes(b'jpeg test')
+        raise ValueError('IK unreachable')
+    monkeypatch.setattr(static_grasp,'preview_grasp',failed)
+    console.mock=False
+    assert post(console,base,'preview').status_code==202
+    state=wait_for(console,lambda s:s['task'] is None and bool(s['history']))
+    assert state['preview']['executable'] is False and 'IK unreachable' in state['preview']['planning_error'][0]
+    assert requests.get(base+'/api/preview-image',timeout=3).content==b'jpeg test'
+    assert post(console,base,'grasp',{'confirm':'YES'}).status_code==400
+
+
+@pytest.mark.parametrize('action', ['track-preview','track-only','dynamic-grasp'])
+def test_mock_dynamic_actions_and_soft_stop(console_server, action):
+    console, base = console_server
+    payload={'duration_s':.3,'max_vel_rad_s':.22}
+    if action!='track-preview': payload['confirm']='YES'
+    assert post(console,base,action,payload).status_code==202
+    if action!='track-preview':
+        state=wait_for(console,lambda s:s['pending'] is not None)
+        assert post(console,base,'confirm',{'confirm':'YES','id':state['pending']['id']}).status_code==200
+    wait_for(console,lambda s:s['dynamic_status'] is not None)
+    assert requests.get(base+'/api/dynamic-image',timeout=3).status_code==200
+    assert post(console,base,'stop-dynamic').status_code==200
+    state=wait_for(console,lambda s:s['task'] is None)
+    assert state['history'][-1]['result']=='stopped' and not state['estop_latched']
+
+
+@pytest.mark.parametrize('action',['track-only','dynamic-grasp'])
+def test_real_console_dynamic_routing_requires_confirmation(console_server, monkeypatch, action):
+    from panda_cable_grasp.real_nero import dynamic_grasp
+    console,base=console_server
+    console.mock=False
+    calls=[]
+    def fake_run(cfg,out,**kwargs):
+        calls.append((out,kwargs))
+        kwargs['confirm_fn']('{"actual_target":"mock"}')
+        return {'status':'completed','tx_frames':0}
+    monkeypatch.setattr(dynamic_grasp,'run_dynamic_grasp',fake_run)
+    assert post(console,base,action,{}).status_code==400
+    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':.601}).status_code==400
+    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':.60,'duration_s':1.}).status_code==202
+    state=wait_for(console,lambda s:s['pending'] is not None)
+    assert calls[0][1]['track_only']==(action=='track-only')
+    assert calls[0][1]['dyn_cfg'].max_vel_rad_s==.60
+    assert post(console,base,'confirm',{'confirm':'YES','id':state['pending']['id']}).status_code==200
+    wait_for(console,lambda s:s['task'] is None)

@@ -1,20 +1,1159 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NERO 本地操作控制台</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NERO 本地操作控制台</title>
 <style>
-:root{color-scheme:dark;font-family:system-ui,"Microsoft YaHei",sans-serif;background:#0b1118;color:#e4edf5}*{box-sizing:border-box}body{margin:0}header{position:sticky;top:0;z-index:2;background:#101b28;border-bottom:1px solid #2d4154;padding:12px 22px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:20px;margin:0 auto 0 0}h2{font-size:16px;color:#a8c8db;margin:0 0 12px}.badge{padding:6px 10px;border-radius:5px;background:#283f4d}.ok{color:#71e6ae}.danger{background:#b31525!important;color:white!important;font-weight:800;border-color:#ff7180!important}button{background:#244458;color:#eefaff;border:1px solid #537789;padding:11px 14px;border-radius:5px;cursor:pointer;font-size:14px}button:hover{filter:brightness(1.2)}button:disabled{opacity:.38;cursor:not-allowed}main{padding:18px 22px;display:grid;grid-template-columns:minmax(250px,340px) minmax(0,1fr);gap:16px}.panel{background:#111d29;border:1px solid #2a4051;border-radius:7px;padding:16px;margin-bottom:14px}.workflow button{width:100%;text-align:left;margin:4px 0}.hint{color:#f3c56c;font-size:13px;line-height:1.5}label{display:block;margin:13px 0}.preview{width:100%;max-height:520px;object-fit:contain;background:#080c11}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}pre{white-space:pre-wrap;overflow:auto;background:#080e15;padding:12px;border-radius:5px;max-height:240px;font-size:12px;line-height:1.45}#log{height:220px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid #273846;word-break:break-all}.scroll{overflow:auto}#error{color:#ff9b9b} @media(max-width:850px){main,.two{grid-template-columns:1fr}}
-</style></head><body>
-<header><h1>NERO 本地操作控制台 <span id="mock"></span></h1><span class="badge" id="task">连接中</span><span class="badge" id="estop">急停状态未知</span><button class="danger" id="stop">软急停 (E-STOP)</button><button id="reset">解除软急停</button><button id="monitor">只读查状态</button></header>
-<main><aside><section class="panel workflow"><h2>静态抓绳工作流</h2><button id="preview">1. 预览目标 (Preview)</button><button id="hover">2a. 悬停测试 (Hover Only)</button><button id="grasp">2b. 执行抓取 (Run Grasp)</button><label><input type="checkbox" id="open" checked> 先张开夹爪放下绳子</label><button id="ready">3. 一键松手复位 (Go Ready)</button><p class="hint">软急停仅请求软件锁存，不保证制动时间或物理停止。紧急情况使用实体急停。其他终端的任务不受本页面任务锁控制，请勿并发操作。</p><div id="error"></div></section><section class="panel"><h2>最新只读状态</h2><pre id="robot">尚未读取</pre></section></aside>
-<div><section class="panel"><h2>最新目标预览</h2><img id="image" class="preview" alt="尚无预览图"><pre id="details">尚无预览</pre></section><div class="two"><section class="panel"><h2>实时日志</h2><pre id="log"></pre></section><section class="panel"><h2>本次会话记录</h2><div id="counts" class="hint"></div><div class="scroll"><table><thead><tr><th>时间/编号</th><th>动作</th><th>结果</th><th>闭合 mm</th><th>最大误差 rad</th><th>产物目录</th></tr></thead><tbody id="history"></tbody></table></div></section></div></div></main>
+:root {
+  color-scheme: light;
+  --bg-0: #f3f6fb;
+  --bg-1: #ffffff;
+  --bg-2: #f8fafc;
+  --bg-3: #edf2f8;
+  --border: #d8e1ec;
+  --border-hi: #b7c6d9;
+  --text: #0f172a;
+  --muted: #55657a;
+  --accent: #2563eb;
+  --accent-hi: #1d4ed8;
+  --emerald: #059669;
+  --emerald-bg: #ecfdf5;
+  --amber: #d97706;
+  --amber-bg: #fffbeb;
+  --red: #dc2626;
+  --red-bg: #fef2f2;
+  --code-bg: #f1f5f9;
+  --code-text: #1e293b;
+  --radius: 10px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-0: #090d14;
+  --bg-1: #0f1622;
+  --bg-2: #151f2e;
+  --bg-3: #1c293c;
+  --border: #243449;
+  --border-hi: #36506f;
+  --text: #e6eef8;
+  --muted: #8aa0b8;
+  --accent: #3b82f6;
+  --accent-hi: #60a5fa;
+  --emerald: #10b981;
+  --emerald-bg: rgba(16, 185, 129, 0.14);
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.14);
+  --red: #ef4444;
+  --red-bg: rgba(239, 68, 68, 0.16);
+  --code-bg: #080d14;
+  --code-text: #c7d7ea;
+}
+* { box-sizing: border-box; }
+html, body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-0);
+  color: var(--text);
+  overflow: hidden;
+  font-size: 13px;
+}
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2a3c52; border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: #3e5878; }
+
+/* App Shell */
+.app { display: flex; flex-direction: column; height: 100vh; }
+
+/* Top Header */
+header {
+  height: 56px;
+  flex-shrink: 0;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 20;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  min-width: 0;
+}
+.brand-dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: linear-gradient(135deg, #38bdf8, #10b981);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.65);
+  flex-shrink: 0;
+}
+h1 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  margin: 0;
+  white-space: nowrap;
+}
+.tag-mock {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--amber-bg);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+.tag-mock:empty { display: none; }
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pill.running {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.4);
+  color: var(--accent);
+}
+.pill.ok {
+  background: var(--emerald-bg);
+  border-color: rgba(5, 150, 105, 0.35);
+  color: var(--emerald);
+}
+.pill.danger-pill {
+  background: var(--red-bg);
+  border-color: rgba(220, 38, 38, 0.55);
+  color: var(--red);
+  animation: pulse 1.4s infinite;
+}
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.35); }
+  50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+}
+
+/* Buttons */
+button {
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 8px;
+  border: 1px solid var(--border-hi);
+  background: var(--bg-3);
+  color: var(--text);
+  padding: 8px 13px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.08s, opacity 0.15s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { filter: brightness(0.96); border-color: var(--accent); }
+:root[data-theme="dark"] button:hover:not(:disabled) { filter: brightness(1.18); border-color: #4f739b; }
+button:active:not(:disabled) { transform: translateY(1px); }
+button:disabled { opacity: 0.42; cursor: not-allowed; }
+
+.btn-ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+  padding: 6px 10px;
+}
+.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--bg-2); }
+
+.btn-primary {
+  background: linear-gradient(180deg, #2563eb, #1d4ed8);
+  border-color: #2563eb;
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+
+.btn-emerald {
+  background: linear-gradient(180deg, #059669, #047857);
+  border-color: #059669;
+  color: #fff;
+}
+.btn-emerald:hover:not(:disabled) { filter: brightness(1.06); }
+
+.btn-amber {
+  background: var(--amber-bg);
+  border-color: rgba(217, 119, 6, 0.45);
+  color: var(--amber);
+}
+.btn-amber:hover:not(:disabled) { filter: brightness(0.96); }
+
+.btn-estop {
+  background: linear-gradient(180deg, #dc2626, #991b1b);
+  border-color: #f87171;
+  color: #fff;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  padding: 8px 16px;
+  box-shadow: 0 2px 14px rgba(220, 38, 38, 0.38);
+}
+.btn-estop:hover:not(:disabled) { background: linear-gradient(180deg, #ef4444, #b91c1c); }
+
+/* Split Body with Independent Scrollbars */
+.workspace {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+aside.sidebar {
+  width: 344px;
+  flex-shrink: 0;
+  background: var(--bg-1);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: width 0.22s ease, padding 0.22s ease, opacity 0.18s ease, border-color 0.22s ease;
+}
+aside.sidebar.collapsed {
+  width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  border-right-color: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+
+main.stage {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Collapsible Accordion Cards in Sidebar */
+details.card {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+details.card > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-3);
+  border-bottom: 1px solid transparent;
+  user-select: none;
+}
+details.card[open] > summary { border-bottom-color: var(--border); }
+details.card > summary::-webkit-details-marker { display: none; }
+details.card > summary .chev {
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.18s;
+}
+details.card[open] > summary .chev { transform: rotate(90deg); }
+.card-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card-body button { width: 100%; justify-content: flex-start; padding: 9px 12px; }
+.btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.btn-row button { justify-content: center; }
+
+/* Controls */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.val-chip {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(37, 99, 235, 0.1);
+  padding: 1px 7px;
+  border-radius: 5px;
+}
+input[type="range"] {
+  width: 100%;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+input[type="number"] {
+  width: 100%;
+  background: var(--bg-1);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+input[type="number"]:focus { outline: none; border-color: var(--accent); }
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  padding: 4px 2px;
+  cursor: pointer;
+  user-select: none;
+}
+.check-row input { accent-color: #059669; width: 15px; height: 15px; }
+
+.safety-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  background: var(--amber-bg);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.error-banner {
+  font-size: 12px;
+  color: var(--red);
+  background: var(--red-bg);
+  border: 1px solid rgba(220, 38, 38, 0.4);
+  border-radius: 8px;
+  padding: 8px 11px;
+  word-break: break-word;
+}
+.error-banner:empty { display: none; }
+
+/* Robot Mini KV Grid */
+.kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+.kv {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.kv.wide { grid-column: span 2; }
+.kv-k { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.kv-v {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+/* Right Stage: 6-Card Live Numeric KPI Strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+.kpi {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.kpi-label { font-size: 11px; color: var(--muted); font-weight: 600; letter-spacing: 0.2px; }
+.kpi-val {
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi-val.sm { font-size: 15px; padding-top: 3px; }
+.kpi-val.good { color: var(--emerald); }
+.kpi-val.warn { color: var(--amber); }
+.kpi-val.bad { color: var(--red); }
+.kpi-val.blue { color: var(--accent); }
+#kpiWindow { white-space: normal; overflow: visible; text-overflow: clip; }
+.kpi-sub {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Media Stage Card */
+.stage-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.stage-bar {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.seg {
+  display: inline-flex;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px;
+  gap: 3px;
+}
+.seg button {
+  background: transparent;
+  border: none;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 6px;
+}
+.seg button.active {
+  background: var(--bg-1);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+
+.preview-banner {
+  padding: 9px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.preview-banner.ok { background: var(--emerald-bg); color: var(--emerald); }
+.preview-banner.fail { background: var(--red-bg); color: var(--red); }
+.preview-banner[hidden] { display: none; }
+
+.viewport {
+  position: relative;
+  background: #05080d;
+  min-height: 360px;
+  max-height: 54vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.viewport img {
+  width: 100%;
+  height: 100%;
+  max-height: 54vh;
+  object-fit: contain;
+  display: block;
+}
+.viewport img[hidden] { display: none; }
+.empty-view {
+  color: #5b7088;
+  text-align: center;
+  padding: 40px 20px;
+  line-height: 1.7;
+  font-size: 13px;
+}
+.empty-view[hidden] { display: none; }
+
+/* Bottom Tabbed Drawer */
+.drawer {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.tab-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+}
+.tabs { display: flex; gap: 4px; }
+.tab-btn {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.tab-btn:hover:not(:disabled) { background: transparent; color: var(--text); }
+.tab-btn.active { color: #60a5fa; border-bottom-color: #3b82f6; }
+.tab-meta { font-size: 12px; color: var(--muted); }
+
+.tab-pane { padding: 12px 14px; }
+.tab-pane[hidden] { display: none; }
+
+pre.codebox {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 12px;
+  height: 220px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--code-text);
+}
+#log { height: 260px; padding-bottom: 28px; }
+.log-controls { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.log-controls label { margin: 0; white-space: nowrap; }
+.log-controls button { padding: 5px 8px; font-size: 12px; }
+
+.table-wrap { overflow: auto; max-height: 240px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th {
+  position: sticky; top: 0;
+  background: var(--bg-2);
+  color: var(--muted);
+  font-weight: 600;
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+  word-break: break-all;
+}
+.st-ok { color: var(--emerald); font-weight: 700; }
+.st-stop { color: var(--amber); font-weight: 700; }
+.st-err { color: var(--red); font-weight: 700; }
+
+/* Modal Backdrop & Confirm Box */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+}
+.modal-backdrop[hidden] { display: none; }
+.confirmbox {
+  position: fixed;
+  z-index: 50;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(560px, 92vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  border: 1px solid var(--border-hi);
+  border-radius: 14px;
+  padding: 20px 22px;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.28);
+}
+.confirmbox[hidden], label[hidden] { display: none; }
+.confirmbox h2 { margin: 0 0 12px; font-size: 16px; color: var(--text); }
+.confirmbox pre {
+  margin: 0 0 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  max-height: 44vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  color: var(--code-text);
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+@media (max-width: 1180px) {
+  .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 820px) {
+  aside.sidebar { width: 280px; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <button class="btn-ghost" id="toggleSidebar" title="折叠或展开左侧控制栏">◀ 控制栏</button>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>NERO 本地操作控制台</h1>
+      <span class="tag-mock" id="mock"></span>
+    </div>
+    <span class="pill" id="task">连接中…</span>
+    <span class="pill" id="estop">急停未知</span>
+    <button id="toggleTheme" class="btn-ghost" title="切换浅色/深色主题">🌙 深色</button>
+    <button id="monitor" class="btn-ghost">只读查状态</button>
+    <button id="reset">解除软急停</button>
+    <button class="btn-estop" id="stop">软急停 (E-STOP)</button>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" id="sidebar">
+      <div id="error" class="error-banner"></div>
+
+      <details class="card" open>
+        <summary><span>通用复位（静态 / 动态共用）</span><span class="chev">▶</span></summary>
+        <div class="card-body">
+          <label class="check-row"><input type="checkbox" id="open" checked> 复位前先张开夹爪放下绳子</label>
+          <button id="ready" class="btn-primary">一键松手复位 (Go Ready)</button>
+        </div>
+      </details>
+
+      <details class="card" open>
+        <summary><span>动态追绳 / 动态抓绳（方向 A）</span><span class="chev">▶</span></summary>
+        <div class="card-body">
+          <div class="field">
+            <div class="field-head">
+              <span>关节速度上限</span>
+              <span class="val-chip"><output id="dynVelocityValue">0.40</output> rad/s</span>
+            </div>
+            <input id="dynVelocity" type="range" min="0.15" max="0.60" step="0.05" value="0.40">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>持续时长（秒）</span></div>
+            <input id="dynDuration" type="number" min="1" max="120" value="15">
+          </div>
+          <button id="trackPreview" class="btn-primary">A1. 实时视觉测速（只读）</button>
+          <button id="trackOnly">A2. 悬空闭环追绳（10 cm）</button>
+          <button id="dynamicGrasp" class="btn-emerald">A3. 动态时机抓绳</button>
+          <button id="dynamicStop" class="btn-amber">软停止动态任务</button>
+        </div>
+      </details>
+
+      <details class="card" open>
+        <summary><span>静态抓绳工作流</span><span class="chev">▶</span></summary>
+        <div class="card-body">
+          <button id="preview" class="btn-primary">1. 预览目标 (Preview)</button>
+          <div class="btn-row">
+            <button id="hover">2a. 悬停测试</button>
+            <button id="grasp" class="btn-emerald">2b. 执行抓取</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="card">
+        <summary><span>机械臂最新只读状态</span><span class="chev">▶</span></summary>
+        <div class="card-body">
+          <div class="kv-grid" id="robotKv">
+            <div class="kv wide"><div class="kv-k">状态</div><div class="kv-v">点击顶部“只读查状态”读取</div></div>
+          </div>
+        </div>
+      </details>
+
+      <div class="safety-note">
+        软急停通过软件锁存生效，不保证物理制动时限；紧急情况请立即按实体 / NERO 网页红急停。请勿与其他终端 CLI 并发占用 CAN 或相机。
+      </div>
+    </aside>
+
+    <main class="stage">
+      <!-- 6 Live Numeric KPI Cards -->
+      <section class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">实时速率</div>
+          <div class="kpi-val blue" id="kpiSpeed">-- cm/s</div>
+          <div class="kpi-sub" id="kpiVel">vx -- / vy --</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">检测帧率</div>
+          <div class="kpi-val" id="kpiFps">-- fps</div>
+          <div class="kpi-sub" id="kpiPts">点数 --</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">目标坐标 (X, Y)</div>
+          <div class="kpi-val sm" id="kpiXY">-- , --</div>
+          <div class="kpi-sub" id="kpiRadius">距底座 r = -- cm</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">安全抓取环带</div>
+          <div class="kpi-val sm" id="kpiAnnulus">等待检测</div>
+          <div class="kpi-sub">有效半径 28.0 ~ 56.0 cm</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">夹爪 ↔ 目标距离</div>
+          <div class="kpi-val" id="kpiYaw">水平 -- cm</div>
+          <div class="kpi-sub" id="kpiWindow">3D -- cm · 偏航差 --° · 监测中</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">当前阶段</div>
+          <div class="kpi-val sm" id="kpiPhase">IDLE</div>
+          <div class="kpi-sub" id="kpiLost">丢帧 0</div>
+        </div>
+      </section>
+
+      <!-- Unified Large Camera Stage -->
+      <section class="stage-card">
+        <div class="stage-bar">
+          <div class="seg">
+            <button id="viewDynBtn" class="active">实时动态追踪</button>
+            <button id="viewStaticBtn">静态目标预览</button>
+          </div>
+          <div class="legend">
+            <span><i class="dot" style="background:#00e1ff"></i>绿绳轮廓</span>
+            <span><i class="dot" style="background:#ef4444"></i>实测点</span>
+            <span><i class="dot" style="background:#38bdf8"></i>前馈点</span>
+            <span><i class="dot" style="background:#facc15"></i>速度箭头</span>
+            <span><i class="dot" style="background:#22c55e"></i>夹爪开合 / 环带</span>
+          </div>
+        </div>
+        <div class="preview-banner" id="previewBanner" hidden></div>
+        <div class="viewport">
+          <img id="dynamicImage" alt="实时追踪画面" hidden>
+          <img id="image" alt="静态目标预览" hidden>
+          <div id="emptyView" class="empty-view">
+            点击左侧 <strong>A1. 实时视觉测速</strong> 查看 30 fps 实时追踪画面与数值指标，<br>
+            或点击 <strong>1. 预览目标</strong> 生成静态抓取规划图。
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Tabbed Drawer -->
+      <section class="drawer">
+        <div class="tab-bar">
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="logPane">实时日志</button>
+            <button class="tab-btn" data-tab="historyPane">本次会话记录</button>
+            <button class="tab-btn" data-tab="rawPane">原始遥测 JSON</button>
+          </div>
+          <div class="log-controls"><label><input type="checkbox" id="logAuto" checked> 自动滚到底部</label><button id="logBottom" type="button">跳到末尾</button><span class="tab-meta" id="counts"></span></div>
+        </div>
+        <div class="tab-pane" id="logPane">
+          <pre id="log" class="codebox"></pre>
+        </div>
+        <div class="tab-pane" id="historyPane" hidden>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间 / 编号</th>
+                  <th>动作</th>
+                  <th>结果</th>
+                  <th>闭合 (mm)</th>
+                  <th>最大误差 (rad)</th>
+                  <th>产物目录</th>
+                </tr>
+              </thead>
+              <tbody id="history"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="tab-pane" id="rawPane" hidden>
+          <pre id="rawJson" class="codebox">尚无数据</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modalBackdrop" hidden></div>
+<section class="confirmbox" id="confirmbox" role="dialog" aria-labelledby="confirmTitle" hidden>
+  <h2 id="confirmTitle">请核对操作参数</h2>
+  <pre id="confirmSummary"></pre>
+  <label id="safeLabel" class="check-row" hidden><input id="safeCheck" type="checkbox"> 我已确认机械臂、夹爪与周围环境安全</label>
+  <div class="modal-actions">
+    <button id="confirmCancel">取消</button>
+    <button id="confirmAccept" class="btn-emerald">确认执行</button>
+  </div>
+</section>
+
 <script>
-const token=__TOKEN_JSON__, $=id=>document.getElementById(id); let status={}, pendingShown='', previewId='';
-async function post(path,body={}){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Console-Token':token},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error||r.status);return data}
-function error(e){$('error').textContent=e.message||String(e)}
-async function start(action, extra={}){try{$('error').textContent='';let body={...extra};if(['hover','grasp','go-ready'].includes(action)){let summary=action==='go-ready'?{action,ready_pose:'等待下一步显示实际关节目标',open_gripper:extra.open_gripper}:{action,target:status.preview?.target,waypoints:status.preview?.waypoints};if(prompt('请核对操作参数并输入 YES：\n'+JSON.stringify(summary,null,2))!=='YES')return;body.confirm='YES'}await post(action,body)}catch(e){error(e)}}
-$('preview').onclick=()=>start('preview');$('hover').onclick=()=>start('hover');$('grasp').onclick=()=>start('grasp');$('ready').onclick=()=>start('go-ready',{open_gripper:$('open').checked});$('monitor').onclick=()=>start('monitor');
-$('stop').onclick=async()=>{try{await post('estop/trigger')}catch(e){error(e)}};
-$('reset').onclick=async()=>{if(prompt('确认现场安全并解除软急停？输入 YES：')!=='YES')return;try{await post('estop/reset',{confirm:'YES'})}catch(e){error(e)}};
-function render(s){status=s;$('mock').textContent=s.mock?'[MOCK]':'';$('task').textContent=s.task?'运行中：'+s.task+' / '+(s.phase||''):'空闲';$('estop').textContent=s.estop_latched?'● 急停已锁存':'● 急停未锁存';$('estop').className='badge '+(s.estop_latched?'danger':'ok');for(const id of ['preview','monitor'])$(id).disabled=!!s.task;for(const id of ['hover','grasp'])$(id).disabled=!!s.task||s.estop_latched||!s.preview?.executable;$('ready').disabled=!!s.task||s.estop_latched;$('reset').disabled=!!s.task;$('robot').textContent=JSON.stringify(s.monitor,null,2)||'尚未读取';let p=s.preview;let d=p?{executable:p.executable,clamped_grasp_xyz_m:p.target?.clamped_grasp_xyz_m,point_count:p.target?.point_count,ik:p.waypoints,planning_error:p.planning_error}:null;$('details').textContent=d?JSON.stringify(d,null,2):'尚无预览';if(s.preview_revision&&s.preview_revision!==previewId&&p){previewId=s.preview_revision;$('image').src='/api/preview-image?v='+encodeURIComponent(previewId)}if(!p){$('image').removeAttribute('src');previewId=''}let log=$('log');if(log.textContent!==s.logs){log.textContent=s.logs;log.scrollTop=log.scrollHeight}let body=$('history');body.replaceChildren();for(let row of s.history.slice().reverse()){let tr=document.createElement('tr');for(let v of [row.time+' / '+row.id,row.action,row.result+(row.error?' '+row.error:''),row.closed_width_mm,row.max_tracking_error_rad,row.artifact_dir]){let td=document.createElement('td');td.textContent=v??'—';tr.appendChild(td)}body.appendChild(tr)}let grasps=s.history.filter(x=>x.action==='grasp');$('counts').textContent='抓取任务完成 '+grasps.filter(x=>x.result==='completed').length+'/'+grasps.length+'（任务完成数，非抓取成功率）';
-if(s.pending&&s.pending.id!==pendingShown){pendingShown=s.pending.id;setTimeout(async()=>{let yes=prompt('请核对实时读取的实际目标参数，输入 YES 才执行：\n'+s.pending.summary);if(yes==='YES'){try{await post('confirm',{confirm:'YES',id:s.pending.id})}catch(e){error(e)}}else{try{await post('cancel-confirm',{id:s.pending.id})}catch(e){error(e)}}},0)}if(!s.pending)pendingShown=''}
-async function poll(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('状态读取失败');render(await r.json())}catch(e){error(e)}finally{setTimeout(poll,300)}}poll();
-</script></body></html>
+const token = __TOKEN_JSON__;
+const $ = id => document.getElementById(id);
+let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', lastTask = null;
+
+// Sidebar collapse & theme toggle
+$('toggleSidebar').onclick = () => {
+  const collapsed = $('sidebar').classList.toggle('collapsed');
+  $('toggleSidebar').textContent = collapsed ? '▶ 控制栏' : '◀ 控制栏';
+};
+$('toggleTheme').onclick = () => {
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+  if (dark) {
+    document.documentElement.removeAttribute('data-theme');
+    $('toggleTheme').textContent = '🌙 深色';
+  } else {
+    document.documentElement.setAttribute('data-theme', 'dark');
+    $('toggleTheme').textContent = '☀️ 浅色';
+  }
+};
+
+// Stage view switch (Dynamic vs Static)
+function setView(mode) {
+  activeView = mode;
+  $('viewDynBtn').classList.toggle('active', mode === 'dynamic');
+  $('viewStaticBtn').classList.toggle('active', mode === 'static');
+  updateMediaVisibility();
+}
+$('viewDynBtn').onclick = () => setView('dynamic');
+$('viewStaticBtn').onclick = () => setView('static');
+
+function updateMediaVisibility() {
+  const hasDyn = !!status.dynamic_status;
+  const hasStatic = !!previewId;
+  const showDyn = activeView === 'dynamic' && hasDyn;
+  const showStatic = activeView === 'static' && hasStatic;
+  $('dynamicImage').hidden = !showDyn;
+  $('image').hidden = !showStatic;
+  $('emptyView').hidden = showDyn || showStatic;
+  const p = status.preview;
+  const banner = $('previewBanner');
+  if (activeView === 'static' && p) {
+    banner.hidden = false;
+    if (p.executable) {
+      const xyz = p.target?.clamped_grasp_xyz_m || [];
+      const errMm = ((p.waypoints?.grasp?.position_error_m || 0) * 1000).toFixed(2);
+      const errDeg = (p.waypoints?.grasp?.orientation_error_deg || 0).toFixed(2);
+      banner.className = 'preview-banner ok';
+      banner.textContent = `✓ 可执行规划 | 抓取目标 (${xyz.map(v => (v * 100).toFixed(1)).join(', ')}) cm | 点数 ${p.target?.point_count ?? '--'} | 抓取 IK 误差 ${errMm} mm / ${errDeg}°`;
+    } else {
+      const reasons = (p.planning_error || ['不可达']).join('；');
+      banner.className = 'preview-banner fail';
+      banner.textContent = `✗ 规划不可执行：${reasons}`;
+    }
+  } else {
+    banner.hidden = true;
+  }
+}
+
+// Bottom Tabs
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.hidden = true);
+    btn.classList.add('active');
+    $(btn.dataset.tab).hidden = false;
+  };
+});
+
+async function post(path, body = {}) {
+  const r = await fetch('/api/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Console-Token': token },
+    body: JSON.stringify(body)
+  });
+  const data = await r.json();
+  if (!r.ok) throw Error(data.error || r.status);
+  return data;
+}
+function showError(e) { $('error').textContent = e ? (e.message || String(e)) : ''; }
+
+// Mouse-only confirmation modal
+let modalResolve = null;
+function confirmAction(summary, reset = false) {
+  return new Promise(resolve => {
+    if (modalResolve) { resolve(false); return; }
+    modalResolve = resolve;
+    $('confirmTitle').textContent = reset ? '确认解除软急停' : '请核对操作参数';
+    let text = typeof summary === 'string' ? summary : JSON.stringify(summary, null, 2);
+    try {
+      const obj = typeof summary === 'string' ? JSON.parse(summary) : summary;
+      text = JSON.stringify(obj, null, 2);
+    } catch (_) {}
+    $('confirmSummary').textContent = text;
+    $('safeLabel').hidden = !reset;
+    $('safeCheck').checked = false;
+    $('confirmAccept').disabled = reset;
+    $('confirmAccept').textContent = reset ? '确认解除' : '确认执行';
+    $('modalBackdrop').hidden = false;
+    $('confirmbox').hidden = false;
+  });
+}
+function finishConfirm(yes) {
+  if (!modalResolve) return;
+  const done = modalResolve;
+  modalResolve = null;
+  $('modalBackdrop').hidden = true;
+  $('confirmbox').hidden = true;
+  done(yes);
+}
+$('safeCheck').onchange = () => { $('confirmAccept').disabled = !$('safeCheck').checked; };
+$('confirmCancel').onclick = () => finishConfirm(false);
+$('confirmAccept').onclick = () => finishConfirm(true);
+$('modalBackdrop').onclick = () => finishConfirm(false);
+
+async function start(action, extra = {}) {
+  try {
+    showError('');
+    let body = { ...extra };
+    if (['hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'].includes(action)) {
+      const summary = ['track-only', 'dynamic-grasp'].includes(action)
+        ? { action, ...extra, mock: status.mock }
+        : action === 'go-ready'
+          ? { action, ready_pose: '等待下一步显示实际关节目标', open_gripper: extra.open_gripper }
+          : { action, target_cm: status.preview?.target?.clamped_grasp_xyz_m?.map(v => Number((v * 100).toFixed(2))), waypoints: status.preview?.waypoints };
+      if (!await confirmAction(summary)) return;
+      body.confirm = 'YES';
+    }
+    if (['track-preview', 'track-only', 'dynamic-grasp'].includes(action)) setView('dynamic');
+    if (action === 'preview') setView('static');
+    await post(action, body);
+  } catch (e) {
+    showError(e);
+  }
+}
+
+$('preview').onclick = () => start('preview');
+$('hover').onclick = () => start('hover');
+$('grasp').onclick = () => start('grasp');
+$('ready').onclick = () => start('go-ready', { open_gripper: $('open').checked });
+$('monitor').onclick = () => start('monitor');
+$('dynVelocity').oninput = () => { $('dynVelocityValue').textContent = Number($('dynVelocity').value).toFixed(2); };
+let lastLogTop = 0;
+$('log').addEventListener('scroll', () => {
+  const log = $('log');
+  if (log.scrollTop < lastLogTop - 1) $('logAuto').checked = false;
+  lastLogTop = log.scrollTop;
+});
+$('logBottom').onclick = () => { $('log').scrollTop = $('log').scrollHeight; };
+$('logAuto').onchange = () => { if ($('logAuto').checked) $('log').scrollTop = $('log').scrollHeight; };
+function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value) }; }
+$('trackPreview').onclick = () => start('track-preview', dynArgs());
+$('trackOnly').onclick = () => start('track-only', dynArgs());
+$('dynamicGrasp').onclick = () => start('dynamic-grasp', dynArgs());
+$('dynamicStop').onclick = async () => { try { await post('stop-dynamic'); } catch (e) { showError(e); } };
+$('stop').onclick = async () => { try { await post('estop/trigger'); } catch (e) { showError(e); } };
+$('reset').onclick = async () => {
+  if (!await confirmAction('解除软急停前，请确认机械臂静止、夹爪安全且周围无障碍物。', true)) return;
+  try { await post('estop/reset', { confirm: 'YES' }); } catch (e) { showError(e); }
+};
+
+function renderKpis(ds) {
+  if (!ds) return;
+  const spd = Number(ds.speed_m_s ?? 0) * 100;
+  const vel = ds.vel_xy || ds.cable_vel_xy || [0, 0];
+  $('kpiSpeed').textContent = `${spd.toFixed(1)} cm/s`;
+  $('kpiVel').textContent = `vx ${(vel[0] * 100).toFixed(1)} / vy ${(vel[1] * 100).toFixed(1)} cm/s`;
+
+  const fps = ds.fps != null ? `${Number(ds.fps).toFixed(1)} fps` : (ds.detected ? '运行中' : '--');
+  $('kpiFps').textContent = fps;
+  $('kpiPts').textContent = `绿绳点数 ${ds.point_count ?? '--'}`;
+
+  const xy = ds.filt_xy || ds.raw_xy || (ds.raw_target_xyz ? ds.raw_target_xyz.slice(0, 2) : null);
+  if (xy && xy.length >= 2 && ds.detected !== false) {
+    const r = Math.hypot(xy[0], xy[1]) * 100;
+    $('kpiXY').textContent = `${(xy[0] * 100).toFixed(1)}, ${(xy[1] * 100).toFixed(1)} cm`;
+    $('kpiRadius').textContent = `距底座 r = ${r.toFixed(1)} cm`;
+  } else {
+    $('kpiXY').textContent = '未检出';
+    $('kpiRadius').textContent = '距底座 r = --';
+  }
+
+  if (ds.detected === false) {
+    $('kpiAnnulus').textContent = '未检出';
+    $('kpiAnnulus').className = 'kpi-val sm warn';
+  } else if (ds.in_annulus) {
+    $('kpiAnnulus').textContent = '可抓环带 ✓';
+    $('kpiAnnulus').className = 'kpi-val sm good';
+  } else {
+    $('kpiAnnulus').textContent = '超出环带 ✗';
+    $('kpiAnnulus').className = 'kpi-val sm bad';
+  }
+
+  const rawDist = ds.detected !== false && Number.isFinite(ds.raw_xy_err_m) ? ds.raw_xy_err_m * 100 : null;
+  const dist3d = ds.detected !== false && Number.isFinite(ds.dist_3d_m) ? (ds.dist_3d_m * 100).toFixed(1) : '--';
+  const yawDiff = ds.detected !== false && Number.isFinite(ds.yaw_err_deg) ? ds.yaw_err_deg.toFixed(1) : '--';
+  $('kpiYaw').textContent = rawDist === null ? '水平 -- cm' : `水平 ${rawDist.toFixed(1)} cm`;
+  $('kpiYaw').className = 'kpi-val ' + (rawDist === null ? '' : rawDist <= 2.5 ? 'good' : rawDist <= 6 ? 'blue' : 'warn');
+  $('kpiWindow').textContent = `3D ${dist3d} cm · 偏航差 ${yawDiff}° · ${ds.window_ready ? '窗口就绪' : '监测中'}`;
+
+  $('kpiPhase').textContent = ds.phase || (status.task ? status.task.toUpperCase() : 'IDLE');
+  $('kpiPhase').className = 'kpi-val sm ' + (ds.phase === 'DESCEND' || ds.phase === 'CLOSE' ? 'good' : 'blue');
+  $('kpiLost').textContent = `连续丢帧 ${ds.lost_frames ?? 0}${ds.target_changed ? ' · 目标切换' : ''}`;
+}
+
+function renderRobotKv(m) {
+  if (!m) return;
+  const tcp = (m.tcp_pose_m_rad || []).slice(0, 3).map(v => (v * 100).toFixed(1)).join(', ');
+  const qdeg = (m.q_rad || []).map((v, i) => `J${i + 1}:${(v * 180 / Math.PI).toFixed(0)}°`).join(' ');
+  const wmm = m.gripper_width_m != null ? `${(m.gripper_width_m * 1000).toFixed(1)} mm` : '--';
+  $('robotKv').innerHTML = `
+    <div class="kv"><div class="kv-k">机械臂状态</div><div class="kv-v">${m.arm_status || '--'}</div></div>
+    <div class="kv"><div class="kv-k">控制模式</div><div class="kv-v">${m.ctrl_mode || '--'}</div></div>
+    <div class="kv"><div class="kv-k">夹爪宽度</div><div class="kv-v">${wmm}</div></div>
+    <div class="kv"><div class="kv-k">TCP (cm)</div><div class="kv-v">${tcp || '--'}</div></div>
+    <div class="kv wide"><div class="kv-k">7 轴角度</div><div class="kv-v">${qdeg || '--'}</div></div>
+  `;
+}
+
+function render(s) {
+  status = s;
+  if (s.task && s.task !== lastTask) {
+    if (['track-preview', 'track-only', 'dynamic-grasp'].includes(s.task)) setView('dynamic');
+    else if (s.task === 'preview') setView('static');
+  }
+  lastTask = s.task;
+
+  $('mock').textContent = s.mock ? 'MOCK' : '';
+  $('task').textContent = s.task ? `运行中：${s.task}${s.phase && s.phase !== s.task ? ' · ' + s.phase : ''}` : '空闲就绪';
+  $('task').className = 'pill ' + (s.task ? 'running' : '');
+  $('estop').textContent = s.estop_latched ? '● 急停已锁存' : '● 急停未锁存';
+  $('estop').className = 'pill ' + (s.estop_latched ? 'danger-pill' : 'ok');
+
+  for (const id of ['preview', 'monitor']) $(id).disabled = !!s.task;
+  for (const id of ['hover', 'grasp']) $(id).disabled = !!s.task || s.estop_latched || !s.preview?.executable;
+  $('ready').disabled = !!s.task || s.estop_latched;
+  $('reset').disabled = !!s.task;
+  $('trackPreview').disabled = !!s.task;
+  $('trackOnly').disabled = !!s.task || s.estop_latched;
+  $('dynamicGrasp').disabled = !!s.task || s.estop_latched;
+  $('dynamicStop').disabled = !['track-preview', 'track-only', 'dynamic-grasp'].includes(s.task);
+
+  renderKpis(s.dynamic_status);
+  renderRobotKv(s.monitor);
+
+  const p = s.preview;
+  if (s.preview_revision && s.preview_revision !== previewId && p) {
+    previewId = s.preview_revision;
+    $('image').src = '/api/preview-image?v=' + encodeURIComponent(previewId);
+  }
+  if (!p) { $('image').removeAttribute('src'); previewId = ''; }
+  updateMediaVisibility();
+
+  $('rawJson').textContent = JSON.stringify({
+    dynamic_status: s.dynamic_status,
+    preview: p ? { executable: p.executable, target: p.target, planning_error: p.planning_error } : null,
+    monitor: s.monitor
+  }, null, 2);
+
+  const log = $('log');
+  if (log.textContent !== s.logs) {
+    const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop <= 3;
+    log.textContent = s.logs;
+    if ($('logAuto').checked || atBottom) log.scrollTop = log.scrollHeight;
+  }
+
+  const tbody = $('history');
+  tbody.replaceChildren();
+  for (const row of s.history.slice().reverse()) {
+    const tr = document.createElement('tr');
+    const resText = row.result + (row.error ? ' · ' + row.error : '');
+    const resCls = row.result === 'completed' ? 'st-ok' : row.result === 'stopped' ? 'st-stop' : 'st-err';
+    const cells = [
+      row.time + ' / ' + row.id.slice(-8),
+      row.action,
+      resText,
+      row.closed_width_mm != null ? Number(row.closed_width_mm).toFixed(2) : '—',
+      row.max_tracking_error_rad != null ? Number(row.max_tracking_error_rad).toFixed(4) : '—',
+      row.artifact_dir || '—'
+    ];
+    cells.forEach((v, idx) => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      if (idx === 2) td.className = resCls;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  const grasps = s.history.filter(x => x.action === 'grasp' || x.action === 'dynamic-grasp');
+  $('counts').textContent = grasps.length
+    ? `抓绳任务完成 ${grasps.filter(x => x.result === 'completed').length}/${grasps.length}`
+    : `共 ${s.history.length} 条记录`;
+
+  if (s.pending && s.pending.id !== pendingShown) {
+    pendingShown = s.pending.id;
+    setTimeout(async () => {
+      const yes = await confirmAction(s.pending.summary);
+      if (yes) {
+        try { await post('confirm', { confirm: 'YES', id: s.pending.id }); } catch (e) { showError(e); }
+      } else {
+        try { await post('cancel-confirm', { id: s.pending.id }); } catch (e) { showError(e); }
+      }
+    }, 0);
+  }
+  if (!s.pending) pendingShown = '';
+}
+
+setInterval(() => {
+  if (['track-preview', 'track-only', 'dynamic-grasp'].includes(status.task) && status.dynamic_status) {
+    $('dynamicImage').src = '/api/dynamic-image?v=' + Date.now();
+  }
+}, 100);
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    if (!r.ok) throw Error('状态读取失败');
+    render(await r.json());
+  } catch (e) {
+    showError(e);
+  } finally {
+    setTimeout(poll, 300);
+  }
+}
+poll();
+</script>
+</body>
+</html>

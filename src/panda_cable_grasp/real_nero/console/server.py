@@ -3,6 +3,7 @@ import argparse
 import dataclasses
 import hmac
 import json
+import math
 import secrets
 import sys
 import tempfile
@@ -18,7 +19,8 @@ from ..config import load_config
 from ..safety import EstopLatch
 
 OUTPUT_ROOT = Path('C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage4')
-MOTION = {'hover', 'grasp', 'go-ready'}
+MOTION = {'hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'}
+DYNAMIC = {'track-preview', 'track-only', 'dynamic-grasp'}
 
 
 class _ThreadOutput:
@@ -55,6 +57,9 @@ class Console:
         self.pending_approved = False
         self.estop = EstopLatch(self.cfg.estop_file)
         self.estop_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.dynamic_jpeg = None
+        self.dynamic_status = None
 
     def log(self, text):
         with self.lock:
@@ -67,6 +72,7 @@ class Console:
             return {'task': self.task, 'phase': self.phase, 'estop_latched': self.estop.latched,
                     'preview': self.preview, 'monitor': self.monitor, 'history': list(self.history),
                     'preview_revision': self.preview_dir.name if self.preview_dir else None,
+                    'dynamic_status': self.dynamic_status,
                     'logs': self.logs, 'pending': dict(self.pending) if self.pending else None,
                     'mock': self.mock}
 
@@ -122,11 +128,30 @@ class Console:
                 raise ValueError('需要先完成可执行的预览')
             if action == 'go-ready' and type(payload.get('open_gripper', True)) is not bool:
                 raise ValueError('open_gripper 必须为布尔值')
+            if action in DYNAMIC:
+                duration = payload.get('duration_s', 15.)
+                velocity = payload.get('max_vel_rad_s', .40)
+                if (isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 < duration <= 120 or
+                    isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(velocity) or not .12 <= velocity <= .60):
+                    raise ValueError('无效的动态持续时间或速度')
+                self.stop_event.clear()
+                self.dynamic_jpeg = self.dynamic_status = None
             if action == 'preview':
                 self.preview = self.preview_dir = None
             self.task = action
             self.phase = action
             threading.Thread(target=self._worker, args=(action, payload), daemon=True).start()
+
+    def stop_dynamic(self):
+        with self.lock:
+            if self.task not in DYNAMIC: raise RuntimeError('没有动态任务运行')
+            self.stop_event.set()
+            if self.pending_event: self.pending_event.set()
+
+    def dynamic_frame(self, jpeg, status):
+        with self.lock:
+            self.dynamic_jpeg = jpeg
+            self.dynamic_status = status
 
     def _worker(self, action, payload):
         original_out, original_err = sys.stdout, sys.stderr
@@ -147,7 +172,7 @@ class Console:
                 if width is not None: entry['closed_width_mm'] = float(width)*1000
                 errors = [float(v) for k, v in result.items() if k.endswith('max_err_rad') or k == 'max_tracking_error_rad' if v is not None]
                 if errors: entry['max_tracking_error_rad'] = max(errors)
-            entry['result'] = 'completed'
+            entry['result'] = result.get('status', 'completed') if isinstance(result, dict) else 'completed'
             self.log(f'[{stamp}] 完成\n')
         except BaseException as exc:
             entry['error'] = f'{type(exc).__name__}: {exc}'
@@ -162,14 +187,36 @@ class Console:
 
     def _real_action(self, action, payload, stamp):
         from ..static_grasp import preview_grasp, run_static_grasp, go_ready
+        if action == 'track-preview':
+            from ..dynamic_grasp import track_preview
+            folder = self.output_root / ('dyn_' + stamp)
+            result = track_preview(self.cfg, folder, duration_s=payload.get('duration_s',15.),
+                                   stop_event=self.stop_event, frame_callback=self.dynamic_frame)
+            return {**result, 'artifact_dir': str(folder)}
+        if action in {'track-only', 'dynamic-grasp'}:
+            from ..dynamic_grasp import DynamicGraspConfig, run_dynamic_grasp
+            folder = self.output_root / ('dyn_' + stamp)
+            return run_dynamic_grasp(self.cfg, folder, track_only=action=='track-only',
+                duration_s=payload.get('duration_s',15.),
+                dyn_cfg=DynamicGraspConfig(max_vel_rad_s=payload.get('max_vel_rad_s',.40)),
+                claim_idle_ethernet=True, confirm_fn=self.operator_confirmation,
+                stop_event=self.stop_event, frame_callback=self.dynamic_frame)
         if action == 'preview':
             folder = self.output_root / ('day2_console_' + stamp)
             try:
                 report = preview_grasp(self.cfg, folder)
-            except Exception:
-                if (folder/'plan.json').exists():
+            except Exception as exc:
+                if (folder/'target_preview.jpg').is_file():
+                    report = {'executable': False, 'planning_error': [str(exc)]}
+                    if (folder/'plan.json').is_file():
+                        try:
+                            report = json.loads((folder/'plan.json').read_text(encoding='utf-8'))
+                        except (ValueError, OSError):
+                            pass
+                    # A failed preview must never become executable.
+                    report['executable'] = False
                     with self.lock:
-                        self.preview = json.loads((folder/'plan.json').read_text(encoding='utf-8'))
+                        self.preview = report
                         self.preview_dir = folder
                 raise
             with self.lock:
@@ -195,6 +242,11 @@ class Console:
         raise ValueError('unknown action')
 
     def _mock_action(self, action, payload, stamp):
+        if action in DYNAMIC:
+            if action in MOTION:
+                self.operator_confirmation(json.dumps({'mock': True, 'action': action,
+                    'duration_s':payload.get('duration_s',15.), 'max_vel_rad_s':payload.get('max_vel_rad_s',.40)},ensure_ascii=False))
+            return self._mock_dynamic(action,payload,stamp)
         if action == 'preview':
             import cv2
             import numpy as np
@@ -221,6 +273,46 @@ class Console:
             return {}
         raise ValueError('unknown action')
 
+    def _mock_dynamic(self, action, payload, stamp):
+        import cv2
+        import numpy as np
+        folder = self.output_root / ('dyn_' + stamp)
+        folder.mkdir(parents=True)
+        writer = cv2.VideoWriter(str(folder/'top_rgb.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), 10., (640,360))
+        if not writer.isOpened(): raise RuntimeError('mock video writer failed')
+        end=time.monotonic()+payload.get('duration_s',15.); start=time.monotonic(); n=0
+        phases=['APPROACH_HOVER','TRACKING','DESCEND','CLOSE','LIFT'] if action=='dynamic-grasp' else ['TRACKING']
+        result={'status':'completed','mock':True,'artifact_dir':str(folder)}
+        try:
+            with (folder/'trajectory.jsonl').open('w',encoding='utf-8') as f:
+                while time.monotonic()<end and not self.stop_event.is_set():
+                    if self.estop.latched: raise RuntimeError('estop latched')
+                    elapsed=time.monotonic()-start
+                    phase=phases[min(int(elapsed),len(phases)-1)]
+                    x=-.31+.025*math.sin(elapsed*2); v=.05*math.cos(elapsed*2)
+                    tcp=[-.30,.20,.10]; raw=[x,.22,.006]
+                    snap={'phase':phase,'detected':True,'raw_target_xyz':[x,.22,.006],
+                          'pred_target_xyz':[x+v*.15,.22,.006],'target_changed':n==0,
+                          'cable_vel_xy':[v,0.], 'speed_m_s':abs(v), 'grasp_yaw':0.,
+                          'tcp_xyz':tcp,'raw_xy_err_m':math.hypot(tcp[0]-raw[0],tcp[1]-raw[1]),
+                          'dist_3d_m':math.dist(tcp,raw),'yaw_err_deg':0.,
+                          'window_ready':False,'cmd_q_rad':None,'meas_q_rad':None,'meas_tcp':None,
+                          'gripper_width_m':None,'t_wall_ns':time.time_ns(),'mock':True}
+                    f.write(json.dumps(snap)+'\n'); f.flush()
+                    image=np.zeros((360,640,3),np.uint8); center=(int(320+(x+.31)*3000),180)
+                    cv2.line(image,(center[0]-60,180),(center[0]+60,180),(0,220,0),12)
+                    cv2.putText(image,f'MOCK {phase}  {abs(v)*100:.1f} cm/s',(12,28),cv2.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),1)
+                    writer.write(image); ok,jpeg=cv2.imencode('.jpg',image)
+                    if ok: self.dynamic_frame(jpeg.tobytes(),snap)
+                    n+=1; self.stop_event.wait(.1)
+            if self.stop_event.is_set(): result['status']='stopped'
+            return result
+        except BaseException as exc:
+            result.update(status='error',error=str(exc)); raise
+        finally:
+            writer.release()
+            (folder/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+
 
 def make_server(console, port=8789, host='127.0.0.1'):
     if host != '127.0.0.1': raise ValueError('only 127.0.0.1 is permitted')
@@ -244,6 +336,9 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 page = (Path(__file__).parent/'static'/'index.html').read_text(encoding='utf-8')
                 return self.respond(200, page.replace('__TOKEN_JSON__', json.dumps(console.token)).encode('utf-8'), 'text/html; charset=utf-8')
             if path == '/api/status': return self.respond(200, console.status())
+            if path == '/api/dynamic-image':
+                with console.lock: frame = console.dynamic_jpeg
+                if frame: return self.respond(200, frame, 'image/jpeg')
             if path == '/api/preview-image':
                 with console.lock: folder = console.preview_dir
                 if folder and (folder/'target_preview.jpg').is_file():
@@ -267,8 +362,9 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 if path == '/api/estop/reset': console.reset(); return self.respond(200, {'ok':True})
                 if path == '/api/confirm': console.confirm(body.get('id')); return self.respond(200, {'ok':True})
                 if path == '/api/cancel-confirm': console.cancel_confirmation(body.get('id')); return self.respond(200, {'ok':True})
+                if path == '/api/stop-dynamic': console.stop_dynamic(); return self.respond(200, {'ok':True})
                 action = path.removeprefix('/api/')
-                if path != '/api/'+action or action not in {'preview','monitor',*MOTION}:
+                if path != '/api/'+action or action not in {'preview','monitor',*MOTION,*DYNAMIC}:
                     return self.respond(404, {'error':'not found'})
                 console.start(action, body)
                 return self.respond(202, {'ok':True})

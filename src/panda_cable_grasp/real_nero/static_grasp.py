@@ -251,6 +251,16 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             winmm.timeEndPeriod(1)
 
 
+class _ReadySafetyGovernor(SafetyGovernor):
+    """Allow the checked return path outside the near-table XY grasp box."""
+    def workspace(self, pose):
+        values = np.asarray(pose, dtype=float)
+        if values.shape != (6,) or not np.isfinite(values).all():
+            raise SafetyError('invalid pose')
+        if not self.cfg.table_min_z_m <= values[2] <= .65:
+            raise SafetyError('ready workspace or table')
+
+
 def _ready_trajectory(cfg, kinematics, start):
     from .ik import plan_joint_trajectory
     start = np.asarray(start, dtype=float)
@@ -259,11 +269,14 @@ def _ready_trajectory(cfg, kinematics, start):
         if q.shape != (7,) or not np.isfinite(q).all() or np.any(q < kinematics.lower) or np.any(q > kinematics.upper):
             raise SafetyError('ready trajectory joint margin violated')
     samples = plan_joint_trajectory(start, goal, max_vel=.12, max_accel=.18)
-    for q in samples:
+    for index, q in enumerate(samples):
+        if not np.isfinite(q).all() or np.any(q < kinematics.lower) or np.any(q > kinematics.upper):
+            raise SafetyError('ready trajectory joint margin violated')
         point, _ = kinematics.fk(q)
-        if (not np.isfinite(point).all() or np.any(point < cfg.workspace_min_m) or
-                np.any(point > cfg.workspace_max_m) or point[2] < cfg.table_min_z_m):
+        if (not np.isfinite(point).all() or point[2] < cfg.table_min_z_m or point[2] > .65):
             raise SafetyError('ready trajectory outside workspace or below table')
+        if index in (0, len(samples)-1) and (np.any(point < cfg.workspace_min_m) or np.any(point > cfg.workspace_max_m)):
+            raise SafetyError('ready trajectory endpoint outside workspace')
     return samples
 
 
@@ -284,6 +297,7 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
         preview.close()
     if initial.motion_status != 0:
         raise SafetyError('stationary motion status required')
+    SafetyGovernor(cfg, latch).workspace(initial.tcp_pose_m_rad)
     kinematics = NeroKinematics(cfg)
     _ready_trajectory(cfg, kinematics, initial.q_rad)
     start_xyz = kinematics.fk(initial.q_rad)[0].tolist()
@@ -298,7 +312,7 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
         raise RuntimeError('operator did not confirm')
     cfg_exec = dataclasses.replace(cfg, read_only=False)
     backend = RealNeroBackend(cfg_exec, read_only=False)
-    backend.set_governor(SafetyGovernor(cfg_exec, latch))
+    backend.set_governor(_ReadySafetyGovernor(cfg_exec, latch))
     result = {'operation': 'go-ready', 'status': 'started'}
     try:
         if latch.latched: raise SafetyError('estop latched')
@@ -324,7 +338,7 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
                 time.sleep(min(.02, release_deadline - now))
         else:
             current = read_initial(backend)
-            if current.motion_status != 0 or max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .001:
+            if current.motion_status != 0 or max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .010:
                 raise SafetyError('pose drift after setup or gripper operation')
         samples = _ready_trajectory(cfg, kinematics, current.q_rad)
         backend._previous = list(current.q_rad); backend._velocity = [0.] * 7
