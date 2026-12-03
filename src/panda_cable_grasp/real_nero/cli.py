@@ -157,6 +157,8 @@ def main():
     preview=sub.add_parser('preview-grasp'); preview.add_argument('--out',required=True)
     run_grasp=sub.add_parser('run-static-grasp'); run_grasp.add_argument('--plan',required=True); run_grasp.add_argument('--hover-only',action='store_true'); run_grasp.add_argument('--claim-idle-ethernet',action='store_true')
     ready=sub.add_parser('go-ready'); ready.add_argument('--open-gripper',action='store_true'); ready.add_argument('--claim-idle-ethernet',action='store_true')
+    track=sub.add_parser('track-preview'); track.add_argument('--out',required=True); track.add_argument('--duration',type=float,default=10.)
+    dynamic=sub.add_parser('run-dynamic-grasp'); dynamic.add_argument('--out',required=True); dynamic.add_argument('--track-only',action='store_true'); dynamic.add_argument('--duration',type=float,default=20.)
     args=parser.parse_args(); cfg=load_config()
     if getattr(args,'seconds',1)<=0: parser.error('seconds must be positive')
     if args.cmd=='preview-grasp':
@@ -168,6 +170,12 @@ def main():
     if args.cmd=='go-ready':
         from .static_grasp import go_ready
         return go_ready(cfg,open_gripper=args.open_gripper,claim_idle_ethernet=args.claim_idle_ethernet)
+    if args.cmd=='track-preview':
+        from .dynamic_grasp import track_preview
+        return print(json.dumps(track_preview(cfg,args.out,duration_s=args.duration),ensure_ascii=False))
+    if args.cmd=='run-dynamic-grasp':
+        from .dynamic_grasp import run_dynamic_grasp
+        return run_dynamic_grasp(cfg,args.out,track_only=args.track_only,duration_s=args.duration)
     if args.cmd in ('calib-capture','calib-solve','record-workspace'):
         from . import calib_capture
         if args.cmd=='calib-capture': return calib_capture.capture(args.camera,args.session,cfg,args.board_spec,args.min_corners)

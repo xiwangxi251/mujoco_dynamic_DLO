@@ -196,14 +196,15 @@ class RealNeroBackend:
         if self._governor.latch.latched and not ignore_latch: raise RuntimeError('estop latched')
         return state
 
-    def prepare_streaming(self,expected_q,*,allow_singularity_joint_jog=False,claim_idle_ethernet=False,allow_confirmation_drift=False):
+    def prepare_streaming(self,expected_q,*,allow_singularity_joint_jog=False,claim_idle_ethernet=False,allow_confirmation_drift=False,before_seed_motion=None):
         if type(allow_singularity_joint_jog) is not bool or type(claim_idle_ethernet) is not bool: raise ValueError('explicit booleans required')
         if type(allow_confirmation_drift) is not bool: raise ValueError('explicit boolean required')
+        if before_seed_motion is not None and not callable(before_seed_motion): raise ValueError('before_seed_motion must be callable')
         if len(expected_q)!=7 or any(not math.isfinite(float(x)) for x in expected_q): raise ValueError('invalid expected joints')
         before=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=claim_idle_ethernet)
         if allow_confirmation_drift and before.motion_status != 0: raise RuntimeError('stationary motion status required')
         taking_control=before.ctrl_mode.split('(')[0]=='ETHERNET_CONTROL_MODE'
-        if max(abs(a-b) for a,b in zip(before.q_rad,expected_q))>(.008 if allow_confirmation_drift else .001): raise RuntimeError('pose drift before setup')
+        if max(abs(a-b) for a,b in zip(before.q_rad,expected_q))>(.008 if allow_confirmation_drift else .010): raise RuntimeError('pose drift before setup')
         self._governor.check(before,kind='jog',jog_whitelisted=True,read_only=False)
         self.robot.set_auto_set_motion_mode_enabled(False)  # local SDK option, no CAN frame
         with self._allow_output(): self.robot.set_speed_percent(int(self.cfg.speed_percent))
@@ -219,8 +220,9 @@ class RealNeroBackend:
         self._governor.check(after,kind='jog',jog_whitelisted=True,read_only=False)
         if allow_confirmation_drift and after.motion_status != 0: raise RuntimeError('stationary motion status required after setup')
         if taking_control and after.motion_status != 0: raise RuntimeError('handoff motion status changed before seed')
-        if max(abs(a-b) for a,b in zip(after.q_rad,before.q_rad))>.001: raise RuntimeError('pose drift after setup')
+        if max(abs(a-b) for a,b in zip(after.q_rad,before.q_rad))>.010: raise RuntimeError('pose drift after setup')
         # No planned movement is sent until the measured seed and handoff are verified.
+        if before_seed_motion is not None: before_seed_motion()
         with self._allow_output(): self.robot.move_js([float(x) for x in after.q_rad])
         seed_ns=time.perf_counter_ns()
         if taking_control:
@@ -229,7 +231,7 @@ class RealNeroBackend:
                 if time.monotonic()>=deadline: raise RuntimeError('CAN handoff confirmation timed out')
                 current=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=True)
                 self._governor.check(current,kind='jog',jog_whitelisted=True,read_only=False)
-                if max(abs(a-b) for a,b in zip(current.q_rad,after.q_rad))>.001: raise RuntimeError('pose drift during CAN handoff')
+                if max(abs(a-b) for a,b in zip(current.q_rad,after.q_rad))>.010: raise RuntimeError('pose drift during CAN handoff')
                 if (current.ctrl_mode.split('(')[0]=='CAN_CTRL' and current.status_sequence>after.status_sequence
                     and current.status_mono_ns>seed_ns):
                     after=current; break

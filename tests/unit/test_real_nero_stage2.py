@@ -152,14 +152,78 @@ def test_write_connection_is_fake_and_auto_mode_disabled(monkeypatch,tmp_path):
  assert events==[('init','gripper'),('connect',),('auto',False),('disconnect',)]
  assert b.tx_frames==0
 
-def test_prepare_pose_drift_rejects_seed(tmp_path):
+@pytest.mark.parametrize('drift,allowed',[(.003,True),(.010,True),(.0101,False),(.020,False)])
+def test_prepare_pose_drift_rejects_seed(tmp_path,drift,allowed):
  b,events,_=make_fake_backend(tmp_path); original=b.state; n=[0]
  def drifting():
   n[0]+=1; s=original()
-  return dataclasses.replace(s,q_rad=([0.]*7 if n[0]==1 else [.003]+[0.]*6))
+  return dataclasses.replace(s,q_rad=([0.]*7 if n[0]==1 else [drift]+[0.]*6))
  b.state=drifting
- with pytest.raises(RuntimeError,match='pose drift after'): b.prepare_streaming([0.]*7)
- assert all(e[0]!='move_js' for e in events)
+ if allowed:
+  state=b.prepare_streaming([0.]*7)
+  assert state.q_rad[0]==drift and events[-1]==('move_js',[drift]+[0.]*6)
+ else:
+  with pytest.raises(RuntimeError,match='pose drift after'): b.prepare_streaming([0.]*7)
+  assert all(e[0]!='move_js' for e in events)
+
+@pytest.mark.parametrize('drift,allowed',[(.009,True),(.010,True),(.0101,False),(.020,False)])
+def test_default_pre_setup_drift_limit(tmp_path,drift,allowed):
+ b,events,_=make_fake_backend(tmp_path); original=b.state
+ b.state=lambda:dataclasses.replace(original(),q_rad=[drift]+[0.]*6)
+ if allowed:
+  assert b.prepare_streaming([0.]*7).q_rad[0]==drift
+ else:
+  with pytest.raises(RuntimeError,match='pose drift before'): b.prepare_streaming([0.]*7)
+  assert not events
+
+@pytest.mark.parametrize('drift,allowed',[(.009,True),(.020,False)])
+def test_confirmation_opt_in_still_bounds_setup_drift(tmp_path,drift,allowed):
+ b,events,_=make_fake_backend(tmp_path); original=b.state; reads=[0]
+ def feedback():
+  reads[0]+=1
+  return dataclasses.replace(original(),motion_status=0,q_rad=([0.]*7 if reads[0]==1 else [drift]+[0.]*6))
+ b.state=feedback
+ if allowed:
+  assert b.prepare_streaming([0.]*7,allow_confirmation_drift=True).q_rad[0]==drift
+ else:
+  with pytest.raises(RuntimeError,match='pose drift after'): b.prepare_streaming([0.]*7,allow_confirmation_drift=True)
+  assert not any(e[0]=='move_js' for e in events)
+
+@pytest.mark.parametrize('drift,allowed',[(.009,True),(.020,False)])
+def test_stage2_confirmation_drift_limit(monkeypatch,tmp_path,drift,allowed):
+ from types import SimpleNamespace
+ from panda_cable_grasp.real_nero import operations
+ cfg=load_config(); latch=EstopLatch(tmp_path/'estop'); events=[]
+ initial=MockNeroBackend().state()
+ current=dataclasses.replace(initial,q_rad=[drift]+[0.]*6)
+ class Backend:
+  _prepared=False
+  def set_governor(self,gov): pass
+  def connect(self): events.append('connect')
+  def close(self): events.append('close')
+  def set_gripper(self,*args): events.append('gripper')
+ clock=[0.]
+ def advance(): clock[0]+=.1; return clock[0]
+ monkeypatch.setattr(operations,'time',SimpleNamespace(monotonic=advance,sleep=lambda _:None))
+ monkeypatch.setattr(operations,'read_initial',lambda *args,**kwargs:dataclasses.replace(current,host_mono_ns=time.perf_counter_ns()))
+ if allowed:
+  operations.execute_real(Backend(),cfg,latch,'test-gripper',initial)
+  assert 'gripper' in events
+ else:
+  with pytest.raises(SafetyError,match='pose changed after confirmation'):
+   operations.execute_real(Backend(),cfg,latch,'test-gripper',initial)
+  assert 'gripper' not in events
+
+def test_prepare_notifies_immediately_before_first_joint_frame(tmp_path):
+ b,events,_=make_fake_backend(tmp_path)
+ b.prepare_streaming([0.]*7,before_seed_motion=lambda:events.append(('motion_start',)))
+ assert events[-2:]==[('motion_start',),('move_js',[0.]*7)]
+
+def test_prepare_drift_rejection_does_not_notify_motion(tmp_path):
+ b,events,_=make_fake_backend(tmp_path); notifications=[]
+ with pytest.raises(RuntimeError,match='pose drift before'):
+  b.prepare_streaming([.1]+[0.]*6,before_seed_motion=lambda:notifications.append(True))
+ assert not notifications and not events
 
 @pytest.mark.parametrize('drift,allowed', [(.007, True), (.009, False)])
 def test_confirmation_drift_is_bounded_and_uses_measured_seed(tmp_path, drift, allowed):
@@ -381,7 +445,7 @@ def test_latch_blocks_each_transport_frame(monkeypatch,tmp_path):
   assert sent==['first'] and b.tx_frames==1 and b.blocked_tx_attempts==1
  finally: b.close()
 
-def make_handoff_backend(tmp_path,*,motion_status=0,ack=True,drift_at=None):
+def make_handoff_backend(tmp_path,*,motion_status=0,ack=True,drift_at=None,drift_m=.02):
  cfg=dataclasses.replace(load_config(),read_only=False); latch=EstopLatch(tmp_path/'stop')
  b=RealNeroBackend(cfg,read_only=False); b.set_governor(SafetyGovernor(cfg,latch)); events=[]
  class Arm:
@@ -395,8 +459,8 @@ def make_handoff_backend(tmp_path,*,motion_status=0,ack=True,drift_at=None):
   seeded=any(e[0]=='seed' for e in events)
   now=time.perf_counter_ns()
   q=[0.]*7
-  if drift_at=='before_seed' and any(e[0]=='mode' for e in events): q[0]=.002
-  if drift_at=='after_seed' and seeded: q[0]=.002
+  if drift_at=='before_seed' and any(e[0]=='mode' for e in events): q[0]=drift_m
+  if drift_at=='after_seed' and seeded: q[0]=drift_m
   return dataclasses.replace(initial,q_rad=q,arm_status='NORMAL(0x0)',
     ctrl_mode='CAN_CTRL(0x1)' if ack and seeded else 'ETHERNET_CONTROL_MODE(0x3)',
     motion_status=motion_status,status_sequence=2 if seeded else 1,
@@ -424,6 +488,12 @@ def test_ethernet_handoff_refuses_pose_drift(tmp_path,where):
  with pytest.raises(RuntimeError,match='pose drift'): b.prepare_streaming([0.]*7,claim_idle_ethernet=True)
  assert not b._prepared
  assert (any(e[0]=='seed' for e in events)) == (where=='after_seed')
+
+@pytest.mark.parametrize('where',['before_seed','after_seed'])
+def test_ethernet_handoff_accepts_small_static_drift(tmp_path,where):
+ b,events,_=make_handoff_backend(tmp_path,drift_at=where,drift_m=.009)
+ result=b.prepare_streaming([0.]*7,claim_idle_ethernet=True)
+ assert b._prepared and result.q_rad[0]==.009
 
 def test_ethernet_handoff_ack_timeout(tmp_path):
  b,events,_=make_handoff_backend(tmp_path,ack=False)

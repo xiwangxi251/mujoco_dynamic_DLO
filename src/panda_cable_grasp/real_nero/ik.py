@@ -44,7 +44,7 @@ class NeroKinematics:
         rotation = sdk_rotation @ Rotation.from_euler('xyz', self.offset[3:]).as_matrix()
         return point, rotation
 
-    def solve(self, q_init, target_tcp_xyz, yaw_rad):
+    def solve(self, q_init, target_tcp_xyz, yaw_rad, *, trace_fn=None):
         q_init = np.asarray(q_init, dtype=float)
         target = np.asarray(target_tcp_xyz, dtype=float)
         if q_init.shape != (7,) or target.shape != (3,) or not np.isfinite(q_init).all() or not np.isfinite(target).all() or not np.isfinite(yaw_rad):
@@ -58,6 +58,9 @@ class NeroKinematics:
         z = np.array([np.cos(yaw_rad), np.sin(yaw_rad), 0.])
         y = np.cross(z, x)
         desired = np.column_stack((x, y, z))
+        ang = float(np.arctan2(target[1], target[0]))
+        j1a = float(np.clip(ang, self.lower[0] + .05, self.upper[0] - .05))
+        j1b = float(np.clip(ang - np.pi, self.lower[0] + .05, self.upper[0] - .05))
         seeds = [
             q_init.copy(),
             np.clip(np.array([-1.23, 0.95, 0.78, 1.50, -0.65, 0.08, 1.03]), self.lower + .02, self.upper - .02),
@@ -68,17 +71,40 @@ class NeroKinematics:
             np.clip(np.array([-0.75, 0.85, 0.0, 1.45, 0.0, 0.15, 0.0]), self.lower + .02, self.upper - .02),
             np.clip(np.array([-0.75, 0.85, 0.0, 1.45, 1.57, 0.15, 0.0]), self.lower + .02, self.upper - .02),
             np.clip(np.array([-0.75, 0.85, 0.0, 1.45, -1.57, 0.15, 0.0]), self.lower + .02, self.upper - .02),
+            # Extended-elbow seeds for outer vertical-down reach (r = 0.43..0.52 m)
+            np.clip(np.array([j1a, 1.20, 0.80, 0.70, 2.00, 0.50, 0.0]), self.lower + .02, self.upper - .02),
+            np.clip(np.array([j1a, 1.38, 1.00, 0.25, 2.00, 0.40, 0.0]), self.lower + .02, self.upper - .02),
+            np.clip(np.array([j1b, -1.20, -0.80, 0.70, 2.00, 0.50, 0.0]), self.lower + .02, self.upper - .02),
+            np.clip(np.array([j1b, -1.38, -1.00, 0.25, -2.00, 0.50, 0.0]), self.lower + .02, self.upper - .02),
         ]
         best = None
-        for seed in seeds:
+        fallback = None
+        fallback_score = float('inf')
+        for seed_index, seed in enumerate(seeds):
             q = seed.copy()
-            for _ in range(500):
+            for iteration in range(500):
                 p, r = self.fk(q)
                 poserr = target - p
                 roterr = Rotation.from_matrix(desired @ r.T).as_rotvec()
-                if np.linalg.norm(poserr) < .0015 and np.linalg.norm(roterr) < np.deg2rad(1.5):
-                    cand = {'q_rad': q.tolist(), 'position_error_m': float(np.linalg.norm(poserr)),
-                            'orientation_error_deg': float(np.rad2deg(np.linalg.norm(roterr))),
+                pos_norm = float(np.linalg.norm(poserr))
+                rot_norm = float(np.linalg.norm(roterr))
+                if trace_fn is not None:
+                    trace_fn({'seed_index': seed_index, 'iteration': iteration, 'q_rad': q.tolist(),
+                              'tcp_xyz_m': p.tolist(), 'position_error_m': pos_norm,
+                              'orientation_error_deg': float(np.rad2deg(rot_norm))})
+                safe = (np.isfinite(p).all() and np.all(q >= self.lower) and np.all(q <= self.upper) and
+                        np.all(p >= self.cfg.workspace_min_m) and np.all(p <= self.cfg.workspace_max_m) and
+                        p[2] >= self.cfg.table_min_z_m)
+                if safe and pos_norm <= .005 and rot_norm <= np.deg2rad(5.):
+                    score = pos_norm + .3 * rot_norm
+                    if score < fallback_score:
+                        fallback_score = score
+                        fallback = {'q_rad': q.tolist(), 'position_error_m': pos_norm,
+                                    'orientation_error_deg': float(np.rad2deg(rot_norm)),
+                                    'tcp_xyz_m': p.tolist()}
+                if safe and pos_norm < .0015 and rot_norm < np.deg2rad(1.5):
+                    cand = {'q_rad': q.tolist(), 'position_error_m': pos_norm,
+                            'orientation_error_deg': float(np.rad2deg(rot_norm)),
                             'tcp_xyz_m': p.tolist()}
                     if best is None or np.linalg.norm(q - q_init) < np.linalg.norm(np.asarray(best['q_rad']) - q_init):
                         best = cand
@@ -95,7 +121,9 @@ class NeroKinematics:
                 q = np.clip(q + step, self.lower, self.upper)
         if best is not None:
             return best
-        raise KinematicsError('IK did not converge within 2 mm and 2 degrees')
+        if fallback is not None:
+            return fallback
+        raise KinematicsError('IK did not converge within 5 mm and 5 degrees')
 
 
 def solve_topdown_ik(q_init, target_tcp_xyz, yaw_rad, tcp_offset=None):

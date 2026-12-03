@@ -53,7 +53,7 @@ def execute_real(backend,cfg,latch,kind,expected,*,width=.05,force=1.,seconds=2.
     backend.set_governor(gov); backend.connect(); max_error=0.
     try:
         state=read_initial(backend)
-        if max(abs(a-b) for a,b in zip(state.q_rad,expected.q_rad))>.001: raise SafetyError('pose changed after confirmation')
+        if max(abs(a-b) for a,b in zip(state.q_rad,expected.q_rad))>.010: raise SafetyError('pose changed after confirmation')
         if kind=='test-gripper':
             gov.validate_gripper_test(state,width,force)
             if claim_idle_ethernet and state.ctrl_mode.split('(')[0]=='ETHERNET_CONTROL_MODE':

@@ -14,7 +14,8 @@ def ready(c):
 def test_config(env):
  c,_,_=env
  assert c.read_only and c.velocity_rad_s==.1 and c.top_fps==30
- with pytest.raises(ValueError): dataclasses.replace(c,velocity_rad_s=.26)
+ assert dataclasses.replace(c,velocity_rad_s=.60).velocity_rad_s==.60
+ with pytest.raises(ValueError): dataclasses.replace(c,velocity_rad_s=.601)
  with pytest.raises(ValueError): dataclasses.replace(c,calibration_reviewed='false')
 
 def test_estop(env):

@@ -16,10 +16,10 @@ gripper_force_n: 1.0
 joint_min_rad: [-2.70526, -1.74, -2.75, -1.01, -2.75, -0.73, -1.5708]
 joint_max_rad: [2.70526, 1.74, 2.75, 2.14, 2.75, 0.95, 1.5708]
 joint_margin_rad: 0.02
-workspace_min_m: [-0.45, -0.12, 0.001]
-tcp_min: [-0.45, -0.12, 0.001]
-workspace_max_m: [-0.16, 0.48, 0.45]
-tcp_max: [-0.16, 0.48, 0.45]
+workspace_min_m: [-0.56, -0.14, 0.001]
+tcp_min: [-0.56, -0.14, 0.001]
+workspace_max_m: [-0.14, 0.56, 0.45]
+tcp_max: [-0.14, 0.56, 0.45]
 table_min_z_m: 0.001
 tcp_reviewed: true
 workspace_reviewed: true
