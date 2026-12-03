@@ -267,11 +267,11 @@ def _ready_trajectory(cfg, kinematics, start):
     return samples
 
 
-def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False):
+def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=None):
     import io
     from .cli import confirm_operator
     from .ik import NeroKinematics
-    if not sys.stdin.isatty():
+    if confirm_fn is None and not sys.stdin.isatty():
         raise RuntimeError('interactive TTY confirmation required')
     latch = EstopLatch(cfg.estop_file)
     if latch.latched:
@@ -292,7 +292,10 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False):
         'initial_tcp_xyz_m': start_xyz, 'target_q_rad': cfg.ready_pose_q_rad,
         'target_tcp_xyz_m': goal_xyz, 'open_gripper': open_gripper,
         'claim_idle_ethernet': claim_idle_ethernet}, ensure_ascii=False)
-    confirm_operator(summary_text)
+    if confirm_fn is None:
+        confirm_operator(summary_text)
+    elif confirm_fn(summary_text) is not True:
+        raise RuntimeError('operator did not confirm')
     cfg_exec = dataclasses.replace(cfg, read_only=False)
     backend = RealNeroBackend(cfg_exec, read_only=False)
     backend.set_governor(SafetyGovernor(cfg_exec, latch))
@@ -345,8 +348,8 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False):
         print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
-def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=False):
-    if not sys.stdin.isatty():
+def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=False, confirm_fn=None):
+    if confirm_fn is None and not sys.stdin.isatty():
         raise RuntimeError('interactive TTY confirmation required')
     plan = json.loads(Path(plan_path).read_text(encoding='utf-8'))
     if not plan.get('executable') or not plan.get('waypoints'):
@@ -378,8 +381,11 @@ def run_static_grasp(cfg, plan_path, *, hover_only=False, claim_idle_ethernet=Fa
         'run_dir': str(run_dir),
     }
     summary_text = json.dumps(summary, indent=2, ensure_ascii=False)
-    print(summary_text, flush=True)
-    if input('Type YES to execute real robot motion: ') != 'YES':
+    if confirm_fn is None:
+        print(summary_text, flush=True)
+        if input('Type YES to execute real robot motion: ') != 'YES':
+            raise RuntimeError('operator did not confirm')
+    elif confirm_fn(summary_text) is not True:
         raise RuntimeError('operator did not confirm')
 
     cfg_exec = dataclasses.replace(cfg, read_only=False)

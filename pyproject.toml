@@ -55,6 +55,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 panda_cable_grasp = ["rl/workspaces/*.npz", "rl/workspaces/*.json"]
+"panda_cable_grasp.real_nero.console" = ["static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
