@@ -389,7 +389,14 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
     next_tick = time.monotonic()
 
     def check_pose(q, *, braking=False):
-        if np.any(q < kin.lower) or np.any(q > kin.upper): raise SafetyError('joint margin')
+        q=np.asarray(q,dtype=float)
+        if q.shape!=(7,) or not np.isfinite(q).all(): raise SafetyError('invalid joint sample')
+        bad=np.flatnonzero((q < kin.lower) | (q > kin.upper))
+        if len(bad):
+            i=int(bad[0])
+            raise SafetyError(f'joint margin: joint={i+1}, q_rad={q[i]:.12g}, '
+                f'allowed=[{kin.lower[i]:.12g},{kin.upper[i]:.12g}], '
+                f'violation_rad={max(kin.lower[i]-q[i],q[i]-kin.upper[i],0.):.12g}')
         xyz, _ = kin.fk(q)
         if not np.isfinite(xyz).all() or np.any(xyz < cfg.workspace_min_m) or np.any(xyz > cfg.workspace_max_m) or xyz[2] < cfg.table_min_z_m:
             raise SafetyError('trajectory FK outside workspace')
@@ -572,8 +579,18 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
             if max(abs(a-b) for a,b in zip(current.q_rad,q_cmd)) > .025:
                 raise SafetyError('arm moved while planning approach')
             q_cmd = np.asarray(current.q_rad, dtype=float)
+            # The arm may drift while IK is running. Inspect that fresh seed
+            # separately so a genuine margin breach cannot look like an
+            # interpolation-rounding problem.
+            try:
+                check_pose(q_cmd)
+            except SafetyError as exc:
+                raise SafetyError(f'approach start after IK: {exc}') from exc
             approach=plan_joint_trajectory(q_cmd,solution['q_rad'],max_vel=approach_vel,max_accel=approach_accel)
-            for q in approach: check_pose(q)
+            for index,q in enumerate(approach):
+                try: check_pose(q)
+                except SafetyError as exc:
+                    raise SafetyError(f'approach sample {index}/{len(approach)-1}: {exc}') from exc
             backend._previous=q_cmd.tolist(); backend._velocity=[0.]*7
             backend._last_send_ns=time.perf_counter_ns(); next_tick=time.monotonic()+.02
             tracker.phase='APPROACH_HOVER'

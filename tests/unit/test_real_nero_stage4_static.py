@@ -51,6 +51,18 @@ def test_cubic_joint_trajectory():
     assert np.max(np.abs(a)) <= .20
 
 
+def test_joint_trajectory_stays_within_exact_endpoints_at_float_boundary():
+    start=np.array([2.0970656642262875,-.8866459577258584,.6090369957543924,
+                    1.875995092817382,-2.175251180390817,.6906238540339369,-.3223471347095366])
+    goal=np.array([1.5128080085646505,1.72,.68644673272376,.5868192290510283,
+                   -2.1598602167225316,.5360754368753662,1.0016438709572235])
+    samples=plan_joint_trajectory(start,goal,max_vel=.5,max_accel=1.)
+    assert np.array_equal(samples[0],start) and np.array_equal(samples[-1],goal)
+    assert np.all(samples>=np.minimum(start,goal)) and np.all(samples<=np.maximum(start,goal))
+    assert np.max(np.abs(np.diff(samples,axis=0)/.02))<=.5+1e-10
+    assert np.max(np.abs(np.diff(samples,n=2,axis=0)/.02**2))<=1.+1e-9
+
+
 @pytest.mark.parametrize('max_vel,max_accel',[(.12,.18),(.095,.15),(.15,.20)])
 def test_cubic_large_travel_respects_nominal_limits(max_vel, max_accel):
     start=np.zeros(7); goal=np.array([1.5,-1.5,.75,0.,0.,0.,0.])

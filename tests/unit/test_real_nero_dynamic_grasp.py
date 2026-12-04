@@ -320,7 +320,7 @@ def test_lift_ignores_camera_after_position_and_yaw_locked():
     assert done['phase']=='DONE' and done['target_yaw']==pytest.approx(.38)
 
 
-@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close','soft_stop','estop','release_jitter','release_excess','brake_low','brake_near_limit'])
+@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','ik_margin_drift','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close','soft_stop','estop','release_jitter','release_excess','brake_low','brake_near_limit'])
 def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     import cv2
     import threading
@@ -328,7 +328,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     from panda_cable_grasp.real_nero.robot import MockNeroBackend
     from panda_cable_grasp.real_nero.safety import SafetyError
     cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'estop'))
-    stop=threading.Event(); events=[]
+    stop=threading.Event(); events=[]; backends=[]
     clock=SimpleNamespace(now=10.)
     monkeypatch.setattr(dg,'time',SimpleNamespace(monotonic=lambda:clock.now,perf_counter=lambda:clock.now,
         perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),
@@ -342,13 +342,17 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def fk(self,q): return np.array(q[:3]),rot
         def solve(self,q,target,yaw):
             goal=np.array(q,dtype=float); goal[:3]=target
+            if scenario=='ik_margin_drift' and backends and not backends[-1].read_only and backends[-1].connected:
+                backends[-1].q[3]=2.001
             return {'q_rad':goal.tolist()}
     class Backend:
         def __init__(self,cfg,read_only):
-            self.cfg=cfg; self.read_only=read_only; self.tx_frames=0; self._prepared=False
+            self.cfg=cfg; self.read_only=read_only; self.tx_frames=0; self._prepared=False; self.connected=False
             self.q=[-.31,.22,.1,0.,0.,0.,0.]; self.width=.07; self.counter=0
+            if scenario=='ik_margin_drift': self.q[3]=1.999
+            backends.append(self)
             if scenario=='brake_near_limit': self.q[3]=1.78
-        def connect(self): events.append(('connect',self.read_only))
+        def connect(self): self.connected=True; events.append(('connect',self.read_only))
         def close(self): events.append(('close',self.read_only))
         def set_governor(self,gov): self.gov=gov
         def state(self):
@@ -428,8 +432,9 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     kwargs=dict(track_only=scenario not in ('complete','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close'),duration_s=15. if scenario=='late_trigger' else 20.,stop_event=stop,confirm_fn=lambda _:True,
         backend_factory=Backend,tracker_factory=Tracker,kinematics_factory=Kin,camera_factory=lambda _:object())
     if scenario=='follow_close': kwargs['dyn_cfg']=DynamicGraspConfig(hover_z_m=.065)
-    if scenario in ('estop','release_excess'):
-        with pytest.raises(SafetyError,match='estop' if scenario=='estop' else 'arm moved'): dg.run_dynamic_grasp(cfg,out,**kwargs)
+    if scenario in ('estop','release_excess','ik_margin_drift'):
+        message='estop' if scenario=='estop' else 'approach start after IK: joint margin: joint=4' if scenario=='ik_margin_drift' else 'arm moved'
+        with pytest.raises(SafetyError,match=message): dg.run_dynamic_grasp(cfg,out,**kwargs)
         assert (tmp_path/'estop').exists() and 'hold' in events
     else:
         result=dg.run_dynamic_grasp(cfg,out,**kwargs)
@@ -440,7 +445,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             'grasp_yaw','window_ready','cmd_q_rad','meas_q_rad','meas_tcp','gripper_width_m',
             't_mono_ns','target_xyz','target_source','target_yaw','pre_close','previous_phase',
             'gripper_command','retry_count','actual_grasped_point','braking'}
-    assert (rows or scenario=='release_excess') and all(fields<=row.keys() for row in rows)
+    assert (rows or scenario in ('release_excess','ik_margin_drift')) and all(fields<=row.keys() for row in rows)
     assert all(len(row['target_xyz'])==3 and row['actual_grasped_point'] is None for row in rows)
     assert (out/'top_rgb.mp4').stat().st_size>0 and (out/'result.json').exists()
     assert 'tracker_stop' in events and ('close',False) in events

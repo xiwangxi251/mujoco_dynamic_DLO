@@ -142,4 +142,11 @@ def plan_joint_trajectory(q_start, q_goal, dt=.02, max_vel=.15, max_accel=.20):
     steps = int(np.ceil(duration / dt)); duration = steps * dt
     u = np.arange(steps + 1, dtype=float) / steps
     blend = 3*u**2 - 2*u**3
-    return start + blend[:, None] * (goal - start)
+    samples = start + blend[:, None] * (goal - start)
+    # Floating-point cancellation can put an endpoint one ULP past a joint
+    # bound even though both requested endpoints are inside it. Interpolation
+    # must remain within the two exact endpoint values on every joint.
+    samples = np.clip(samples, np.minimum(start, goal), np.maximum(start, goal))
+    samples[0] = start
+    samples[-1] = goal
+    return samples
