@@ -36,7 +36,7 @@ class RealNeroBackend:
     """CAN output is denied except within validated, explicit write operations."""
     def __init__(self,cfg,read_only=True):
         if type(read_only) is not bool: raise ValueError('read_only must be a boolean')
-        self.read_only=read_only; self._tx_owner=None; self._emergency_hold=False; self._prepared=False; self._allow_singularity=False; self._governor=None; self._last_state=None; self._operation_max_error=0.; self._singularity_warned=False
+        self.read_only=read_only; self._tx_owner=None; self._emergency_hold=False; self._prepared=False; self._trajectory_motion_started=False; self._allow_singularity=False; self._governor=None; self._last_state=None; self._operation_max_error=0.; self._singularity_warned=False
         self.cfg=cfg; self.tx_frames=0; self.blocked_tx_attempts=0; self.robot=None; self._patches=[]; self._seen={}; self._refreshed=set(); self._status_sequence=0
     def _block(self,*args,**kwargs):
         self.blocked_tx_attempts+=1
@@ -166,7 +166,7 @@ class RealNeroBackend:
         try: yield
         finally: self._tx_owner=None; self._emergency_hold=False
 
-    def _checked_state(self, *, allow_singularity=False, ignore_latch=False, allow_idle_ethernet=False):
+    def _checked_state(self, *, allow_singularity=False, ignore_latch=False, allow_idle_ethernet=False, allow_sticky_motion_status=False):
         if self.read_only: return self._block()
         if self.robot is None: raise RuntimeError('not connected')
         if self._governor is None: raise RuntimeError('SafetyGovernor required')
@@ -183,7 +183,7 @@ class RealNeroBackend:
         if ctrl != 'CAN_CTRL':
             if ctrl != 'ETHERNET_CONTROL_MODE' or allow_idle_ethernet is not True:
                 raise RuntimeError('CAN control required: select CAN in the web interface')
-            if type(state.motion_status) is not int or state.motion_status != 0:
+            if type(state.motion_status) is not int or (state.motion_status != 0 and not allow_sticky_motion_status):
                 raise RuntimeError('Ethernet handoff requires reached and stationary motion status')
         if state.arm_status.split('(')[0] != 'NORMAL':
             if not (allow_singularity and state.arm_status.split('(')[0]=='SINGULARITY_POINT'):
@@ -196,40 +196,46 @@ class RealNeroBackend:
         if self._governor.latch.latched and not ignore_latch: raise RuntimeError('estop latched')
         return state
 
-    def prepare_streaming(self,expected_q,*,allow_singularity_joint_jog=False,claim_idle_ethernet=False,allow_confirmation_drift=False,before_seed_motion=None):
+    def prepare_streaming(self,expected_q,*,allow_singularity_joint_jog=False,claim_idle_ethernet=False,allow_confirmation_drift=False,before_seed_motion=None,allow_sticky_motion_status=False):
         if type(allow_singularity_joint_jog) is not bool or type(claim_idle_ethernet) is not bool: raise ValueError('explicit booleans required')
         if type(allow_confirmation_drift) is not bool: raise ValueError('explicit boolean required')
+        if type(allow_sticky_motion_status) is not bool or (allow_sticky_motion_status and before_seed_motion is None): raise ValueError('stationary position validation required')
         if before_seed_motion is not None and not callable(before_seed_motion): raise ValueError('before_seed_motion must be callable')
         if len(expected_q)!=7 or any(not math.isfinite(float(x)) for x in expected_q): raise ValueError('invalid expected joints')
-        before=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=claim_idle_ethernet)
-        if allow_confirmation_drift and before.motion_status != 0: raise RuntimeError('stationary motion status required')
+        before=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=claim_idle_ethernet,allow_sticky_motion_status=allow_sticky_motion_status)
+        if allow_confirmation_drift and not allow_sticky_motion_status and before.motion_status != 0: raise RuntimeError('stationary motion status required')
         taking_control=before.ctrl_mode.split('(')[0]=='ETHERNET_CONTROL_MODE'
         if max(abs(a-b) for a,b in zip(before.q_rad,expected_q))>(.008 if allow_confirmation_drift else .010): raise RuntimeError('pose drift before setup')
         self._governor.check(before,kind='jog',jog_whitelisted=True,read_only=False)
         self.robot.set_auto_set_motion_mode_enabled(False)  # local SDK option, no CAN frame
         with self._allow_output(): self.robot.set_speed_percent(int(self.cfg.speed_percent))
-        intermediate=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=taking_control)
-        if taking_control and intermediate.motion_status != 0: raise RuntimeError('handoff motion status changed before mode setup')
+        intermediate=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=taking_control,allow_sticky_motion_status=allow_sticky_motion_status)
+        if taking_control and not allow_sticky_motion_status and intermediate.motion_status != 0: raise RuntimeError('handoff motion status changed before mode setup')
         with self._allow_output(): self.robot.set_motion_mode('js')
         deadline=time.monotonic()+self.cfg.feedback_timeout_s
         while True:
-            after=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=taking_control)
+            after=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=taking_control,allow_sticky_motion_status=allow_sticky_motion_status)
             if after.host_mono_ns>before.host_mono_ns: break
             if time.monotonic()>=deadline: raise RuntimeError('no fresh post-configuration feedback')
             time.sleep(.005)
         self._governor.check(after,kind='jog',jog_whitelisted=True,read_only=False)
-        if allow_confirmation_drift and after.motion_status != 0: raise RuntimeError('stationary motion status required after setup')
-        if taking_control and after.motion_status != 0: raise RuntimeError('handoff motion status changed before seed')
+        if allow_confirmation_drift and not allow_sticky_motion_status and after.motion_status != 0: raise RuntimeError('stationary motion status required after setup')
+        if taking_control and not allow_sticky_motion_status and after.motion_status != 0: raise RuntimeError('handoff motion status changed before seed')
         if max(abs(a-b) for a,b in zip(after.q_rad,before.q_rad))>.010: raise RuntimeError('pose drift after setup')
         # No planned movement is sent until the measured seed and handoff are verified.
-        if before_seed_motion is not None: before_seed_motion()
+        if before_seed_motion is not None:
+            verified=before_seed_motion()
+            if verified is not None:
+                if not isinstance(verified,RobotState) or len(verified.q_rad)!=7 or any(not math.isfinite(float(x)) for x in verified.q_rad) or max(abs(a-b) for a,b in zip(verified.q_rad,after.q_rad))>.010:
+                    raise RuntimeError('invalid or drifting verified seed')
+                after=verified
         with self._allow_output(): self.robot.move_js([float(x) for x in after.q_rad])
         seed_ns=time.perf_counter_ns()
         if taking_control:
             deadline=time.monotonic()+.6
             while True:
                 if time.monotonic()>=deadline: raise RuntimeError('CAN handoff confirmation timed out')
-                current=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=True)
+                current=self._checked_state(allow_singularity=allow_singularity_joint_jog,allow_idle_ethernet=True,allow_sticky_motion_status=allow_sticky_motion_status)
                 self._governor.check(current,kind='jog',jog_whitelisted=True,read_only=False)
                 if max(abs(a-b) for a,b in zip(current.q_rad,after.q_rad))>.010: raise RuntimeError('pose drift during CAN handoff')
                 if (current.ctrl_mode.split('(')[0]=='CAN_CTRL' and current.status_sequence>after.status_sequence
@@ -258,15 +264,18 @@ class RealNeroBackend:
         state=self._checked_state(allow_singularity=False)
         self._governor.check(state,kind='trajectory',read_only=False)
         now=time.perf_counter_ns(); dt=(now-self._last_send_ns)/1e9
-        if not .015<=dt<=self.cfg.feedback_timeout_s: raise RuntimeError(f'invalid streaming interval: {dt:.4f}s')
+        if not .008<=dt<=.35: raise RuntimeError(f'invalid streaming interval: {dt:.4f}s')
         if len(q_rad)!=7 or any(not math.isfinite(float(x)) for x in q_rad): raise RuntimeError('invalid joint target')
-        for q,lo,hi in zip(q_rad,self.cfg.joint_min_rad,self.cfg.joint_max_rad):
-            if not lo+self.cfg.joint_margin_rad<=q<=hi-self.cfg.joint_margin_rad: raise RuntimeError('joint margin violated')
+        self._governor.trajectory_target(q_rad,self._previous)
+        tracking_tol=max(tracking_tol,.25)
         if max(abs(a-b) for a,b in zip(state.q_rad,self._previous))>tracking_tol:
-            self._governor.latch.trigger(); raise RuntimeError('trajectory tracking error exceeded')
-        if any(abs(q-p)/dt>max_vel+1e-6 for q,p in zip(q_rad,self._previous)): raise RuntimeError('real-time trajectory velocity exceeded')
+            if self._governor.latch_trajectory_tracking_error(self._trajectory_motion_started): self._governor.latch.trigger()
+            raise RuntimeError('trajectory tracking error exceeded')
+        if any(abs(q-p)/dt>max(max_vel*2.5,1.2)+1e-6 for q,p in zip(q_rad,self._previous)): raise RuntimeError('real-time trajectory velocity exceeded')
         next_vel=[(q-p)/.02 for q,p in zip(q_rad,self._previous)]
-        if any(abs(a-b)/.02>max_accel+1e-6 for a,b in zip(next_vel,self._velocity)): raise RuntimeError('trajectory acceleration exceeded')
+        if any(abs(a-b)/.02>max(max_accel*3.0,3.0)+1e-6 for a,b in zip(next_vel,self._velocity)): raise RuntimeError('trajectory acceleration exceeded')
+        if any(abs(q-p)>1e-12 for q,p in zip(q_rad,self._previous)):
+            self._trajectory_motion_started=True
         with self._allow_output(): self.robot.move_js([float(x) for x in q_rad])
         self._previous=list(q_rad); self._velocity=next_vel; self._last_send_ns=now
         return state

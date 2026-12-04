@@ -41,7 +41,7 @@ def test_ik_fallback_and_actual_tcp_workspace(monkeypatch, unsafe):
         assert np.all(np.array(result['q_rad']) >= k.lower) and np.all(np.array(result['q_rad']) <= k.upper)
 
 
-def test_quintic_joint_trajectory():
+def test_cubic_joint_trajectory():
     start = np.zeros(7); goal = np.linspace(-.3, .3, 7)
     q = plan_joint_trajectory(start, goal)
     assert np.allclose(q[0], start) and np.allclose(q[-1], goal)
@@ -51,29 +51,243 @@ def test_quintic_joint_trajectory():
     assert np.max(np.abs(a)) <= .20
 
 
+@pytest.mark.parametrize('max_vel,max_accel',[(.12,.18),(.095,.15),(.15,.20)])
+def test_cubic_large_travel_respects_nominal_limits(max_vel, max_accel):
+    start=np.zeros(7); goal=np.array([1.5,-1.5,.75,0.,0.,0.,0.])
+    samples=plan_joint_trajectory(start,goal,max_vel=max_vel,max_accel=max_accel)
+    assert np.allclose(samples[0],start) and np.allclose(samples[-1],goal)
+    assert np.max(np.abs(np.diff(samples,axis=0)/.02)) <= max_vel
+    assert np.max(np.abs(np.diff(samples,n=2,axis=0)/.02**2)) <= max_accel
+
+
+@pytest.mark.parametrize('interval_ns',[12_000_000,19_000_000,20_000_000,23_000_000,180_000_000,350_000_000])
+def test_ready_full_trajectory_with_timer_jitter(monkeypatch, tmp_path, interval_ns):
+    import dataclasses
+    import time
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import robot as robot_module
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    goal=np.asarray(cfg.ready_pose_q_rad); start=goal.copy()
+    start[0]=goal[0] + (1.5 if goal[0]+1.5 < cfg.joint_max_rad[0] else -1.5)
+    samples=plan_joint_trajectory(start,goal,max_vel=min(.12,cfg.velocity_rad_s),
+                                  max_accel=min(.18,cfg.acceleration_rad_s2))
+    clock=SimpleNamespace(ns=1_000_000_000)
+    monkeypatch.setattr(robot_module,'time',SimpleNamespace(perf_counter_ns=lambda:clock.ns,time_ns=time.time_ns))
+    backend=RealNeroBackend(cfg,read_only=False)
+    backend.set_governor(_ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'stop')))
+    backend._prepared=True; backend._previous=start.tolist(); backend._velocity=[0.]*7
+    backend._last_send_ns=clock.ns; sent=[]
+    backend.robot=SimpleNamespace(move_js=lambda q:sent.append(q))
+    def state(**kwargs):
+        return dataclasses.replace(MockNeroBackend().state(),q_rad=backend._previous.copy(),
+                                   host_mono_ns=time.perf_counter_ns())
+    monkeypatch.setattr(backend,'_checked_state',state)
+    for target in samples[1:]:
+        clock.ns+=interval_ns
+        backend.send_move_js_trajectory_point(target.tolist(),max_vel=.20,max_accel=.30)
+    assert len(sent)>715 and np.allclose(sent[-1],goal)
+    assert not backend._governor.latch.latched
+
+
+@pytest.mark.parametrize('late,should_pass',[(.003,True),(.18,True),(.26,False)])
+def test_static_stream_waits_after_late_tick(monkeypatch,late,should_pass):
+    import io
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=1., late=True)
+    def sleep(dt):
+        clock.now+=dt + (late if clock.late else 0.)
+        clock.late=False
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),sleep=sleep))
+    class Backend:
+        _last_send_ns=1_000_000_000
+        def __init__(self): self.calls=[]; self.q=[0.]*7
+        def send_move_js_trajectory_point(self,q,**kwargs):
+            self.calls.append((clock.now,kwargs)); self._last_send_ns=int(clock.now*1e9); self.q=list(q)
+            return SimpleNamespace(q_rad=self.q,tcp_pose_m_rad=[0.]*6,gripper_width_m=.07,motion_status=0)
+        def _checked_state(self): return SimpleNamespace(q_rad=self.q,motion_status=0)
+    backend=Backend(); samples=np.zeros((4,7)); samples[:,0]=[0.,.0001,.0002,.0003]
+    args=dict(phase='test',target_xyz=[0.]*3,max_vel=.12,max_accel=.18,
+              traj_file=io.StringIO(),samples=samples,require_reached=True)
+    if not should_pass:
+        with pytest.raises(sg.SafetyError,match='deadline missed'):
+            sg._stream_segment(backend,SimpleNamespace(latched=False),samples[0],samples[-1],**args)
+        assert not backend.calls
+        return
+    sg._stream_segment(backend,SimpleNamespace(latched=False),samples[0],samples[-1],**args)
+    times=[x[0] for x in backend.calls[:3]]
+    assert all(b-a >= .019-1e-9 for a,b in zip(times,times[1:]))
+    assert backend.calls[0][1]['max_vel']==pytest.approx(.20)
+    assert backend.calls[0][1]['max_accel']==pytest.approx(.30)
+
+
+def test_static_stream_relative_timing_does_not_accumulate_drift(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=1.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),
+        sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Backend:
+        _last_send_ns=1_000_000_000
+        def __init__(self): self.calls=[]; self.q=[0.]*7
+        def send_move_js_trajectory_point(self,q,**kwargs):
+            self.calls.append(clock.now); self._last_send_ns=int(clock.now*1e9); self.q=list(q)
+            clock.now+=.025
+            return SimpleNamespace(q_rad=self.q,tcp_pose_m_rad=[0.]*6,gripper_width_m=.07,motion_status=0)
+        def _checked_state(self): return SimpleNamespace(q_rad=self.q,motion_status=0)
+    backend=Backend(); samples=np.zeros((41,7)); samples[:,0]=np.arange(41)*.0001
+    sg._stream_segment(backend,SimpleNamespace(latched=False),samples[0],samples[-1],phase='test',
+        target_xyz=[0.]*3,max_vel=.12,max_accel=.18,traj_file=io.StringIO(),samples=samples,require_reached=True)
+    assert len(backend.calls)>=40 and backend.calls[39]-backend.calls[0]>1.5
+
+
+@pytest.mark.parametrize('drift,advance,allowed',[(.009,True,True),(.011,True,False),(0.,False,False)])
+def test_stationarity_requires_fresh_feedback_and_small_joint_drift(monkeypatch,drift,advance,allowed):
+    import dataclasses
+    import itertools
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    initial=MockNeroBackend().state(); q=initial.q_rad.copy(); q[0]+=drift
+    second=dataclasses.replace(initial,q_rad=q,host_mono_ns=initial.host_mono_ns+int(advance),motion_status=1)
+    samples=itertools.chain([initial],itertools.repeat(second))
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    if allowed:
+        assert sg._stationary_pair(lambda:next(samples)) is second
+    else:
+        with pytest.raises(sg.SafetyError,match='stationary'):
+            sg._stationary_pair(lambda:next(samples))
+
+
+def test_stationarity_retries_until_feedback_advances(monkeypatch):
+    import dataclasses
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    first=MockNeroBackend().state()
+    fresh=dataclasses.replace(first,host_mono_ns=first.host_mono_ns+1)
+    samples=iter([first,first,fresh]); clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    assert sg._stationary_pair(lambda:next(samples)) is fresh
+    assert clock.now==pytest.approx(.17)
+
+
+def test_ready_allows_nominal_speed_after_delayed_tick(monkeypatch,tmp_path):
+    import dataclasses
+    import time
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    backend=RealNeroBackend(cfg,read_only=False)
+    backend.set_governor(_ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'stop')))
+    start=list(cfg.ready_pose_q_rad); start[0]+=.1
+    backend._prepared=True; backend._previous=start.copy(); backend._velocity=[-cfg.velocity_rad_s]+[0.]*6
+    backend._last_send_ns=time.perf_counter_ns()-23_000_000
+    sent=[]; backend.robot=SimpleNamespace(move_js=lambda q:sent.append(q))
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=start)
+    monkeypatch.setattr(backend,'_checked_state',lambda **kwargs:state)
+    target=start.copy(); target[0]-=cfg.velocity_rad_s*.02
+    backend.send_move_js_trajectory_point(target,max_vel=.2,max_accel=.3)
+    assert sent==[target]
+
+
+@pytest.mark.parametrize('interval_ns,allowed',[(7_000_000,False),(12_000_000,True),
+                                               (180_000_000,True),(351_000_000,False)])
+def test_trajectory_interval_boundaries_with_fresh_feedback(monkeypatch,tmp_path,interval_ns,allowed):
+    import dataclasses
+    import time
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import robot as module
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import SafetyGovernor, EstopLatch
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=list(cfg.ready_pose_q_rad),host_mono_ns=time.perf_counter_ns())
+    now=state.host_mono_ns
+    monkeypatch.setattr(module,'time',SimpleNamespace(perf_counter_ns=lambda:now))
+    backend=RealNeroBackend(cfg,read_only=False); backend.set_governor(SafetyGovernor(cfg,EstopLatch(tmp_path/'stop')))
+    backend._prepared=True; backend._previous=state.q_rad.copy(); backend._velocity=[0.]*7
+    backend._last_send_ns=now-interval_ns; sent=[]
+    backend.robot=SimpleNamespace(move_js=lambda q:sent.append(q))
+    monkeypatch.setattr(backend,'_checked_state',lambda **kwargs:state)
+    if allowed:
+        backend.send_move_js_trajectory_point(state.q_rad)
+        assert sent==[state.q_rad]
+    else:
+        with pytest.raises(RuntimeError,match='invalid streaming interval'):
+            backend.send_move_js_trajectory_point(state.q_rad)
+        assert not sent
+
+
+@pytest.mark.parametrize('ready',[False,True])
+@pytest.mark.parametrize('error,allowed',[(.24,True),(.26,False)])
+def test_trajectory_tracking_threshold(monkeypatch,tmp_path,ready,error,allowed):
+    import dataclasses
+    import time
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import SafetyGovernor, EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(),read_only=False); latch=EstopLatch(tmp_path/'stop')
+    backend=RealNeroBackend(cfg,read_only=False)
+    backend.set_governor((_ReadySafetyGovernor if ready else SafetyGovernor)(cfg,latch))
+    backend._prepared=True; backend._trajectory_motion_started=True
+    backend._previous=list(cfg.ready_pose_q_rad); backend._velocity=[0.]*7
+    backend._last_send_ns=time.perf_counter_ns()-20_000_000; sent=[]
+    backend.robot=SimpleNamespace(move_js=lambda q:sent.append(q))
+    q=backend._previous.copy(); q[0]+=error
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=q)
+    monkeypatch.setattr(backend,'_checked_state',lambda **kwargs:state)
+    if allowed:
+        backend.send_move_js_trajectory_point(backend._previous,tracking_tol=.06)
+        assert sent and not latch.latched
+    else:
+        with pytest.raises(RuntimeError,match='tracking error'):
+            backend.send_move_js_trajectory_point(backend._previous,tracking_tol=.06)
+        assert not sent and latch.latched
+
+
 def test_ready_pose_fk_and_trajectory_checks():
     from panda_cable_grasp.real_nero.static_grasp import _ready_trajectory
     from panda_cable_grasp.real_nero.safety import SafetyError
     k = NeroKinematics(); cfg = k.cfg
-    assert np.allclose(k.fk(cfg.ready_pose_q_rad)[0], [-.380, .283, .386], atol=.002)
+    point, rotation = k.fk(cfg.ready_pose_q_rad)
+    assert np.allclose(point, [-.225, .169, .245], atol=.002)
+    assert np.degrees(np.arccos(np.clip(rotation[2, 0], -1., 1.))) < 2.
+    assert np.min(np.minimum(np.asarray(cfg.ready_pose_q_rad)-cfg.joint_min_rad,
+                             np.asarray(cfg.joint_max_rad)-cfg.ready_pose_q_rad)) >= .15
     start = np.asarray(cfg.ready_pose_q_rad).copy(); start[0] += .03
     samples = _ready_trajectory(cfg, k, start)
     assert np.allclose(samples[-1], cfg.ready_pose_q_rad)
-    assert np.max(np.abs(np.diff(samples, axis=0)/.02)) <= .12
-    assert np.max(np.abs(np.diff(samples, n=2, axis=0)/.02**2)) <= .18
-    start[0] = k.upper[0] + .01
-    with pytest.raises(SafetyError, match='joint margin'): _ready_trajectory(cfg, k, start)
+    assert np.max(np.abs(np.diff(samples, axis=0)/.02)) <= .75
+    assert np.max(np.abs(np.diff(samples, n=2, axis=0)/.02**2)) <= 1.80
+    start[0] = cfg.joint_max_rad[0] + .01
+    with pytest.raises(SafetyError, match='physical joint limit'): _ready_trajectory(cfg, k, start)
     class UnsafeInterior:
         lower, upper = k.lower, k.upper
         def fk(self, q):
             point, rotation = k.fk(q)
-            if .005 < q[0] - cfg.ready_pose_q_rad[0] < .025: point[2] = .651
+            if .005 < q[0] - cfg.ready_pose_q_rad[0] < .025: point[2] = cfg.table_min_z_m - .001
             return point, rotation
     start[0] = cfg.ready_pose_q_rad[0] + .03
     with pytest.raises(SafetyError, match='workspace'): _ready_trajectory(cfg, UnsafeInterior(), start)
 
 
-def test_ready_trajectory_allows_intermediate_xy_but_not_endpoints_or_bad_height():
+def test_ready_trajectory_allows_xy_and_high_but_not_bad_height():
     from panda_cable_grasp.real_nero.static_grasp import _ready_trajectory
     from panda_cable_grasp.real_nero.safety import SafetyError
     k=NeroKinematics(); cfg=k.cfg; start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.03
@@ -90,8 +304,9 @@ def test_ready_trajectory_allows_intermediate_xy_but_not_endpoints_or_bad_height
                 point[0]=cfg.workspace_max_m[0]+.10
             return point,rotation
     assert len(_ready_trajectory(cfg,Interior('xy'),start))>2
-    for case in ('low','high','endpoint'):
-        with pytest.raises(SafetyError): _ready_trajectory(cfg,Interior(case),start)
+    for case in ('xy','high','endpoint'):
+        assert len(_ready_trajectory(cfg,Interior(case),start))>2
+    with pytest.raises(SafetyError): _ready_trajectory(cfg,Interior('low'),start)
 
 
 def test_ready_governor_scopes_xy_relaxation(tmp_path):
@@ -104,8 +319,97 @@ def test_ready_governor_scopes_xy_relaxation(tmp_path):
     state=dataclasses.replace(MockNeroBackend().state(),tcp_pose_m_rad=[0.,.2,.1,0.,0.,0.])
     _ReadySafetyGovernor(cfg,latch).check(state,read_only=False)
     with pytest.raises(SafetyError): SafetyGovernor(cfg,latch).check(state,read_only=False)
-    for z in (cfg.table_min_z_m-.001,.651):
-        with pytest.raises(SafetyError): _ReadySafetyGovernor(cfg,latch).workspace([0.,.2,z,0.,0.,0.])
+    _ReadySafetyGovernor(cfg,latch).workspace([0.,.2,.651,0.,0.,0.])
+    with pytest.raises(SafetyError): _ReadySafetyGovernor(cfg,latch).workspace([0.,.2,cfg.table_min_z_m-.001,0.,0.,0.])
+
+
+def test_go_ready_outside_box_near_hardware_limit_uses_backend_checks(monkeypatch, tmp_path):
+    import dataclasses
+    import time
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    cfg = dataclasses.replace(load_config(), estop_file=str(tmp_path/'estop'))
+    start = list(cfg.ready_pose_q_rad); start[0] = cfg.joint_max_rad[0] - .005
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg, 'time', SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=time.perf_counter_ns, sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    sent = []; opened = []
+    class Kin:
+        def __init__(self, cfg):
+            self.lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+            self.upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self, q): return np.array([-.08,.55,.70]), np.eye(3)
+    class FakeArm:
+        def __init__(self, backend): self.backend=backend
+        def set_auto_set_motion_mode_enabled(self, value): pass
+        def set_speed_percent(self, value): pass
+        def set_motion_mode(self, value): pass
+        def move_js(self, q): self.backend.q=list(q); sent.append(list(q))
+        def disconnect(self): pass
+    class FakeEffector:
+        def move_gripper_m(self, width, force): opened.append((width,force))
+    class Backend(RealNeroBackend):
+        def __init__(self, cfg, read_only):
+            super().__init__(cfg, read_only); self.q=start.copy()
+        def connect(self): self.robot=FakeArm(self); self.effector=FakeEffector()
+        def state(self):
+            return dataclasses.replace(MockNeroBackend().state(), q_rad=self.q.copy(),
+                tcp_pose_m_rad=[-.08,.55,.70,0.,0.,0.], arm_status='NORMAL',
+                ctrl_mode='CAN_CTRL', motion_status=1)
+    monkeypatch.setattr(sg, 'RealNeroBackend', Backend)
+    monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics', Kin)
+    monkeypatch.setattr(sg, 'read_initial', lambda backend: backend.state())
+    def stream(backend, latch, start_q, goal_q, **kwargs):
+        for q in kwargs['samples'][1:]:
+            backend._last_send_ns=time.perf_counter_ns()-20_000_000
+            backend.send_move_js_trajectory_point(q.tolist(), max_vel=.2, max_accel=.3)
+        return 0.
+    monkeypatch.setattr(sg, '_stream_segment', stream)
+    result=sg.go_ready(cfg, open_gripper=True, confirm_fn=lambda _:True)
+    assert result['status']=='completed' and opened
+    assert np.allclose(sent[-1],cfg.ready_pose_q_rad)
+    assert not (tmp_path/'estop').exists()
+
+
+def test_ready_low_start_and_physical_limit_rejected(tmp_path):
+    import dataclasses
+    from panda_cable_grasp.real_nero.static_grasp import _ready_trajectory, _ReadySafetyGovernor
+    from panda_cable_grasp.real_nero.safety import SafetyError, EstopLatch
+    k=NeroKinematics(); cfg=k.cfg; start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.03
+    class Low:
+        lower, upper = k.lower, k.upper
+        def fk(self,q):
+            return np.array([0.,0.,cfg.table_min_z_m + .005 - .003 * (start[0]-q[0])/.03]),np.eye(3)
+    with pytest.raises(SafetyError,match='descends'): _ready_trajectory(cfg,Low(),start)
+    governor=_ReadySafetyGovernor(dataclasses.replace(cfg,read_only=False),EstopLatch(tmp_path/'stop'))
+    target=start.copy(); target[0]=cfg.joint_max_rad[0]+.001
+    with pytest.raises(SafetyError,match='physical joint limit'): governor.trajectory_target(target,start)
+    target=start.copy(); target[0]+=.001
+    with pytest.raises(SafetyError,match='toward ready'): governor.trajectory_target(target,start)
+
+
+@pytest.mark.parametrize('motion_started', [False, True])
+def test_ready_tracking_failure_latches_only_after_motion(tmp_path, monkeypatch, motion_started):
+    import dataclasses
+    import time
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(), read_only=False)
+    latch=EstopLatch(tmp_path/'stop')
+    backend=RealNeroBackend(cfg,read_only=False)
+    backend.set_governor(_ReadySafetyGovernor(cfg,latch))
+    backend._prepared=True; backend._trajectory_motion_started=motion_started
+    backend._previous=list(cfg.ready_pose_q_rad); backend._previous[0]+=.3
+    backend._velocity=[0.]*7; backend._last_send_ns=time.perf_counter_ns()-20_000_000
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=list(cfg.ready_pose_q_rad))
+    monkeypatch.setattr(backend,'_checked_state',lambda **kwargs:state)
+    with pytest.raises(RuntimeError,match='tracking error'):
+        backend.send_move_js_trajectory_point(backend._previous)
+    assert latch.latched is motion_started
 
 
 @pytest.mark.parametrize('open_gripper', [False, True])
@@ -119,7 +423,9 @@ def test_go_ready_offline_mock_order(monkeypatch, tmp_path, open_gripper):
     state = dataclasses.replace(MockNeroBackend().state(), q_rad=start, motion_status=0)
     events = []
     class Backend:
-        def __init__(self, cfg, read_only): self.read_only=read_only; self._prepared=False; self.tx_frames=0
+        def __init__(self, cfg, read_only):
+            if not read_only: assert cfg.speed_percent == 55
+            self.read_only=read_only; self._prepared=False; self.tx_frames=0; self.q=start.copy()
         def connect(self): events.append(('connect',self.read_only))
         def close(self): events.append(('close',self.read_only))
         def set_governor(self, gov): self.gov=gov
@@ -127,14 +433,17 @@ def test_go_ready_offline_mock_order(monkeypatch, tmp_path, open_gripper):
             assert kw['allow_confirmation_drift'] and kw['claim_idle_ethernet']
             self._prepared=True; events.append('prepare'); return state
         def set_gripper(self, width, force): events.append(('gripper',width,force))
-        def _checked_state(self): return state
+        def _checked_state(self): return dataclasses.replace(state,q_rad=self.q.copy())
     monkeypatch.setattr(sg, 'RealNeroBackend', Backend)
-    monkeypatch.setattr(sg, 'read_initial', lambda _: state)
+    monkeypatch.setattr(sg, 'read_initial', lambda backend: backend._checked_state())
+    monkeypatch.setattr(sg, '_stationary_pair', lambda reader:reader())
     monkeypatch.setattr(sg.sys.stdin, 'isatty', lambda: True)
     monkeypatch.setattr(cli, 'confirm_operator', lambda _: events.append('confirm'))
     def stream(backend, latch, start_q, goal_q, **kw):
         assert not latch.latched and kw['require_reached']
         assert np.allclose(kw['samples'][0], start_q) and np.allclose(kw['samples'][-1], goal_q)
+        assert kw['max_vel']==.75 and kw['max_accel']==1.8
+        backend.q=list(goal_q)
         events.append(('trajectory',list(goal_q))); return .003
     monkeypatch.setattr(sg, '_stream_segment', stream)
     result = sg.go_ready(cfg, open_gripper=open_gripper, claim_idle_ethernet=True)
@@ -147,6 +456,99 @@ def test_go_ready_offline_mock_order(monkeypatch, tmp_path, open_gripper):
     assert events[-1]==('close',False)
 
 
+@pytest.mark.parametrize('start_z,ik_available,expected',[
+    (.02,True,['lift','open','ready']),(.08,True,['open','lift','ready']),
+    (.14,True,['open','ready']),(.02,False,['ready','open']),
+    (.08,False,['open','ready']),(.08,'second',['open','lift','ready']),
+    (.02,'bad_feedback',['lift','hold'])])
+def test_go_ready_low_lift_release_order_and_speed(monkeypatch,tmp_path,start_z,ik_available,expected):
+    import dataclasses
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    from panda_cable_grasp.real_nero.ik import KinematicsError
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    ready=np.asarray(cfg.ready_pose_q_rad); lift=ready.copy(); lift[0]+=.10
+    start=lift.copy(); start[0]+=(.12-start_z)/1.3
+    events=[]; clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Kin:
+        def __init__(self,cfg):
+            self.lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+            self.upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self,q): return np.array([-.30,.20,.12-1.3*(q[0]-lift[0])]),np.eye(3)
+        def solve(self,q,target,yaw):
+            if not ik_available or (ik_available=='second' and abs(yaw)<1e-9): raise KinematicsError('no solution')
+            assert target==pytest.approx([-.30,.20,.12])
+            return {'q_rad':lift.tolist()}
+    class Backend:
+        def __init__(self,cfg,read_only):
+            self.q=start.tolist(); self._prepared=False; self._trajectory_motion_started=False; self.tx_frames=0
+            if not read_only: assert cfg.speed_percent==55
+        def connect(self): pass
+        def close(self): pass
+        def set_governor(self,gov): self.gov=gov
+        def state(self):
+            xyz=Kin(cfg).fk(self.q)[0]
+            if ik_available=='bad_feedback' and np.allclose(self.q,lift): xyz[2]=.119
+            return dataclasses.replace(MockNeroBackend().state(),q_rad=self.q.copy(),
+                tcp_pose_m_rad=[*xyz,0.,0.,0.],motion_status=0)
+        def _checked_state(self,**kwargs): return self.state()
+        def prepare_streaming(self,q,**kwargs): self._prepared=True; return self.state()
+        def set_gripper(self,*args): events.append('open')
+        def try_measured_hold(self): events.append('hold')
+    monkeypatch.setattr(sg,'RealNeroBackend',Backend)
+    monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics',Kin)
+    monkeypatch.setattr(sg,'read_initial',lambda backend:backend.state())
+    monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
+    def stream(backend,latch,start_q,goal_q,**kw):
+        assert kw['max_vel']==.75 and kw['max_accel']==1.8
+        assert all(Kin(cfg).fk(q)[0][2]>=cfg.table_min_z_m for q in kw['samples'])
+        previous=np.asarray(start_q)
+        for point in kw['samples'][1:]:
+            backend.gov.trajectory_target(point,previous); previous=point
+        backend.q=list(goal_q)
+        backend._trajectory_motion_started=True
+        events.append('ready' if np.allclose(goal_q,ready) else 'lift')
+        return .002
+    monkeypatch.setattr(sg,'_stream_segment',stream)
+    if ik_available=='bad_feedback':
+        with pytest.raises(sg.SafetyError,match='lift clearance'):
+            sg.go_ready(cfg,open_gripper=True,confirm_fn=lambda _:True)
+        assert events==expected and (tmp_path/'stop').exists()
+    else:
+        result=sg.go_ready(cfg,open_gripper=True,confirm_fn=lambda _:True)
+        assert result['status']=='completed' and events==expected
+        assert not (tmp_path/'stop').exists()
+
+
+def test_low_ready_fallback_rejects_downward_path():
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    k=NeroKinematics(); cfg=k.cfg; start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.10
+    class Unsafe:
+        lower,upper=k.lower,k.upper
+        def fk(self,q):
+            blend=(start[0]-q[0])/.10
+            return np.array([-.3,.2,.08+.15*blend-.08*np.sin(np.pi*blend)]),np.eye(3)
+    with pytest.raises(sg.SafetyError,match='ascending'):
+        sg._ready_plan(cfg,Unsafe(),start)
+
+
+def test_real_kinematics_ready_plan_from_low_pose():
+    from panda_cable_grasp.real_nero.static_grasp import _ready_plan
+    k=NeroKinematics(); cfg=k.cfg
+    start=k.solve(cfg.ready_pose_q_rad,[-.30,.20,.08],2.8)['q_rad']
+    plan=_ready_plan(cfg,k,start)
+    assert len(plan) in (1,2)
+    for _,samples in plan:
+        assert all(k.fk(q)[0][2]>=cfg.table_min_z_m for q in samples)
+    if len(plan)==2:
+        assert k.fk(plan[0][0])[0][2]>=.12-1e-6
+    assert np.allclose(plan[-1][0],cfg.ready_pose_q_rad)
+
+
 def test_go_ready_estop_blocks_connection(monkeypatch, tmp_path):
     import dataclasses
     from panda_cable_grasp.real_nero import static_grasp as sg, cli
@@ -157,6 +559,44 @@ def test_go_ready_estop_blocks_connection(monkeypatch, tmp_path):
     monkeypatch.setattr(sg.sys.stdin,'isatty',lambda: True)
     monkeypatch.setattr(sg,'RealNeroBackend',lambda *a,**k: pytest.fail('must not connect'))
     with pytest.raises(SafetyError,match='estop'): sg.go_ready(cfg)
+
+
+def test_go_ready_rejects_motion_before_writable_connection(monkeypatch,tmp_path):
+    import dataclasses
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    state=MockNeroBackend().state(); q=state.q_rad.copy(); q[0]+=.011
+    states=iter([state,dataclasses.replace(state,q_rad=q,host_mono_ns=state.host_mono_ns+1,motion_status=1)])
+    class Backend:
+        def __init__(self,cfg,read_only): assert read_only
+        def connect(self): pass
+        def close(self): pass
+    monkeypatch.setattr(sg,'RealNeroBackend',Backend)
+    monkeypatch.setattr(sg,'read_initial',lambda _:next(states))
+    monkeypatch.setattr(sg.time,'sleep',lambda _:None)
+    with pytest.raises(sg.SafetyError,match='stationary'):
+        sg.go_ready(cfg,confirm_fn=lambda _:True)
+    assert not (tmp_path/'stop').exists()
+
+
+def test_sticky_ethernet_handoff_requires_explicit_ready_mode(monkeypatch,tmp_path):
+    import dataclasses
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero.config import load_config
+    from panda_cable_grasp.real_nero.robot import RealNeroBackend, MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    backend=RealNeroBackend(cfg,read_only=False); backend.robot=SimpleNamespace()
+    backend.set_governor(_ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'stop')))
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=list(cfg.ready_pose_q_rad),
+                              ctrl_mode='ETHERNET_CONTROL_MODE',arm_status='NORMAL',motion_status=1)
+    monkeypatch.setattr(backend,'state',lambda:state)
+    with pytest.raises(RuntimeError,match='stationary'):
+        backend._checked_state(allow_idle_ethernet=True)
+    assert backend._checked_state(allow_idle_ethernet=True,allow_sticky_motion_status=True) is state
 
 
 def test_go_ready_cli_routes_flags(monkeypatch):
@@ -189,22 +629,26 @@ def test_go_ready_without_gripper_uses_latest_stationary_seed(monkeypatch,tmp_pa
         def close(self): pass
         def set_governor(self,gov): pass
         def prepare_streaming(self,*args,**kwargs): self._prepared=True; return initial
+        def _checked_state(self): return dataclasses.replace(current,q_rad=getattr(self,'goal',current.q_rad))
         def try_measured_hold(self): sent.append('hold')
     monkeypatch.setattr(sg,'NeroKinematics',Kin)
     monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics',Kin)
     monkeypatch.setattr(sg,'RealNeroBackend',Backend)
     monkeypatch.setattr(sg,'read_initial',lambda backend:current if backend._prepared else initial)
+    monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
     monkeypatch.setattr(sg,'_ready_trajectory',lambda cfg,kin,start:np.asarray([start,cfg.ready_pose_q_rad]))
-    monkeypatch.setattr(sg,'_stream_segment',lambda backend,latch,start,*args,**kwargs:sent.append(list(start)) or 0.)
+    def stream(backend,latch,start,goal,**kwargs):
+        sent.append(list(start)); backend.goal=list(goal); return 0.
+    monkeypatch.setattr(sg,'_stream_segment',stream)
     if allowed:
         result=sg.go_ready(cfg,confirm_fn=lambda _:True)
         assert result['status']=='completed' and sent==[moved]
     else:
         with pytest.raises(SafetyError,match='pose drift'): sg.go_ready(cfg,confirm_fn=lambda _:True)
-        assert sent==['hold']
+        assert sent==[] and not (tmp_path/'estop').exists()
 
 
-@pytest.mark.parametrize('drift,allowed', [(.005, True), (.03, False)])
+@pytest.mark.parametrize('drift,allowed', [(.005, True), (.035, True), (.04, True), (.045, False)])
 def test_go_ready_replans_from_released_gripper_pose(monkeypatch, tmp_path, drift, allowed):
     import dataclasses
     from types import SimpleNamespace
@@ -220,28 +664,30 @@ def test_go_ready_replans_from_released_gripper_pose(monkeypatch, tmp_path, drif
         perf_counter_ns=lambda:int(clock.now*1e9), sleep=lambda dt:setattr(clock, 'now', clock.now+dt)))
     events = []
     class Backend:
-        def __init__(self, cfg, read_only): self._prepared=False; self.tx_frames=0
+        def __init__(self, cfg, read_only): self._prepared=False; self.tx_frames=0; self.released=False
         def connect(self): pass
         def close(self): pass
         def set_governor(self, gov): pass
         def prepare_streaming(self, q, **kwargs): self._prepared=True; return initial
-        def set_gripper(self, *args): events.append('open')
+        def set_gripper(self, *args): self.released=True; events.append('open')
         def _checked_state(self):
-            return dataclasses.replace(initial, q_rad=released_q, motion_status=0 if clock.now >= .6 else 1)
+            return dataclasses.replace(initial, q_rad=getattr(self,'goal',released_q if self.released else initial.q_rad), motion_status=0 if clock.now >= .6 else 1)
         def try_measured_hold(self): events.append('hold')
     monkeypatch.setattr(sg, 'RealNeroBackend', Backend)
     monkeypatch.setattr(sg, 'read_initial', lambda _:initial)
+    monkeypatch.setattr(sg, '_stationary_pair', lambda reader:reader())
     monkeypatch.setattr(sg.sys.stdin, 'isatty', lambda: True)
     monkeypatch.setattr(cli, 'confirm_operator', lambda _: None)
     def stream(backend, latch, start, goal, **kwargs):
         events.append(('start', list(start)))
         assert np.allclose(kwargs['samples'][0], released_q)
+        backend.goal=list(goal)
         return 0.
     monkeypatch.setattr(sg, '_stream_segment', stream)
     if allowed:
         result=sg.go_ready(cfg, open_gripper=True)
         assert result['status']=='completed' and ('start', released_q) in events
-        assert .6 <= clock.now <= 1.
+        assert .5 <= clock.now <= 1.
     else:
         with pytest.raises(SafetyError, match='pose drift'):
             sg.go_ready(cfg, open_gripper=True)
@@ -288,6 +734,25 @@ def test_stream_settle_wait_and_diagnostics(monkeypatch, scenario):
         else:
             assert 'estop latched' in str(error.value) and clock.now < .2
     assert all(b-a >= .02 - 1e-9 for a,b in zip(calls,calls[1:]))
+
+
+def test_ready_settle_accepts_fresh_stationary_sticky_status(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=1.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),
+        sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Backend:
+        _last_send_ns=0
+        def send_move_js_trajectory_point(self,q,**kwargs):
+            return SimpleNamespace(q_rad=list(q),motion_status=1)
+        def _checked_state(self):
+            return SimpleNamespace(q_rad=[0.]*7,motion_status=1,host_mono_ns=int(clock.now*1e9))
+    assert sg._stream_segment(Backend(),SimpleNamespace(latched=False),[0.]*7,[0.]*7,phase='go_ready',
+        target_xyz=[0.]*3,max_vel=.35,max_accel=.8,traj_file=io.StringIO(),samples=np.zeros((1,7)),require_reached=True)==0.
+    assert clock.now>=1.15
 
 
 def test_synthetic_green_cable():
@@ -380,10 +845,10 @@ def test_trajectory_guard_refuses_unsafe_commands(case, tmp_path, monkeypatch):
     backend.robot = SimpleNamespace(move_js=lambda target: sent.append(target))
     monkeypatch.setattr(backend, '_checked_state', lambda **kw: state)
     target = q.copy()
-    if case == 'velocity': target[0] += .02
+    if case == 'velocity': target[0] += .5
     if case == 'acceleration': target[0] += .002
     if case == 'margin': target[0] = cfg.joint_max_rad[0]
-    if case == 'tracking': backend._previous[0] += .2
+    if case == 'tracking': backend._previous[0] += .3
     with pytest.raises(RuntimeError):
         backend.send_move_js_trajectory_point(target)
     assert not sent

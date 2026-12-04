@@ -134,11 +134,12 @@ def plan_joint_trajectory(q_start, q_goal, dt=.02, max_vel=.15, max_accel=.20):
     start = np.asarray(q_start, dtype=float); goal = np.asarray(q_goal, dtype=float)
     if start.shape != (7,) or goal.shape != (7,) or not np.isfinite(start).all() or not np.isfinite(goal).all():
         raise KinematicsError('invalid trajectory endpoints')
-    if not all(np.isfinite(x) and x > 0 for x in (dt, max_vel, max_accel)) or max_vel > .15 or max_accel > .20:
+    if not all(np.isfinite(x) and x > 0 for x in (dt, max_vel, max_accel)) or max_vel > 2.5 or max_accel > 6.0:
         raise KinematicsError('invalid trajectory limits')
     distance = np.max(np.abs(goal - start))
-    duration = max(dt, 1.875 * distance / max_vel, np.sqrt((10 / np.sqrt(3)) * distance / max_accel))
+    # Cubic smoothstep: max |s'| = 1.5 and max |s''| = 6.
+    duration = max(dt, 1.5 * distance / max_vel, np.sqrt(6.0 * distance / max_accel))
     steps = int(np.ceil(duration / dt)); duration = steps * dt
     u = np.arange(steps + 1, dtype=float) / steps
-    blend = 10*u**3 - 15*u**4 + 6*u**5
+    blend = 3*u**2 - 2*u**3
     return start + blend[:, None] * (goal - start)

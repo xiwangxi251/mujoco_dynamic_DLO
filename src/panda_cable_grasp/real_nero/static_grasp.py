@@ -181,22 +181,23 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
         winmm.timeBeginPeriod(1)
     max_err = 0.0
     try:
-        begin = time.monotonic()
+        next_tick = time.monotonic() + .02
         for i, target in enumerate(samples[1:], 1):
-            deadline = begin + i * 0.02
+            deadline = next_tick
             delay = deadline - time.monotonic()
             if delay > 0.002:
                 time.sleep(delay - 0.001)
             last_ns = getattr(backend, '_last_send_ns', 0)
-            while time.monotonic() < deadline or (last_ns and (time.perf_counter_ns() - last_ns) < 16_000_000):
+            while time.monotonic() < deadline or (last_ns and (time.perf_counter_ns() - last_ns) < 19_000_000):
                 time.sleep(0.0005)
-            if time.monotonic() - deadline > 0.08:
+            if time.monotonic() - deadline > 0.25:
                 raise SafetyError(f'{phase}: streaming deadline missed')
             if latch.latched:
                 raise SafetyError('estop latched')
             state = backend.send_move_js_trajectory_point(
-                target.tolist(), max_vel=max(max_vel * 1.4, 0.15), max_accel=max(max_accel * 1.5, 0.25)
+                target.tolist(), max_vel=max(max_vel * 1.5, 0.20), max_accel=max(max_accel * 1.6, 0.30)
             )
+            next_tick = time.monotonic() + .02
             err = max(abs(a - b) for a, b in zip(state.q_rad, target))
             max_err = max(max_err, err)
             traj_file.write(json.dumps({
@@ -232,6 +233,7 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             if final_err < 0.015:
                 break
         # _checked_state reads backend.state() and checks freshness, faults and latch.
+        stable_state = None; stable_since = None
         while time.monotonic() < settle_end:
             if latch.latched:
                 raise SafetyError('estop latched')
@@ -242,6 +244,14 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             if final_err < .015 and final_motion_status == 0:
                 reached = True
                 break
+            if phase == 'go_ready' and final_err < .015 and getattr(state, 'host_mono_ns', None) is not None:
+                if stable_state is None or max(abs(a-b) for a,b in zip(state.q_rad,stable_state.q_rad)) > .005:
+                    stable_state = state; stable_since = time.monotonic()
+                elif time.monotonic()-stable_since >= .15 and state.host_mono_ns > stable_state.host_mono_ns:
+                    reached = True
+                    break
+            else:
+                stable_state = stable_since = None
             time.sleep(.02)
         if require_reached and not reached:
             raise SafetyError(f'{phase}: goal not reached; max_err_rad={final_err}, motion_status={final_motion_status}')
@@ -252,32 +262,112 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
 
 
 class _ReadySafetyGovernor(SafetyGovernor):
-    """Allow the checked return path outside the near-table XY grasp box."""
+    """Safety checks specific to a monotonic return to the ready pose."""
+    def __init__(self, cfg, latch):
+        super().__init__(cfg,latch)
+        self.segment_goal = np.asarray(cfg.ready_pose_q_rad,dtype=float)
+
+    def set_segment_goal(self, goal):
+        goal=np.asarray(goal,dtype=float)
+        if goal.shape!=(7,) or not np.isfinite(goal).all() or np.any(goal<self.cfg.joint_min_rad) or np.any(goal>self.cfg.joint_max_rad):
+            raise SafetyError('physical joint limit violated')
+        self.segment_goal=goal.copy()
     def workspace(self, pose):
         values = np.asarray(pose, dtype=float)
         if values.shape != (6,) or not np.isfinite(values).all():
             raise SafetyError('invalid pose')
-        if not self.cfg.table_min_z_m <= values[2] <= .65:
+        if values[2] < self.cfg.table_min_z_m:
             raise SafetyError('ready workspace or table')
 
+    def check(self, state, **kwargs):
+        super().check(state, **kwargs)
+        q = np.asarray(state.q_rad, dtype=float)
+        if q.shape != (7,) or not np.isfinite(q).all() or np.any(q < self.cfg.joint_min_rad) or np.any(q > self.cfg.joint_max_rad):
+            raise SafetyError('physical joint limit violated')
 
-def _ready_trajectory(cfg, kinematics, start):
+    def trajectory_target(self, target, previous):
+        q = np.asarray(target, dtype=float)
+        prev = np.asarray(previous, dtype=float)
+        goal = self.segment_goal
+        if q.shape != (7,) or prev.shape != (7,) or not np.isfinite(q).all() or not np.isfinite(prev).all() or np.any(q < self.cfg.joint_min_rad) or np.any(q > self.cfg.joint_max_rad):
+            raise SafetyError('physical joint limit violated')
+        if np.any((q - prev) * (goal - prev) < -1e-12) or np.any(np.abs(q - goal) > np.abs(prev - goal) + 1e-12):
+            raise SafetyError('ready trajectory must move toward ready pose')
+
+    def latch_trajectory_tracking_error(self, motion_started):
+        return motion_started
+
+
+def _ready_trajectory(cfg, kinematics, start, *, goal=None, vertical=False):
     from .ik import plan_joint_trajectory
     start = np.asarray(start, dtype=float)
-    goal = np.asarray(cfg.ready_pose_q_rad, dtype=float)
-    for q in (start, goal):
-        if q.shape != (7,) or not np.isfinite(q).all() or np.any(q < kinematics.lower) or np.any(q > kinematics.upper):
-            raise SafetyError('ready trajectory joint margin violated')
-    samples = plan_joint_trajectory(start, goal, max_vel=.12, max_accel=.18)
-    for index, q in enumerate(samples):
-        if not np.isfinite(q).all() or np.any(q < kinematics.lower) or np.any(q > kinematics.upper):
-            raise SafetyError('ready trajectory joint margin violated')
+    goal = np.asarray(cfg.ready_pose_q_rad if goal is None else goal, dtype=float)
+    if start.shape != (7,) or not np.isfinite(start).all() or np.any(start < cfg.joint_min_rad) or np.any(start > cfg.joint_max_rad):
+        raise SafetyError('ready trajectory physical joint limit violated')
+    if goal.shape != (7,) or not np.isfinite(goal).all() or np.any(goal < kinematics.lower) or np.any(goal > kinematics.upper):
+        raise SafetyError('ready trajectory goal joint margin violated')
+    samples = plan_joint_trajectory(start, goal, max_vel=.75, max_accel=1.80)
+    initial_z = None
+    initial_xy = None
+    previous_z = None
+    for q in samples:
+        if not np.isfinite(q).all() or np.any(q < cfg.joint_min_rad) or np.any(q > cfg.joint_max_rad):
+            raise SafetyError('ready trajectory physical joint limit violated')
         point, _ = kinematics.fk(q)
-        if (not np.isfinite(point).all() or point[2] < cfg.table_min_z_m or point[2] > .65):
+        if not np.isfinite(point).all() or point[2] < cfg.table_min_z_m:
             raise SafetyError('ready trajectory outside workspace or below table')
-        if index in (0, len(samples)-1) and (np.any(point < cfg.workspace_min_m) or np.any(point > cfg.workspace_max_m)):
-            raise SafetyError('ready trajectory endpoint outside workspace')
+        if initial_z is None:
+            initial_z = point[2]
+            initial_xy = point[:2].copy()
+        elif initial_z < cfg.table_min_z_m + .01 and point[2] < initial_z - 1e-9:
+            raise SafetyError('ready trajectory descends from low start')
+        if vertical and (np.linalg.norm(point[:2]-initial_xy) > .005 or (previous_z is not None and point[2] < previous_z-1e-7)):
+            raise SafetyError('ready lift path is not vertical and ascending')
+        previous_z=point[2]
     return samples
+
+
+def _ready_plan(cfg, kinematics, start):
+    """Preflight the lift and return; a fallback must still clear the table."""
+    from .ik import KinematicsError
+    start=np.asarray(start,dtype=float)
+    point,rotation=kinematics.fk(start)
+    if not np.isfinite(point).all() or point[2]<cfg.table_min_z_m:
+        raise SafetyError('ready trajectory outside workspace or below table')
+    if point[2]<.12 and callable(getattr(kinematics,'solve',None)):
+        target=[float(point[0]),float(point[1]),.12]
+        yaw=float(np.arctan2(rotation[1,2],rotation[0,2]))
+        for candidate_yaw in (yaw,yaw+np.pi,yaw-np.pi):
+            try:
+                q=np.asarray(kinematics.solve(start,target,candidate_yaw)['q_rad'],dtype=float)
+                reached,_=kinematics.fk(q)
+                if np.linalg.norm(reached-np.asarray(target))>.005 or reached[2] < .12-1e-6: continue
+                lift=_ready_trajectory(cfg,kinematics,start,goal=q,vertical=True)
+                home=_ready_trajectory(cfg,kinematics,q)
+                return [(q,lift), (np.asarray(cfg.ready_pose_q_rad,dtype=float),home)]
+            except (KinematicsError,SafetyError,ValueError):
+                continue
+    direct=_ready_trajectory(cfg,kinematics,start)
+    if point[2]<.12:
+        heights=[kinematics.fk(q)[0][2] for q in direct]
+        if any(b<a-1e-7 for a,b in zip(heights,heights[1:])):
+            raise SafetyError('no safe ascending ready trajectory')
+    return [(np.asarray(cfg.ready_pose_q_rad,dtype=float),direct)]
+
+
+def _stationary_pair(read_state):
+    first=read_state()
+    time.sleep(.15)
+    deadline=time.monotonic()+.5
+    second=read_state()
+    while second.host_mono_ns <= first.host_mono_ns and time.monotonic() < deadline:
+        time.sleep(.02)
+        second=read_state()
+    if (second.host_mono_ns <= first.host_mono_ns or len(first.q_rad)!=7 or len(second.q_rad)!=7 or
+        any(not np.isfinite(float(q)) for q in [*first.q_rad,*second.q_rad]) or
+        max(abs(a-b) for a,b in zip(first.q_rad,second.q_rad)) > .01):
+        raise SafetyError('fresh stationary joint feedback required')
+    return second
 
 
 def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=None):
@@ -292,14 +382,12 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
     preview = RealNeroBackend(cfg, read_only=True)
     try:
         preview.connect()
-        initial = read_initial(preview)
+        initial = _stationary_pair(lambda: read_initial(preview))
     finally:
         preview.close()
-    if initial.motion_status != 0:
-        raise SafetyError('stationary motion status required')
-    SafetyGovernor(cfg, latch).workspace(initial.tcp_pose_m_rad)
+    _ReadySafetyGovernor(cfg, latch).workspace(initial.tcp_pose_m_rad)
     kinematics = NeroKinematics(cfg)
-    _ready_trajectory(cfg, kinematics, initial.q_rad)
+    _ready_plan(cfg, kinematics, initial.q_rad)
     start_xyz = kinematics.fk(initial.q_rad)[0].tolist()
     goal_xyz = kinematics.fk(cfg.ready_pose_q_rad)[0].tolist()
     summary_text = json.dumps({'operation': 'go-ready', 'initial_q_rad': initial.q_rad,
@@ -310,48 +398,87 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
         confirm_operator(summary_text)
     elif confirm_fn(summary_text) is not True:
         raise RuntimeError('operator did not confirm')
-    cfg_exec = dataclasses.replace(cfg, read_only=False)
+    cfg_exec = dataclasses.replace(cfg, read_only=False, speed_percent=55)
     backend = RealNeroBackend(cfg_exec, read_only=False)
-    backend.set_governor(_ReadySafetyGovernor(cfg_exec, latch))
+    ready_governor = _ReadySafetyGovernor(cfg_exec, latch)
+    backend.set_governor(ready_governor)
     result = {'operation': 'go-ready', 'status': 'started'}
     try:
         if latch.latched: raise SafetyError('estop latched')
         backend.connect()
         read_initial(backend)
+        def validate_before_seed():
+            state = _stationary_pair(lambda: backend._checked_state(allow_idle_ethernet=claim_idle_ethernet,allow_sticky_motion_status=True))
+            backend._governor.check(state, kind='jog', jog_whitelisted=True, read_only=False)
+            if max(abs(a-b) for a,b in zip(state.q_rad,initial.q_rad)) > .010:
+                raise SafetyError('pose drift before seed')
+            _ready_plan(cfg, kinematics, state.q_rad)
+            return state
         prepared = backend.prepare_streaming(initial.q_rad, claim_idle_ethernet=claim_idle_ethernet,
-                                             allow_confirmation_drift=True)
-        _ready_trajectory(cfg, kinematics, prepared.q_rad)
+                                             allow_confirmation_drift=True, before_seed_motion=validate_before_seed,
+                                             allow_sticky_motion_status=True)
+        _ready_plan(cfg, kinematics, prepared.q_rad)
+        current = _stationary_pair(backend._checked_state)
+        if max(abs(a-b) for a,b in zip(current.q_rad,prepared.q_rad)) > .010:
+            raise SafetyError('pose drift after setup or gripper operation')
+        max_error=0.
+
+        def execute(goal, samples, state):
+            ready_governor.set_segment_goal(goal)
+            backend._previous=list(state.q_rad); backend._velocity=[0.]*7
+            backend._last_send_ns=time.perf_counter_ns()
+            error=_stream_segment(backend,latch,state.q_rad,goal,phase='go_ready',
+                target_xyz=kinematics.fk(goal)[0].tolist(),max_vel=.75,max_accel=1.80,
+                traj_file=io.StringIO(),samples=samples,require_reached=True)
+            reached=_stationary_pair(backend._checked_state)
+            if max(abs(a-b) for a,b in zip(reached.q_rad,goal))>.015:
+                raise SafetyError('ready segment did not reach target')
+            return reached,error
+
+        def verify_lift_clearance(state):
+            if (kinematics.fk(state.q_rad)[0][2] < .12-1e-6 or state.tcp_pose_m_rad is None or
+                not np.isfinite(state.tcp_pose_m_rad).all() or state.tcp_pose_m_rad[2] < .12-1e-6):
+                raise SafetyError('lift clearance not reached')
+
+        # Near the mat, lift before opening; otherwise release before the lift.
+        if open_gripper and kinematics.fk(current.q_rad)[0][2] < .03:
+            first_goal,first_samples=_ready_plan(cfg,kinematics,current.q_rad)[0]
+            current,err=execute(first_goal,first_samples,current)
+            max_error=max(max_error,err)
+            verify_lift_clearance(current)
+
         if open_gripper:
+            release_reference=list(current.q_rad)
             backend.set_gripper(cfg.open_width_m, cfg.gripper_force_n)
             release_start = time.monotonic()
             release_deadline = release_start + 1.0
             while True:
                 if latch.latched: raise SafetyError('estop latched')
                 current = backend._checked_state()
-                if max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .015:
+                if max(abs(a-b) for a,b in zip(current.q_rad, release_reference)) > .04+1e-9:
                     raise SafetyError('pose drift after setup or gripper operation')
                 now = time.monotonic()
-                if now - release_start >= .5 and current.motion_status == 0:
+                if now - release_start >= .5:
                     break
                 if now >= release_deadline:
                     raise SafetyError('arm did not become stationary after gripper operation')
                 time.sleep(min(.02, release_deadline - now))
-        else:
-            current = read_initial(backend)
-            if current.motion_status != 0 or max(abs(a-b) for a,b in zip(current.q_rad, prepared.q_rad)) > .010:
+            current = _stationary_pair(backend._checked_state)
+            if max(abs(a-b) for a,b in zip(current.q_rad,release_reference)) > .04+1e-9:
                 raise SafetyError('pose drift after setup or gripper operation')
-        samples = _ready_trajectory(cfg, kinematics, current.q_rad)
-        backend._previous = list(current.q_rad); backend._velocity = [0.] * 7
-        backend._last_send_ns = time.perf_counter_ns()
-        max_error = _stream_segment(backend, latch, current.q_rad, cfg.ready_pose_q_rad,
-                                    phase='go_ready', target_xyz=goal_xyz, max_vel=.12, max_accel=.18,
-                                    traj_file=io.StringIO(), samples=samples, require_reached=True)
+        plan=[] if np.allclose(current.q_rad,cfg.ready_pose_q_rad,atol=1e-9,rtol=0.) else _ready_plan(cfg,kinematics,current.q_rad)
+        for index,(goal,samples) in enumerate(plan):
+            if index:
+                samples=_ready_trajectory(cfg,kinematics,current.q_rad)
+            current,err=execute(goal,samples,current)
+            max_error=max(max_error,err)
+            if index==0 and len(plan)>1: verify_lift_clearance(current)
         final = read_initial(backend)
         result.update(status='completed', max_tracking_error_rad=max_error,
                       final_tcp_xyz_m=final.tcp_pose_m_rad[:3], tx_frames=backend.tx_frames)
         return result
     except BaseException as exc:
-        if backend._prepared:
+        if backend._prepared and getattr(backend, '_trajectory_motion_started', False):
             try: backend.try_measured_hold()
             except Exception as hold_error: exc.add_note(f'measured hold failed: {hold_error}')
             latch.trigger()

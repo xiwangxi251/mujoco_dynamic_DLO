@@ -78,3 +78,10 @@ class SafetyGovernor:
         if len(pose)!=6 or any(not math.isfinite(float(x)) for x in pose): raise SafetyError('invalid pose')
         if any(not a<=x<=b for x,a,b in zip(pose[:3],self.cfg.workspace_min_m,self.cfg.workspace_max_m)) or pose[2]<self.cfg.table_min_z_m: raise SafetyError('workspace or table')
 
+    def trajectory_target(self, target, previous):
+        if any(not lo+self.cfg.joint_margin_rad<=q<=hi-self.cfg.joint_margin_rad for q,lo,hi in zip(target,self.cfg.joint_min_rad,self.cfg.joint_max_rad)):
+            raise SafetyError('joint margin violated')
+
+    def latch_trajectory_tracking_error(self, motion_started):
+        return True
+
