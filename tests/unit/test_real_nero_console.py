@@ -118,7 +118,7 @@ def test_confirm_callback_refusal_never_constructs_write_backend(monkeypatch, tm
         def connect(self): pass
         def close(self): pass
     monkeypatch.setattr(sg,'RealNeroBackend',Fake)
-    monkeypatch.setattr(sg,'read_initial',lambda _:state)
+    monkeypatch.setattr(sg,'read_initial',lambda _:dataclasses.replace(state,host_mono_ns=time.perf_counter_ns()))
     with pytest.raises(RuntimeError,match='did not confirm'):
         sg.go_ready(cfg,confirm_fn=lambda summary: False)
     assert calls == [True]
@@ -153,6 +153,9 @@ def test_mouse_confirm_and_failed_preview_visible(console_server, monkeypatch):
     console, base = console_server
     html=requests.get(base+'/',timeout=3).text
     assert 'confirmAccept' in html and 'safeCheck' in html and 'prompt(' not in html
+    assert 'id="dynVelocity" type="range" min="0.15" max="2.50" step="0.05" value="0.80"' in html
+    assert 'id="dynLead" type="range" min="0.00" max="0.60" step="0.05" value="0.05"' in html
+    assert 'dynAccelValue' in html and 'dynSpeedValue' in html and '高速档：请远离工作区并备好实体急停' in html
     def failed(cfg, folder):
         folder.mkdir(parents=True)
         (folder/'target_preview.jpg').write_bytes(b'jpeg test')
@@ -194,10 +197,25 @@ def test_real_console_dynamic_routing_requires_confirmation(console_server, monk
         return {'status':'completed','tx_frames':0}
     monkeypatch.setattr(dynamic_grasp,'run_dynamic_grasp',fake_run)
     assert post(console,base,action,{}).status_code==400
-    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':.601}).status_code==400
-    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':.60,'duration_s':1.}).status_code==202
+    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':2.51}).status_code==400
+    assert post(console,base,action,{'confirm':'YES','lead_time_s':.61}).status_code==400
+    assert post(console,base,action,{'confirm':'YES','max_vel_rad_s':2.50,'lead_time_s':.45,'speed_percent':88,'max_accel_rad_s2':4.,'duration_s':1.}).status_code==202
     state=wait_for(console,lambda s:s['pending'] is not None)
     assert calls[0][1]['track_only']==(action=='track-only')
-    assert calls[0][1]['dyn_cfg'].max_vel_rad_s==.60
+    assert calls[0][1]['dyn_cfg'].max_vel_rad_s==2.50
+    assert calls[0][1]['dyn_cfg'].lead_time_s==.45
+    assert calls[0][1]['dyn_cfg'].speed_percent==88 and calls[0][1]['dyn_cfg'].max_accel_rad_s2==4.
     assert post(console,base,'confirm',{'confirm':'YES','id':state['pending']['id']}).status_code==200
     wait_for(console,lambda s:s['task'] is None)
+
+
+def test_preview_routes_lead_time_without_hardware(console_server,monkeypatch):
+    from panda_cable_grasp.real_nero import dynamic_grasp
+    console,base=console_server; console.mock=False; calls=[]
+    def fake_preview(cfg,folder,**kwargs):
+        calls.append(kwargs)
+        return {'status':'completed','tx_frames':0}
+    monkeypatch.setattr(dynamic_grasp,'track_preview',fake_preview)
+    assert post(console,base,'track-preview',{'lead_time_s':0.}).status_code==202
+    wait_for(console,lambda s:s['task'] is None)
+    assert calls[0]['lead_time_s']==0.

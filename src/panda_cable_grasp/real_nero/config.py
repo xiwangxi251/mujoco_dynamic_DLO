@@ -64,7 +64,7 @@ class SiteConfig:
         if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in (self.top_consistency_mm,self.top_consistency_deg,self.top_leave_one_out_mm)): raise ValueError('invalid calibration residuals')
         if not math.isfinite(self.table_z_m) or not isinstance(self.top_calibration_date,str): raise ValueError('invalid calibration metadata')
         if self.tcp_min!=self.workspace_min_m or self.tcp_max!=self.workspace_max_m: raise ValueError('TCP and workspace bounds disagree')
-        if self.velocity_rad_s>0.60 or self.bitrate!=1000000 or self.can_interface!='gs_usb' or self.send_mode!='move_js': raise ValueError('invalid robot configuration')
+        if self.velocity_rad_s>2.50 or self.bitrate!=1000000 or self.can_interface!='gs_usb' or self.send_mode!='move_js': raise ValueError('invalid robot configuration')
         if type(self.channel) is not int or self.channel<0 or type(self.speed_percent) is not int or not 1<=self.speed_percent<=100: raise ValueError('invalid CAN channel or speed')
         if not 0<=self.open_width_m<=.075 or not .5<=self.gripper_force_n<=2: raise ValueError('invalid gripper')
         if self.top_fps not in (30,60) or self.wrist_fps!=30: raise ValueError('invalid camera fps')

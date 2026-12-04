@@ -679,16 +679,22 @@ td {
           <div class="field">
             <div class="field-head">
               <span>关节速度上限</span>
-              <span class="val-chip"><output id="dynVelocityValue">0.40</output> rad/s</span>
+              <span class="val-chip"><output id="dynVelocityValue">0.80</output> rad/s</span>
             </div>
-            <input id="dynVelocity" type="range" min="0.15" max="0.60" step="0.05" value="0.40">
+            <input id="dynVelocity" type="range" min="0.15" max="2.50" step="0.05" value="0.80">
+            <div>联动加速度：<output id="dynAccelValue">2.40</output> rad/s²　固件档位：<output id="dynSpeedValue">36</output>%</div>
+            <div id="dynHighWarning" hidden style="color:#a15c00;font-weight:700">高速档：请远离工作区并备好实体急停</div>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>前馈提前量 s</span><span class="val-chip"><output id="dynLeadValue">0.05</output> s</span></div>
+            <input id="dynLead" type="range" min="0.00" max="0.60" step="0.05" value="0.05">
           </div>
           <div class="field">
             <div class="field-head"><span>持续时长（秒）</span></div>
             <input id="dynDuration" type="number" min="1" max="120" value="15">
           </div>
           <button id="trackPreview" class="btn-primary">A1. 实时视觉测速（只读）</button>
-          <button id="trackOnly">A2. 悬空闭环追绳（10 cm）</button>
+          <button id="trackOnly">A2. 悬空闭环追绳（9 cm）</button>
           <button id="dynamicGrasp" class="btn-emerald">A3. 动态时机抓绳</button>
           <button id="dynamicStop" class="btn-amber">软停止动态任务</button>
         </div>
@@ -970,7 +976,14 @@ $('hover').onclick = () => start('hover');
 $('grasp').onclick = () => start('grasp');
 $('ready').onclick = () => start('go-ready', { open_gripper: $('open').checked });
 $('monitor').onclick = () => start('monitor');
-$('dynVelocity').oninput = () => { $('dynVelocityValue').textContent = Number($('dynVelocity').value).toFixed(2); };
+$('dynVelocity').oninput = () => {
+  const v = Number($('dynVelocity').value);
+  $('dynVelocityValue').textContent = v.toFixed(2);
+  $('dynAccelValue').textContent = Math.min(6, Math.max(1.5, v * 3)).toFixed(2);
+  $('dynSpeedValue').textContent = Math.min(100, Math.max(35, Math.round(v / 2.2 * 100)));
+  $('dynHighWarning').hidden = v <= 1.2;
+};
+$('dynLead').oninput = () => { $('dynLeadValue').textContent = Number($('dynLead').value).toFixed(2); };
 let lastLogTop = 0;
 $('log').addEventListener('scroll', () => {
   const log = $('log');
@@ -979,7 +992,7 @@ $('log').addEventListener('scroll', () => {
 });
 $('logBottom').onclick = () => { $('log').scrollTop = $('log').scrollHeight; };
 $('logAuto').onchange = () => { if ($('logAuto').checked) $('log').scrollTop = $('log').scrollHeight; };
-function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value) }; }
+function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value), lead_time_s: Number($('dynLead').value) }; }
 $('trackPreview').onclick = () => start('track-preview', dynArgs());
 $('trackOnly').onclick = () => start('track-only', dynArgs());
 $('dynamicGrasp').onclick = () => start('dynamic-grasp', dynArgs());

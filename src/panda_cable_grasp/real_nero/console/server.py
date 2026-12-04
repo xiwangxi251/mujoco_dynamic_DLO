@@ -130,10 +130,14 @@ class Console:
                 raise ValueError('open_gripper 必须为布尔值')
             if action in DYNAMIC:
                 duration = payload.get('duration_s', 15.)
-                velocity = payload.get('max_vel_rad_s', .40)
+                velocity = payload.get('max_vel_rad_s', .80)
+                lead = payload.get('lead_time_s', .05)
                 if (isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 < duration <= 120 or
-                    isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(velocity) or not .12 <= velocity <= .60):
+                    isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(velocity) or not .12 <= velocity <= 2.50 or
+                    isinstance(lead, bool) or not isinstance(lead, (int, float)) or not math.isfinite(lead) or not 0 <= lead <= .60):
                     raise ValueError('无效的动态持续时间或速度')
+                from ..dynamic_grasp import DynamicGraspConfig
+                DynamicGraspConfig(max_vel_rad_s=velocity,lead_time_s=lead, **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload})
                 self.stop_event.clear()
                 self.dynamic_jpeg = self.dynamic_status = None
             if action == 'preview':
@@ -191,14 +195,15 @@ class Console:
             from ..dynamic_grasp import track_preview
             folder = self.output_root / ('dyn_' + stamp)
             result = track_preview(self.cfg, folder, duration_s=payload.get('duration_s',15.),
-                                   stop_event=self.stop_event, frame_callback=self.dynamic_frame)
+                                   stop_event=self.stop_event, frame_callback=self.dynamic_frame,lead_time_s=payload.get('lead_time_s',.05))
             return {**result, 'artifact_dir': str(folder)}
         if action in {'track-only', 'dynamic-grasp'}:
             from ..dynamic_grasp import DynamicGraspConfig, run_dynamic_grasp
             folder = self.output_root / ('dyn_' + stamp)
             return run_dynamic_grasp(self.cfg, folder, track_only=action=='track-only',
                 duration_s=payload.get('duration_s',15.),
-                dyn_cfg=DynamicGraspConfig(max_vel_rad_s=payload.get('max_vel_rad_s',.40)),
+                dyn_cfg=DynamicGraspConfig(max_vel_rad_s=payload.get('max_vel_rad_s',.80),lead_time_s=payload.get('lead_time_s',.05),
+                    **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload}),
                 claim_idle_ethernet=True, confirm_fn=self.operator_confirmation,
                 stop_event=self.stop_event, frame_callback=self.dynamic_frame)
         if action == 'preview':
@@ -245,7 +250,8 @@ class Console:
         if action in DYNAMIC:
             if action in MOTION:
                 self.operator_confirmation(json.dumps({'mock': True, 'action': action,
-                    'duration_s':payload.get('duration_s',15.), 'max_vel_rad_s':payload.get('max_vel_rad_s',.40)},ensure_ascii=False))
+                    'duration_s':payload.get('duration_s',15.), 'max_vel_rad_s':payload.get('max_vel_rad_s',.80),
+                    'lead_time_s':payload.get('lead_time_s',.05)},ensure_ascii=False))
             return self._mock_dynamic(action,payload,stamp)
         if action == 'preview':
             import cv2
@@ -281,7 +287,7 @@ class Console:
         writer = cv2.VideoWriter(str(folder/'top_rgb.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), 10., (640,360))
         if not writer.isOpened(): raise RuntimeError('mock video writer failed')
         end=time.monotonic()+payload.get('duration_s',15.); start=time.monotonic(); n=0
-        phases=['APPROACH_HOVER','TRACKING','DESCEND','CLOSE','LIFT'] if action=='dynamic-grasp' else ['TRACKING']
+        phases=['TRACK','DESCEND','CLOSE','LIFT'] if action=='dynamic-grasp' else ['TRACK']
         result={'status':'completed','mock':True,'artifact_dir':str(folder)}
         try:
             with (folder/'trajectory.jsonl').open('w',encoding='utf-8') as f:
@@ -290,9 +296,9 @@ class Console:
                     elapsed=time.monotonic()-start
                     phase=phases[min(int(elapsed),len(phases)-1)]
                     x=-.31+.025*math.sin(elapsed*2); v=.05*math.cos(elapsed*2)
-                    tcp=[-.30,.20,.10]; raw=[x,.22,.006]
+                    tcp=[-.30,.20,.09]; raw=[x,.22,.006]
                     snap={'phase':phase,'detected':True,'raw_target_xyz':[x,.22,.006],
-                          'pred_target_xyz':[x+v*.15,.22,.006],'target_changed':n==0,
+                          'pred_target_xyz':[x+v*payload.get('lead_time_s',.05),.22,.006],'target_changed':n==0,
                           'cable_vel_xy':[v,0.], 'speed_m_s':abs(v), 'grasp_yaw':0.,
                           'tcp_xyz':tcp,'raw_xy_err_m':math.hypot(tcp[0]-raw[0],tcp[1]-raw[1]),
                           'dist_3d_m':math.dist(tcp,raw),'yaw_err_deg':0.,

@@ -13,9 +13,9 @@ from .static_grasp import _project_base_point
 
 
 class DynamicCableTracker:
-    def __init__(self, cfg, *, camera=None, lead_time_s=.15, detector=detect_cable,
+    def __init__(self, cfg, *, camera=None, lead_time_s=.05, detector=detect_cable,
                  frame_callback=None, video_path=None, alpha=.45, velocity_alpha=.35):
-        if not 0 <= lead_time_s <= 1 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
+        if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
             raise ValueError('invalid filter parameters')
         self.cfg, self.camera, self.detector = cfg, camera or TopD436Camera(cfg), detector
         self.lead_time_s, self.alpha, self.velocity_alpha = lead_time_s, alpha, velocity_alpha
@@ -29,6 +29,8 @@ class DynamicCableTracker:
         """Apply one observed result, or None for a lost frame."""
         now = float(timestamp_s)
         if not math.isfinite(now): raise ValueError('invalid timestamp')
+        # Dynamic grasp must not treat the generic foreground fallback as cable.
+        if result is not None and result.get('segmentation') != 'green': result = None
         with self._lock:
             prev = self._snapshot
             if result is None:
@@ -53,7 +55,7 @@ class DynamicCableTracker:
             self._yaw = yaw
             offset = self._vel*self.lead_time_s
             norm = np.linalg.norm(offset)
-            if norm > .04: offset *= .04/norm
+            if norm > .10: offset *= .10/norm
             pred = self._filt+offset
             lo, hi = np.asarray(self.cfg.workspace_min_m), np.asarray(self.cfg.workspace_max_m)
             radius = np.linalg.norm(self._filt)
