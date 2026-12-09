@@ -1,8 +1,41 @@
 import cv2
 import numpy as np
+
+
+def test_union_grid_removes_view_pixel_density_bias():
+    from panda_cable_grasp.real_nero.perception_static import detect_cable_from_views
+    lo=[-.5,.1,-.01]; hi=[-.1,.4,.4]
+    def points(a,b):
+        x,y=np.meshgrid(np.arange(a,b,.002),np.arange(.19,.21,.002))
+        return np.column_stack((x.ravel(),y.ravel(),np.full(x.size,.006)))
+    top=np.vstack((points(-.4,-.34),points(-.26,-.2)))
+    wrist=np.repeat(points(-.34,-.25),20,axis=0)
+    result=detect_cable_from_views([{'name':'top','pts':top,'center':np.median(top[:,:2],axis=0).tolist()},
+        {'name':'wrist','pts':wrist,'center':np.median(wrist[:,:2],axis=0).tolist()}],lo,hi)
+    assert result['detection_source']=='union'
+    assert result['point_xyz_m'][0]==pytest.approx(-.30,abs=.006)
+    assert result['point_count']>700
 import pytest
 
 from panda_cable_grasp.real_nero.perception_static import detect_cable, PerceptionError
+
+
+def test_extract_green_points_uses_depth_workspace_and_opening():
+    from panda_cable_grasp.real_nero.perception_static import extract_green_table_points
+    image=np.zeros((80,100,3),np.uint8)
+    cv2.rectangle(image,(25,35),(75,45),(0,255,0),-1)
+    image[4,4]=[0,255,0]
+    depth=np.full((80,100),1000.,np.float32)
+    intr={'fx':400.,'fy':400.,'cx':50.,'cy':40.,'model':'none'}
+    transform=np.eye(4); transform[:3,3]=[-.3,.2,-.98]
+    args=(image,depth,intr,transform,[-1,-1,0],[1,1,.45])
+    points,mask,center=extract_green_table_points(*args)
+    assert len(points)>400 and mask[4,4]==0 and np.allclose(points[:,2],.006)
+    assert center==pytest.approx([-.3,.2],abs=.004)
+    with pytest.raises(PerceptionError,match='point count'): extract_green_table_points(*args,max_points=100)
+    depth[:]=200.
+    points,mask,center=extract_green_table_points(*args)
+    assert len(points)==0 and center is None and not mask.any()
 
 
 def test_hint_selects_nearest_green_component_not_largest():

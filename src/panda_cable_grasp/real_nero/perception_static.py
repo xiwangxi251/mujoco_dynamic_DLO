@@ -32,6 +32,71 @@ def _camera_rays(xs, ys, intrinsics):
     return np.column_stack((x, y, np.ones_like(x)))
 
 
+def extract_green_table_points(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., max_points=None):
+    """Return base-frame table intersections, cleaned image mask, and view center."""
+    bgr=np.asarray(bgr); depth=np.asarray(depth_mm); transform=np.asarray(T_base_cam,dtype=float)
+    lo=np.asarray(workspace_min,dtype=float); hi=np.asarray(workspace_max,dtype=float)
+    if bgr.ndim!=3 or bgr.shape[2]!=3 or depth.shape!=bgr.shape[:2] or transform.shape!=(4,4) or not np.isfinite(transform).all() or lo.shape!=(3,) or hi.shape!=(3,) or not np.isfinite(lo).all() or not np.isfinite(hi).all():
+        raise PerceptionError('invalid RGB-D input')
+    mask=cv2.inRange(cv2.cvtColor(bgr,cv2.COLOR_BGR2HSV),np.array([38,110,50],np.uint8),np.array([88,255,255],np.uint8))>0
+    mask &= np.isfinite(depth) & (depth>0)
+    ys,xs=np.nonzero(mask)
+    rays=_camera_rays(xs,ys,intrinsics) @ transform[:3,:3].T
+    measured=rays*(depth[ys,xs,None]/1000.)+transform[:3,3]
+    with np.errstate(divide='ignore',invalid='ignore'):
+        distance=(table_z+.006-transform[2,3])/rays[:,2]
+        points=rays*distance[:,None]+transform[:3,3]
+    valid=(np.isfinite(points).all(axis=1) & (distance>0) & (measured[:,2]>=table_z-.035) & (measured[:,2]<=table_z+.055) &
+           (points[:,0]>=lo[0]) & (points[:,0]<=hi[0]) & (points[:,1]>=lo[1]) & (points[:,1]<=hi[1]))
+    binary=np.zeros(depth.shape,np.uint8); binary[ys[valid],xs[valid]]=255
+    binary=cv2.morphologyEx(binary,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+    selected=valid & (binary[ys,xs]!=0)
+    pts=points[selected]
+    if max_points is not None and len(pts)>max_points: raise PerceptionError('green point count exceeds view limit')
+    center=np.median(pts[:,:2],axis=0).tolist() if len(pts) else None
+    return pts,binary,center
+
+
+def detect_cable_from_views(views, workspace_min, workspace_max, table_z=0., hint_xy=None, grid_res_m=.002):
+    """Fuse named views of extracted ``pts`` and their independent ``center``."""
+    lo=np.asarray(workspace_min,dtype=float); hi=np.asarray(workspace_max,dtype=float)
+    if lo.shape!=(3,) or hi.shape!=(3,) or not np.isfinite(lo).all() or not np.isfinite(hi).all() or np.any(lo[:2]>=hi[:2]) or not np.isfinite(grid_res_m) or not .0005<=grid_res_m<=.02:
+        raise PerceptionError('invalid occupancy grid')
+    size=np.ceil((hi[:2]-lo[:2])/grid_res_m).astype(int)
+    if np.prod(size)>4000000: raise PerceptionError('occupancy grid too large')
+    grid=np.zeros((size[1],size[0]),np.uint8); centers={}; contributed=[]
+    for view in views:
+        name=view['name']; pts=np.asarray(view['pts'],dtype=float)
+        if pts.ndim!=2 or pts.shape[1]!=3 or not np.isfinite(pts).all(): raise PerceptionError('invalid view points')
+        valid=pts[(pts[:,0]>=lo[0]) & (pts[:,0]<=hi[0]) & (pts[:,1]>=lo[1]) & (pts[:,1]<=hi[1])]
+        centers[name]=view.get('center') if len(valid) else None
+        if len(valid):
+            idx=np.minimum(((valid[:,:2]-lo[:2])/grid_res_m).astype(int),size-1)
+            grid[idx[:,1],idx[:,0]]=255; contributed.append(name)
+    grid=cv2.morphologyEx(grid,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    count,labels,stats,_=cv2.connectedComponentsWithStats(grid)
+    candidates=[]
+    for i in range(1,count):
+        if stats[i,cv2.CC_STAT_AREA]<5: continue
+        ys,xs=np.nonzero(labels==i)
+        xy=lo[:2]+(np.column_stack((xs,ys))+.5)*grid_res_m
+        xy=np.minimum(xy,hi[:2])
+        mean=np.median(xy,axis=0); _,_,vh=np.linalg.svd(xy-mean,full_matrices=False)
+        projection=(xy-mean)@vh[0]; extent=np.percentile(projection,[15,85])
+        local=xy[np.abs(projection-np.mean(extent))<=max(.025,.25*(extent[1]-extent[0]))]
+        if len(local)<5: continue
+        _,_,axis=np.linalg.svd(local-np.mean(local,axis=0),full_matrices=False)
+        yaw=float(np.arctan2(axis[0,1],axis[0,0])); center=np.median(local,axis=0)
+        candidates.append((np.mean(xy,axis=0),{'point_xyz_m':[float(center[0]),float(center[1]),float(table_z+.006)],'tangent_yaw':yaw,'grasp_yaw':yaw+np.pi/2,
+                       'point_count':int(len(xy)),'segmentation':'green','grid_mask':(labels==i).astype(np.uint8)*255}))
+    if not candidates: raise PerceptionError('no cable in occupancy grid')
+    hint=None if hint_xy is None else np.asarray(hint_xy,dtype=float)
+    if hint is not None and (hint.shape!=(2,) or not np.isfinite(hint).all()): raise PerceptionError('invalid tracking hint')
+    selected=min(candidates,key=lambda c:np.linalg.norm(c[0]-hint)) if hint is not None else max(candidates,key=lambda c:c[1]['point_count'])
+    result=selected[1]; result.update(detection_source='union' if len(set(contributed))>1 else contributed[0],top_raw_xy=centers.get('top'),wrist_raw_xy=centers.get('wrist'))
+    return result
+
+
 def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., hint_xy=None):
     bgr = np.asarray(bgr); depth_mm = np.asarray(depth_mm)
     T = np.asarray(T_base_cam, dtype=float)

@@ -6,6 +6,80 @@ from panda_cable_grasp.real_nero.config import load_config
 from panda_cable_grasp.real_nero.tracker_dynamic import DynamicCableTracker
 
 
+def test_top_overlay_draws_wrist_marker_and_alignment(monkeypatch):
+    import cv2
+    from panda_cable_grasp.real_nero import tracker_dynamic as td
+    texts=[]; circles=[]
+    monkeypatch.setattr(td,'_project_base_point',lambda point,*args:(100,80))
+    monkeypatch.setattr(cv2,'putText',lambda image,text,*args,**kwargs:texts.append(text))
+    monkeypatch.setattr(cv2,'circle',lambda image,center,*args,**kwargs:circles.append(center))
+    tracker=DynamicCableTracker(load_config(),camera=object())
+    frame=SimpleNamespace(bgr=np.zeros((120,240,3),np.uint8),intrinsics={})
+    tracker._render(frame,None,{'top_raw_xy':[-.3,.2],'wrist_raw_xy':[-.297,.204],
+                                'detection_source':'fused'},30.)
+    assert (100,80) in circles
+    assert texts==[]
+
+
+def test_wrist_pose_transform_freshness_and_fusion():
+    import time
+    from scipy.spatial.transform import Rotation
+    cfg=load_config(); tracker=DynamicCableTracker(cfg,camera=object(),use_wrist_fusion=True)
+    stamp=time.perf_counter_ns(); flange=[.1,.2,.3,.1,.2,.3]
+    tracker.update_robot_pose(flange,[.1,.2,.07],stamp)
+    actual,tcp=tracker._wrist_transform(stamp,stamp)
+    expected=np.eye(4); expected[:3,:3]=Rotation.from_euler('xyz',flange[3:]).as_matrix(); expected[:3,3]=flange[:3]
+    assert actual==pytest.approx(expected@np.asarray(cfg.T_flange_wrist))
+    assert tcp==pytest.approx([.1,.2,.07])
+    assert tracker._wrist_transform(stamp,stamp+150_000_001)==(None,None)
+    fused=detection(-.31); fused.update(detection_source='union',top_raw_xy=[-.32,.22],wrist_raw_xy=[-.31,.22])
+    snapshot=tracker.update(fused,1.03)
+    assert snapshot['detection_source']=='union' and snapshot['top_wrist_diff_mm']==pytest.approx(10.)
+
+
+def test_wrist_large_segmentation_and_top_loss_are_used(monkeypatch):
+    import time
+    from panda_cable_grasp.real_nero.perception_static import PerceptionError
+    from panda_cable_grasp.real_nero import tracker_dynamic as td
+    stamp=time.perf_counter_ns(); frames=[]; snapshots=[]
+    def frame(value): return SimpleNamespace(bgr=np.full((8,8,3),value,np.uint8),depth_mm=np.ones((8,8)),intrinsics={},host_mono_ns=stamp)
+    class Camera:
+        def start(self): pass
+        def read(self):
+            if frames: tracker._stop.set(); return None
+            frames.append(1); return frame(1)
+        def close(self): pass
+    def detector(image,*args,**kwargs):
+        if image[0,0,0]==1: raise PerceptionError('top occluded')
+        result=detection(-.31); result.update(point_count=50000,mask=np.ones((8,8),np.uint8)); return result
+    def extract(image,*args,max_points=None,**kwargs):
+        if image[0,0,0]==1: return np.empty((0,3)),np.zeros((8,8),np.uint8),None
+        assert max_points==220000
+        x,y=np.meshgrid(np.arange(-.32,-.30,.002),np.arange(.21,.23,.002))
+        pts=np.repeat(np.column_stack((x.ravel(),y.ravel(),np.full(x.size,.006))),500,axis=0)
+        return pts,np.ones((8,8),np.uint8),[-.31,.22]
+    monkeypatch.setattr(td,'extract_green_table_points',extract)
+    tracker=DynamicCableTracker(load_config(),camera=Camera(),wrist_camera=object(),use_wrist_fusion=True,detector=detector,frame_callback=lambda jpg,snap:snapshots.append(snap))
+    tracker._wrist_frame=frame(2); tracker.update_robot_pose([0]*6,[0,0,.04],stamp)
+    tracker._render=lambda frame,result,snap,fps:frame.bgr
+    tracker._run()
+    assert tracker.error is None
+    assert snapshots[0]['detection_source']=='wrist' and snapshots[0]['point_count']>5
+
+
+def test_wrist_config_validation_and_legacy_yaml(tmp_path):
+    import dataclasses
+    import yaml
+    cfg=load_config()
+    assert cfg.wrist_calibration_reviewed and cfg.wrist_calibration_date=='2026-12-09'
+    broken=np.eye(4); broken[0,0]=-1
+    with pytest.raises(ValueError,match='T_flange_wrist'): dataclasses.replace(cfg,T_flange_wrist=broken.tolist())
+    data=dataclasses.asdict(cfg); data.pop('T_flange_wrist'); data.pop('wrist_calibration_date')
+    path=tmp_path/'old.yaml'; path.write_text(yaml.safe_dump(data),encoding='utf-8')
+    legacy=load_config(path)
+    assert legacy.T_flange_wrist is None and legacy.wrist_calibration_date==''
+
+
 def detection(x):
     return {'point_xyz_m':[x,.22,.006], 'grasp_yaw':0., 'pixel_xy':[30,40],
             'point_count':100,'segmentation':'green'}

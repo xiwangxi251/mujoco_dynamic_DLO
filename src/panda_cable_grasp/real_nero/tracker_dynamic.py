@@ -8,24 +8,30 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cameras import TopD436Camera
-from .perception_static import detect_cable, PerceptionError
+from .cameras import TopD436Camera, create_wrist_camera
+from .perception_static import detect_cable, extract_green_table_points, detect_cable_from_views, PerceptionError
 from .static_grasp import _project_base_point
 
 
 class DynamicCableTracker:
     def __init__(self, cfg, *, camera=None, lead_time_s=.05, detector=detect_cable,
-                 frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35):
+                 frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35,
+                 wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None):
         if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
             raise ValueError('invalid filter parameters')
         self.cfg, self.camera, self.detector = cfg, camera or TopD436Camera(cfg), detector
         self.lead_time_s, self.alpha, self.velocity_alpha = lead_time_s, alpha, velocity_alpha
         self.frame_callback, self.video_path = frame_callback, Path(video_path) if video_path else None
         self._lock = threading.Lock(); self._stop = threading.Event(); self._thread = None
-        self._snapshot = {'detected': False, 'lost_frames': 0, 'target_changed': False}
+        self._snapshot = {'detected': False, 'lost_frames': 0, 'target_changed': False,
+                          'detection_source':'none', 'top_raw_xy':None, 'wrist_raw_xy':None, 'top_wrist_diff_mm':None}
         self._jpeg = None; self._filt = None; self._vel = np.zeros(2); self._yaw = None
         self._last_t = None; self._last_raw = None; self.phase = 'TRACKING'; self.control_status = {}; self.error = None; self.frame_count = 0
         self._jump_count=0; self._jump_anchor=None
+        if type(use_wrist_fusion) is not bool: raise ValueError('invalid wrist fusion flag')
+        if use_wrist_fusion and (not cfg.wrist_calibration_reviewed or cfg.T_flange_wrist is None): raise ValueError('reviewed wrist calibration required')
+        self.use_wrist_fusion=use_wrist_fusion; self.wrist_camera=wrist_camera; self.wrist_frame_callback=wrist_frame_callback
+        self._wrist_frame=None; self._wrist_thread=None; self._robot_pose=None; self.wrist_error=None
         try:
             params=inspect.signature(detector).parameters
             self._supports_hint=('hint_xy' in params and params['hint_xy'].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,inspect.Parameter.KEYWORD_ONLY) or
@@ -39,6 +45,23 @@ class DynamicCableTracker:
         distance=np.linalg.norm(offset)
         if distance>.10: offset=offset*(.10/distance)
         return self._filt+offset
+
+    def update_robot_pose(self, flange_pose_m_rad, tcp_xyz=None, mono_ns=None):
+        pose=np.asarray(flange_pose_m_rad,dtype=float)
+        tcp=None if tcp_xyz is None else np.asarray(tcp_xyz,dtype=float)
+        if pose.shape!=(6,) or not np.isfinite(pose).all() or (tcp is not None and (tcp.shape!=(3,) or not np.isfinite(tcp).all())):
+            raise ValueError('invalid robot pose')
+        stamp=time.perf_counter_ns() if mono_ns is None else int(mono_ns)
+        with self._lock: self._robot_pose=(pose.copy(),None if tcp is None else tcp.copy(),stamp)
+
+    def _wrist_transform(self, frame_ns, now_ns):
+        from scipy.spatial.transform import Rotation
+        with self._lock: pose=self._robot_pose
+        if pose is None or self.cfg.T_flange_wrist is None: return None,None
+        flange,tcp,stamp=pose
+        if not 0<=now_ns-stamp<=150_000_000 or abs(frame_ns-stamp)>150_000_000: return None,None
+        transform=np.eye(4); transform[:3,:3]=Rotation.from_euler('xyz',flange[3:]).as_matrix(); transform[:3,3]=flange[:3]
+        return transform@np.asarray(self.cfg.T_flange_wrist,dtype=float),tcp
 
     def _tracking_hint(self, now):
         with self._lock:
@@ -55,12 +78,16 @@ class DynamicCableTracker:
         if not math.isfinite(now): raise ValueError('invalid timestamp')
         # Dynamic grasp must not treat the generic foreground fallback as cable.
         if result is not None and result.get('segmentation') != 'green': result = None
+        if result is not None:
+            result=dict(result)
+            top,wrist=result.get('top_raw_xy'),result.get('wrist_raw_xy')
+            result['top_wrist_diff_mm']=float(np.linalg.norm(np.asarray(top)-np.asarray(wrist))*1000.) if top is not None and wrist is not None else None
         with self._lock:
             prev = self._snapshot
             if result is None:
                 self._jump_count=0; self._jump_anchor=None
                 self._snapshot = {**prev, 'detected':False, 'lost_frames':prev.get('lost_frames',0)+1,
-                                  'target_changed':False, 'occlusion_extrapolated':False, 'timestamp_s':now}
+                                  'target_changed':False, 'occlusion_extrapolated':False, 'detection_source':'none','top_raw_xy':None,'wrist_raw_xy':None,'top_wrist_diff_mm':None,'timestamp_s':now}
                 return dict(self._snapshot)
             raw = np.asarray(result['point_xyz_m'], dtype=float)
             yaw = float(result['grasp_yaw'])
@@ -80,6 +107,7 @@ class DynamicCableTracker:
                     pred=self._cap_occlusion(self._filt+offset)
                     self._snapshot={**prev,'timestamp_s':now,'detected':True,'lost_frames':0,
                         'target_changed':False,'occlusion_extrapolated':True,'in_annulus':False,
+                        'detection_source':'extrapolated','top_raw_xy':result.get('top_raw_xy'),'wrist_raw_xy':result.get('wrist_raw_xy'),'top_wrist_diff_mm':result.get('top_wrist_diff_mm'),
                         'raw_xy':raw[:2].tolist(),'raw_target_xyz':raw.tolist(),
                         'filt_xy':self._filt.tolist(),'pred_xy':pred.tolist(),'vel_xy':self._vel.tolist(),
                         'speed_m_s':float(np.linalg.norm(self._vel)),'pixel_xy':list(result['pixel_xy']),
@@ -107,6 +135,7 @@ class DynamicCableTracker:
             inside = bool(.280 <= radius <= .560 and np.all(self._filt >= lo[:2]+.02) and np.all(self._filt <= hi[:2]-.02))
             self._snapshot = {'timestamp_s':now, 'detected':True, 'lost_frames':0, 'target_changed':bool(changed),
                 'occlusion_extrapolated':False,
+                'detection_source':result.get('detection_source','top'),'top_raw_xy':result.get('top_raw_xy',raw[:2].tolist()),'wrist_raw_xy':result.get('wrist_raw_xy'),'top_wrist_diff_mm':result.get('top_wrist_diff_mm'),
                 'raw_xy':raw[:2].tolist(), 'raw_target_xyz':raw.tolist(), 'filt_xy':self._filt.tolist(),
                 'vel_xy':self._vel.tolist(), 'speed_m_s':float(np.linalg.norm(self._vel)), 'pred_xy':pred.tolist(),
                 'grasp_yaw':yaw, 'in_annulus':inside, 'pixel_xy':list(result['pixel_xy']),
@@ -138,7 +167,7 @@ class DynamicCableTracker:
                     if p is not None: arc.append(p)
             if len(arc) >= 2:
                 cv2.polylines(image, [np.array(arc, dtype=np.int32)], False, color, 1, cv2.LINE_AA)
-        if result is not None:
+        if result is not None and snap.get('detected'):
             contours, _ = cv2.findContours(result['mask'], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(image, contours, -1, (0, 225, 255), 2)
             raw_px = tuple(int(x) for x in result['pixel_xy'])
@@ -152,9 +181,6 @@ class DynamicCableTracker:
                     if tcp_px is not None:
                         cv2.circle(image, tcp_px, 7, (255, 0, 220), 2, cv2.LINE_AA)
                         cv2.line(image, tcp_px, raw_px, (255, 0, 220), 2, cv2.LINE_AA)
-                        midpoint = ((tcp_px[0]+raw_px[0])//2, (tcp_px[1]+raw_px[1])//2)
-                        cv2.putText(image, f'd={float(distance)*100:.1f}cm', midpoint,
-                                    cv2.FONT_HERSHEY_SIMPLEX, .48, (255, 0, 220), 2, cv2.LINE_AA)
             pred_px = project(snap['pred_xy'])
             if pred_px: cv2.drawMarker(image, pred_px, (255,255,0), cv2.MARKER_CROSS, 14, 2)
             end = project(np.asarray(snap['raw_xy']) + np.asarray(snap['vel_xy'])*.3)
@@ -162,20 +188,32 @@ class DynamicCableTracker:
             yaw=snap['grasp_yaw']; axis=np.array([math.cos(yaw),math.sin(yaw)])*.035
             a,b=project(np.asarray(snap['raw_xy'])-axis),project(np.asarray(snap['raw_xy'])+axis)
             if a and b: cv2.line(image,a,b,(0,255,0),2)
-        h_bar = min(34, image.shape[0])
-        overlay = image[:h_bar, :].copy()
-        overlay[:] = (14, 20, 28)
-        cv2.addWeighted(overlay, 0.72, image[:h_bar, :], 0.28, 0, image[:h_bar, :])
-        in_ann = bool(snap.get('in_annulus', False))
-        spd_cm = float(snap.get('speed_m_s', 0.0)) * 100.0
-        text = f'{fps:.1f} FPS | SPD {spd_cm:.1f} cm/s | ANNULUS {"IN" if in_ann else "OUT"} | {self.phase}'
-        color = (120, 245, 175) if in_ann else (120, 205, 255)
-        cv2.putText(image,text,(10,23),cv2.FONT_HERSHEY_SIMPLEX,.52,color,1,cv2.LINE_AA)
+        top_xy, wrist_xy = snap.get('top_raw_xy'), snap.get('wrist_raw_xy')
+        diff_mm = None
+        if top_xy is not None and wrist_xy is not None:
+            top_xy, wrist_xy = np.asarray(top_xy,dtype=float), np.asarray(wrist_xy,dtype=float)
+            if top_xy.shape == (2,) and wrist_xy.shape == (2,) and np.isfinite(top_xy).all() and np.isfinite(wrist_xy).all():
+                diff_mm = float(np.linalg.norm(top_xy-wrist_xy)*1000.)
+                wrist_px = project(wrist_xy)
+                if wrist_px is not None: cv2.circle(image,wrist_px,9,(255,255,0),2,cv2.LINE_AA)
         return image
 
     def start(self):
         if self._thread is not None: raise RuntimeError('tracker already started')
+        if self.use_wrist_fusion:
+            if self.wrist_camera is None: self.wrist_camera=create_wrist_camera(self.cfg)
+            self._wrist_thread=threading.Thread(target=self._run_wrist,daemon=True); self._wrist_thread.start()
         self._thread = threading.Thread(target=self._run, daemon=True); self._thread.start()
+
+    def _run_wrist(self):
+        try:
+            self.wrist_camera.start()
+            while not self._stop.is_set():
+                frame=self.wrist_camera.read()
+                if frame is not None:
+                    with self._lock: self._wrist_frame=frame
+        except Exception as exc: self.wrist_error=f'{type(exc).__name__}: {exc}'
+        finally: self.wrist_camera.close()
 
     def _run(self):
         writer=None; previous=None
@@ -192,15 +230,49 @@ class DynamicCableTracker:
                     self.update(None,time.perf_counter()); self._stop.wait(.005); continue
                 t=frame.host_mono_ns/1e9
                 try:
-                    hint=self._tracking_hint(t) if self._supports_hint else None
-                    kwargs={'hint_xy':hint} if hint is not None else {}
+                    hint=self._tracking_hint(t)
+                    kwargs={'hint_xy':hint} if self._supports_hint and hint is not None else {}
                     result=self.detector(frame.bgr, frame.depth_mm, frame.intrinsics, self.cfg.T_base_cam,
                         self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
                     if result['segmentation'] != 'green' or result['point_count'] > 12000: result=None
                 except PerceptionError: result=None
+                top_result=result
+                if self.use_wrist_fusion:
+                    with self._lock: wrist_frame=self._wrist_frame
+                    wrist_result=None; tcp=None; transform=None; now_ns=time.perf_counter_ns()
+                    if wrist_frame is not None and 0<=now_ns-wrist_frame.host_mono_ns<=150_000_000:
+                        transform,tcp=self._wrist_transform(wrist_frame.host_mono_ns,now_ns)
+                        if transform is not None:
+                            try:
+                                wrist_result=self.detector(wrist_frame.bgr,wrist_frame.depth_mm,wrist_frame.intrinsics,transform,
+                                    self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
+                                if wrist_result['segmentation']!='green' or wrist_result['point_count']>220000: wrist_result=None
+                            except PerceptionError: wrist_result=None
+                        if self.wrist_frame_callback is not None:
+                            wrist_image=wrist_frame.bgr.copy()
+                            if wrist_result is not None:
+                                contours,_=cv2.findContours(wrist_result['mask'],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                                cv2.drawContours(wrist_image,contours,-1,(0,225,255),2)
+                                cv2.drawMarker(wrist_image,tuple(wrist_result['pixel_xy']),(0,0,255),cv2.MARKER_CROSS,14,2)
+                            ok,wrist_jpeg=cv2.imencode('.jpg',wrist_image)
+                            if ok: self.wrist_frame_callback(wrist_jpeg.tobytes())
+                    if wrist_frame is not None and transform is not None:
+                        views=[]
+                        for name,source,pose,limit in (('top',frame,self.cfg.T_base_cam,12000),('wrist',wrist_frame,transform,220000)):
+                            try:
+                                points,mask,center=extract_green_table_points(source.bgr,source.depth_mm,source.intrinsics,pose,
+                                    self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,max_points=limit)
+                                if len(points)>=30: views.append({'name':name,'pts':points,'center':center,'mask':mask})
+                            except PerceptionError: pass
+                        try:
+                            result=detect_cable_from_views(views,self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,hint_xy=hint)
+                            display=top_result or wrist_result
+                            result['pixel_xy']=display['pixel_xy'] if display is not None else [0,0]
+                            result['mask']=display['mask'] if display is not None else np.zeros(frame.bgr.shape[:2],np.uint8)
+                        except PerceptionError: result=None
                 fps=1/(t-previous) if previous is not None and t>previous else 0.; previous=t
                 snap={**self.update(result,t), 'fps':round(fps,1), 'phase':self.phase, **self.control_status}
-                image=self._render(frame,result,snap,fps)
+                image=self._render(frame,top_result,snap,fps)
                 if self.video_path:
                     if writer is None:
                         self.video_path.parent.mkdir(parents=True,exist_ok=True)
@@ -226,3 +298,6 @@ class DynamicCableTracker:
         if self._thread is not None:
             self._thread.join(timeout=6.)
             if self._thread.is_alive(): raise RuntimeError('camera thread did not stop')
+        if self._wrist_thread is not None:
+            self._wrist_thread.join(timeout=3.)
+            if self._wrist_thread.is_alive(): raise RuntimeError('wrist camera thread did not stop')

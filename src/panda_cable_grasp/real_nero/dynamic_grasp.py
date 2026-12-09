@@ -9,6 +9,14 @@ from pathlib import Path
 import numpy as np
 
 from .tracker_dynamic import DynamicCableTracker
+from .robot import RealNeroBackend
+from ..env.control import Full6ControlProfile, IKSolveError, solve_bounded_full6
+
+
+def _alignment_summary(values):
+    if not values: return {'count':0,'min':None,'median':None,'p90':None}
+    return {'count':len(values),'min':float(np.min(values)),
+            'median':float(np.median(values)),'p90':float(np.percentile(values,90))}
 
 
 def _project_xy_to_workspace(cfg, xy, margin=.01):
@@ -59,8 +67,10 @@ class DynamicGraspConfig:
     stable_ticks: int = 3
     lead_time_s: float = .05
     timeout_s: float = 25.
+    use_wrist_fusion: bool = False
 
     def __post_init__(self):
+        if type(self.use_wrist_fusion) is not bool: raise ValueError('invalid wrist fusion flag')
         v=self.max_vel_rad_s
         if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0 < v <= 2.5:
             raise ValueError('invalid max_vel_rad_s')
@@ -314,7 +324,6 @@ def solve_incremental(kinematics, q_seed, target_xyz, grasp_yaw, *, previous_vel
                       dt=.02, max_vel=.40, max_accel=1., max_iters=15, track_only=False, phase='TRACK'):
     """Bounded local-carrot DLS step; invalid or unsafe steps fail closed."""
     import mujoco
-    from scipy.spatial.transform import Rotation
     q=np.asarray(q_seed,dtype=float); target=np.asarray(target_xyz,dtype=float)
     velocity=np.zeros(7) if previous_velocity is None else np.asarray(previous_velocity,dtype=float)
     if (q.shape!=(7,) or target.shape!=(3,) or velocity.shape!=(7,) or not np.isfinite(q).all() or
@@ -330,89 +339,146 @@ def solve_incremental(kinematics, q_seed, target_xyz, grasp_yaw, *, previous_vel
         return q.copy(),False
     point, rot=kinematics.fk(q)
     lower_xyz,upper_xyz=_motion_bounds(cfg)
-    if not np.isfinite(point).all() or np.any(point<lower_xyz) or np.any(point>upper_xyz) or point[2]<floor:
+    recovery=bool(track_only and point[2]<.055 and point[2]>=cfg.table_min_z_m+.015 and target[2]>=.055)
+    if not np.isfinite(point).all() or np.any(point<lower_xyz) or np.any(point>upper_xyz) or (point[2]<floor and not recovery):
         return q.copy(),False
-    x=np.array([0.,0.,1.])
-    def orientation(yaw):
-        z=np.array([math.cos(yaw),math.sin(yaw),0.]); return np.column_stack((x,np.cross(z,x),z))
-    choices=[orientation(grasp_yaw+d) for d in (0.,math.pi,-math.pi)]
-    desired=min(choices,key=lambda r:np.linalg.norm(Rotation.from_matrix(r@rot.T).as_rotvec()))
-    initial_dp=target-point; initial_dr=Rotation.from_matrix(desired@rot.T).as_rotvec()
-    dp_norm=np.linalg.norm(initial_dp)
-    carrot=point + initial_dp * min(1., .08/max(dp_norm,1e-12))
-    weights=np.array([2.,2.,1.]) if phase=='DESCEND' else np.array([1.5,1.5,1.5])
-    initial_cost=np.linalg.norm(weights*initial_dp)+.15*np.linalg.norm(initial_dr)
-    candidate=q.copy()
-    for _ in range(min(5,max_iters)):
-        p,r=kinematics.fk(candidate)
-        dp=carrot-p; dr=Rotation.from_matrix(desired@r.T).as_rotvec()
-        dr_norm=np.linalg.norm(dr)
-        if dr_norm>.50: dr=dr*(.50/dr_norm)
-        jp=np.zeros((3,kinematics.model.nv)); jr=np.zeros_like(jp)
-        mujoco.mj_jac(kinematics.model,kinematics.data,jp,jr,p,kinematics.body)
-        jac=np.vstack((weights[:,None]*jp[:,kinematics.dofs],.3*jr[:,kinematics.dofs])); err=np.r_[weights*dp,.3*dr]
-        step=jac.T@np.linalg.solve(jac@jac.T+.02**2*np.eye(6),err)
-        blocked = ((candidate >= kinematics.upper-1e-8) & (step > 0)) | ((candidate <= kinematics.lower+1e-8) & (step < 0))
-        if np.any(blocked):
-            active_jac = jac.copy(); active_jac[:,blocked] = 0.
-            step=active_jac.T@np.linalg.solve(active_jac@active_jac.T+.02**2*np.eye(6),err)
-        norm=np.linalg.norm(step)
-        if norm>.25: step*=.25/norm
-        candidate=np.clip(candidate+step,kinematics.lower,kinematics.upper)
-    dq=candidate-q
-    dq_max=float(np.max(np.abs(dq)))
-    if dq_max>1e-12:
-        v_brake=math.sqrt(2.*.35*max_accel*dq_max)
-        v_peak=min(max_vel,dq_max/dt,v_brake,6.*dq_max)
-        desired_v=dq*(v_peak/dq_max)
-    else:
-        desired_v=np.zeros(7)
+    if not np.isfinite(rot).all(): return q.copy(),False
+    initial_dp=target-point
+    local_dp=initial_dp.copy()
+    if phase!='DESCEND' and track_only and point[2]<.058 and target[2]>point[2]+1e-6:
+        local_dp[:2]=0.
+    weights=np.array([2.,2.,1.]) if phase=='DESCEND' else np.array([1.5,1.5,2.5]) if phase=='TRACK' else np.array([1.5,1.5,1.5])
+    protective=phase!='DESCEND' and (phase=='TRACK' or track_only) and (np.min(np.minimum(q-kinematics.lower,kinematics.upper-q))<.02 or point[2]<.070)
+    if protective: weights=np.array([1.5,1.5,4.])
+    orientation_weight=.05 if protective else .3
+    axis=np.cross(rot[:,0],np.array([0.,0.,1.]))
+    sine=float(np.linalg.norm(axis)); cosine=float(np.clip(rot[2,0],-1.,1.))
+    if sine>1e-10: tilt=axis*(math.atan2(sine,cosine)/sine)
+    elif cosine<0: tilt=np.array([math.pi,0.,0.])
+    else: tilt=np.zeros(3)
+    actual_yaw=math.atan2(rot[1,2],rot[0,2])
+    yaw_err=(grasp_yaw-actual_yaw+math.pi/2)%math.pi-math.pi/2
+    yaw_gain=3.*min(1.,.06/max(float(np.linalg.norm(initial_dp[:2])),.06))
+    angular=3.*tilt+np.array([0.,0.,yaw_gain*yaw_err])
+    angular*=min(1.,1.2/max(float(np.linalg.norm(angular)),1e-12))
+    linear=6.*local_dp
+    linear*=min(1.,.30/max(float(np.linalg.norm(linear)),1e-12))
     # Intersect continuous and discrete stopping envelopes with acceleration,
     # speed and next-position constraints. Never hide an infeasible state by
     # clipping away the acceleration limit.
     v_upper=np.sqrt(2.*max_accel*np.maximum(0.,kinematics.upper-q))
     v_lower=-np.sqrt(2.*max_accel*np.maximum(0.,q-kinematics.lower))
-    desired_v=np.clip(desired_v,v_lower,v_upper)
     lower=np.maximum.reduce((-np.full(7,max_vel),velocity-max_accel*dt,
                              (kinematics.lower-q)/dt,-_stopping_speed(q-kinematics.lower,max_accel,dt),v_lower))
     upper=np.minimum.reduce((np.full(7,max_vel),velocity+max_accel*dt,
                              (kinematics.upper-q)/dt,_stopping_speed(kinematics.upper-q,max_accel,dt),v_upper))
-    if np.any(lower>upper+1e-9): return q.copy(),False
-    bounded_v=np.clip(desired_v,lower,np.maximum(lower,upper))
-    result=q+bounded_v*dt
+    # Near wrist limits, reserve room for the redundant posture controller.
+    # Existing outward motion is decelerated within the acceleration bound.
+    for i in (4,5,6):
+        if kinematics.upper[i]-q[i]<.06:
+            upper[i]=min(upper[i],max(0.,velocity[i]-max_accel*dt))
+        if q[i]-kinematics.lower[i]<.06:
+            lower[i]=max(lower[i],min(0.,velocity[i]+max_accel*dt))
+    if np.any(lower>upper): return q.copy(),False
+    jp=np.zeros((3,kinematics.model.nv)); jr=np.zeros_like(jp)
+    mujoco.mj_jac(kinematics.model,kinematics.data,jp,jr,point,kinematics.body)
+    jac=np.vstack((weights[:,None]*jp[:,kinematics.dofs],orientation_weight*jr[:,kinematics.dofs]))
+    ready=np.asarray(getattr(cfg,'ready_pose_q_rad',.5*(kinematics.lower+kinematics.upper)),dtype=float)
+    ready=.5*(ready+.5*(kinematics.lower+kinematics.upper))
+    ready=np.clip(ready,kinematics.lower,kinematics.upper)
+    profile=Full6ControlProfile(damping=.05,ready_posture_gain=.7,target_horizon=dt,
+        linear_velocity_limit=2.,angular_velocity_limit=2.)
+    # The simulator API accepts position bounds, so encode this tick's full
+    # velocity intersection as position bounds at exactly one control period.
+    solve_lo=q+dt*lower; solve_hi=q+dt*upper
+    fixed=solve_hi-solve_lo<=1e-13
+    solve_lo=np.where(fixed,solve_lo-1e-13,solve_lo)
+    solve_hi=np.where(fixed,solve_hi+1e-13,solve_hi)
+    try:
+        _,result,_=solve_bounded_full6(jac,weights*linear,orientation_weight*angular,q,ready,
+            np.full(7,max_vel),solve_lo,solve_hi,profile)
+    except (IKSolveError,RuntimeError):
+        result=q+np.clip(np.zeros(7),lower,upper)*dt
+    result=np.asarray(result,dtype=float)
+    bounded_v=(result-q)/dt
+    if not np.isfinite(result).all() or np.any(bounded_v<lower-1e-9) or np.any(bounded_v>upper+1e-9): return q.copy(),False
     if np.any(result<kinematics.lower) or np.any(result>kinematics.upper): return q.copy(),False
     p_new,r_new=kinematics.fk(result)
     if (not np.isfinite(p_new).all() or not np.isfinite(r_new).all() or np.any(p_new<lower_xyz) or
-            np.any(p_new>upper_xyz) or p_new[2]<floor):
+            np.any(p_new>upper_xyz) or (p_new[2]<floor and (not recovery or p_new[2]<point[2]-1e-12))):
         return q.copy(),False
     if np.max(np.abs(velocity))>1e-3:
         return result,True
     remaining=float(np.linalg.norm(target-p_new))
-    angle=float(np.linalg.norm(Rotation.from_matrix(desired@r_new.T).as_rotvec()))
-    cost=float(np.linalg.norm(weights*(target-p_new)))+.15*angle
-    close=remaining<.003 and angle<np.deg2rad(3.)
+    new_yaw=math.atan2(r_new[1,2],r_new[0,2])
+    new_yaw_err=(grasp_yaw-new_yaw+math.pi/2)%math.pi-math.pi/2
+    cost=float(np.linalg.norm(weights*(target-p_new)))+orientation_weight*.5*(abs(new_yaw_err)+math.acos(float(np.clip(r_new[2,0],-1.,1.))))
+    initial_cost=float(np.linalg.norm(weights*initial_dp))+orientation_weight*.5*(abs(yaw_err)+math.acos(cosine))
+    close=remaining<.003 and abs(new_yaw_err)<np.deg2rad(3.)
     progress=np.linalg.norm(result-q)>1e-10
     if not close and (not progress or cost>initial_cost+0.0002): return q.copy(),False
     return result,True
 
 
-def track_preview(cfg, out_dir, duration_s=10., stop_event=None, frame_callback=None, *, lead_time_s=.05, tracker_factory=DynamicCableTracker):
+def _best_approach_candidate(kin,seed,hover,yaw):
+    candidates=[]
+    for cand_yaw in (yaw,yaw-math.pi,yaw+math.pi):
+        try:
+            solution=kin.solve(seed,hover,cand_yaw)
+            q=np.asarray(solution['q_rad'],dtype=float)
+            if q.shape!=(7,) or not np.isfinite(q).all(): continue
+            margin=np.minimum(q-kin.lower,kin.upper-q)
+            if np.any(margin<0): continue
+            candidates.append((float(np.min(margin)),float(np.min(margin[5:7])),solution,cand_yaw))
+        except ValueError:
+            continue
+    if not candidates: return None
+    _,_,solution,chosen_yaw=max(candidates,key=lambda item:(item[0],item[1]))
+    return solution,chosen_yaw
+
+
+def track_preview(cfg, out_dir, duration_s=10., stop_event=None, frame_callback=None, *, lead_time_s=.05, tracker_factory=DynamicCableTracker,
+                  use_wrist_fusion=False, wrist_frame_callback=None, backend_factory=RealNeroBackend, wrist_camera_factory=None):
     if not math.isfinite(duration_s) or not 0<duration_s<=120: raise ValueError('invalid duration')
+    if type(use_wrist_fusion) is not bool: raise ValueError('invalid wrist fusion flag')
+    if use_wrist_fusion and (not cfg.wrist_calibration_reviewed or cfg.T_flange_wrist is None): raise ValueError('reviewed wrist calibration required')
     out=Path(out_dir); out.mkdir(parents=True, exist_ok=False)
     stop_event=stop_event or threading.Event()
     if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0<=lead_time_s<=.60: raise ValueError('invalid lead_time_s')
-    tracker=tracker_factory(cfg,lead_time_s=lead_time_s,frame_callback=frame_callback,video_path=out/'top_rgb.mp4')
+    tracker=None; backend=None; differences=[]; last_observation=None
     result={'status':'started','frames':0,'samples':0,'tx_frames':0}
     try:
+        options=dict(lead_time_s=lead_time_s,frame_callback=frame_callback,video_path=out/'top_rgb.mp4')
+        if use_wrist_fusion:
+            backend=backend_factory(cfg,read_only=True)
+            backend.connect()
+            options.update(use_wrist_fusion=True,wrist_frame_callback=wrist_frame_callback)
+            if wrist_camera_factory is not None: options['wrist_camera']=wrist_camera_factory(cfg)
+        tracker=tracker_factory(cfg,**options)
         tracker.start(); end=time.monotonic()+duration_s
         with (out/'trajectory.jsonl').open('w',encoding='utf-8') as f:
             while time.monotonic()<end and not stop_event.is_set():
                 if tracker.error: raise RuntimeError(tracker.error)
+                if backend is not None:
+                    state=backend.state()
+                    if state is not None:
+                        now=time.perf_counter_ns()
+                        stamp=getattr(state,'flange_mono_ns',0) or state.host_mono_ns
+                        if (0<=now-state.host_mono_ns<=cfg.feedback_timeout_s*1e9 and 0<=now-stamp<=150_000_000
+                            and state.flange_pose_m_rad is not None and state.tcp_pose_m_rad is not None):
+                            tracker.update_robot_pose(state.flange_pose_m_rad,state.tcp_pose_m_rad[:3],stamp)
                 snap=tracker.snapshot()
+                snap={'detection_source':'none','top_raw_xy':None,'wrist_raw_xy':None,**snap}
                 f.write(json.dumps({'t_wall_ns':time.time_ns(), **snap},ensure_ascii=False)+'\n'); f.flush()
                 result['samples']+=1
-                stop_event.wait(.1)
+                top,wrist=snap.get('top_raw_xy'),snap.get('wrist_raw_xy')
+                if top is not None and wrist is not None and snap.get('timestamp_s')!=last_observation:
+                    diff=float(np.linalg.norm(np.asarray(top)-np.asarray(wrist))*1000.)
+                    if math.isfinite(diff): differences.append(diff)
+                    last_observation=snap.get('timestamp_s')
+                stop_event.wait(.02 if use_wrist_fusion else .1)
         result['frames'] = tracker.frame_count
+        result['top_wrist_diff_mm']=_alignment_summary(differences)
         if not result['frames'] and not stop_event.is_set():
             raise RuntimeError('no camera frames received')
         result['status']='stopped' if stop_event.is_set() else 'completed'
@@ -421,13 +487,26 @@ def track_preview(cfg, out_dir, duration_s=10., stop_event=None, frame_callback=
         result.update(status='error',error=f'{type(exc).__name__}: {exc}')
         raise
     finally:
-        try: tracker.stop()
-        finally: (out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+        try:
+            try:
+                if tracker is not None: tracker.stop()
+            finally:
+                if backend is not None:
+                    try: backend.close()
+                    finally:
+                        result['tx_frames']=backend.tx_frames
+                        if backend.tx_frames != 0: raise RuntimeError('read-only CAN transmission violation')
+        except BaseException as exc:
+            result.update(status='error',error=f'{type(exc).__name__}: {exc}')
+            raise
+        finally:
+            result['top_wrist_diff_mm']=_alignment_summary(differences)
+            (out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
 
 
 def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg=None,
                       claim_idle_ethernet=True, confirm_fn=None, stop_event=None, frame_callback=None,
-                      backend_factory=None, camera_factory=None, tracker_factory=DynamicCableTracker,
+                      backend_factory=None, camera_factory=None, tracker_factory=DynamicCableTracker, wrist_frame_callback=None,
                       kinematics_factory=None):
     """Supervised dynamic motion. Injectable factories are intended for offline tests."""
     import ctypes
@@ -501,6 +580,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
     winmm = ctypes.windll.winmm if os.name == 'nt' else None
     q_cmd = None; velocity = np.zeros(7); latest = {}; phase = 'APPROACH_HOVER'; last_change_ts = None; phase_clock = None
     next_tick = time.monotonic()
+    alignment_differences=[]; last_alignment_timestamp=None
 
     def check_pose(q, *, braking=False):
         q=np.asarray(q,dtype=float)
@@ -516,16 +596,22 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         if track_only and braking and xyz[2] < cfg.table_min_z_m + .015:
             raise SafetyError(f'braking below table clearance: xyz={xyz.tolist()}, z_min={cfg.table_min_z_m + .015}')
         if track_only and not braking and not governor.approaching and xyz[2] < .055:
-            raise SafetyError(f'track-only below hover height: xyz={xyz.tolist()}, z_min=0.055')
+            previous_z=kin.fk(q_cmd)[0][2] if q_cmd is not None else xyz[2]
+            if xyz[2]<cfg.table_min_z_m+.015 or xyz[2]<previous_z-1e-12:
+                raise SafetyError(f'track-only below hover height: xyz={xyz.tolist()}, z_min=0.055')
         return xyz
 
     def current_observation():
-        nonlocal latest
+        nonlocal latest, last_alignment_timestamp
         if tracker.error: raise SafetyError('camera tracker failed: '+tracker.error)
         latest = tracker.snapshot()
         age = time.perf_counter() - latest.get('timestamp_s', 0.)
         if not 0 <= age <= .2:
             latest = {**latest, 'detected':False, 'in_annulus':False}
+        else:
+            diff=latest.get('top_wrist_diff_mm'); timestamp=latest.get('timestamp_s')
+            if diff is not None and math.isfinite(float(diff)) and timestamp != last_alignment_timestamp:
+                alignment_differences.append(float(diff)); last_alignment_timestamp=timestamp
         return latest
 
     def send(q, obs, label, window=False, *, braking=False, decision=None):
@@ -547,6 +633,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
             raise SafetyError('dynamic velocity or acceleration limit')
         state = backend.send_move_js_trajectory_point(q.tolist(), max_vel=dyn.max_vel_rad_s * 1.25,
             max_accel=dyn.max_accel_rad_s2 * 1.35, tracking_tol=dyn.tracking_tol_rad)
+        feed_pose(state)
         next_tick = time.monotonic() + .02
         error = max(abs(a-b) for a,b in zip(state.q_rad,q))
         result['max_tracking_error_rad'] = max(result['max_tracking_error_rad'],error)
@@ -559,8 +646,8 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         logged_target=(decision or {}).get('target_xyz')
         if logged_target is None: logged_target=kin.fk(q)[0].tolist()
         row = {'t_wall_ns':time.time_ns(),'t_mono_ns':time.perf_counter_ns(),'phase':label,'detected':detected,'raw_target_xyz':raw,
-            'occlusion_extrapolated':bool(obs.get('occlusion_extrapolated',False)),
-            'pred_target_xyz':pred,'target_changed':changed,
+            'occlusion_extrapolated':bool(obs.get('occlusion_extrapolated',False)), 'detection_source':obs.get('detection_source','none'), 'top_raw_xy':obs.get('top_raw_xy'), 'wrist_raw_xy':obs.get('wrist_raw_xy'),
+            'top_wrist_diff_mm':obs.get('top_wrist_diff_mm'), 'pred_target_xyz':pred,'target_changed':changed,
             'cable_vel_xy':obs.get('vel_xy'), 'grasp_yaw':obs.get('grasp_yaw'), 'window_ready':bool(window),
             'previous_phase':(decision or {}).get('previous_phase',label),
             'target_xyz':logged_target, 'target_source':'planner' if decision else 'fk_of_joint_command', 'target_yaw':(decision or {}).get('target_yaw'),
@@ -587,8 +674,8 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
             'previous_phase':command['previous_phase'], 'target_xyz':command['target_xyz'], 'target_source':'planner',
             'target_yaw':command['target_yaw'], 'pre_close':command['pre_close'],
             'retry_count':command['retries'], 'slip_count':command['slip_count'], 'gripper_command':command['gripper'], 'braking':False,
-            'detected':detected, 'occlusion_extrapolated':bool(obs.get('occlusion_extrapolated',False)), 'raw_target_xyz':obs.get('raw_target_xyz') if detected else None,
-            'pred_target_xyz':[*obs['pred_xy'],cfg.table_z_m+.006] if detected and obs.get('pred_xy') is not None else None,
+            'detected':detected, 'occlusion_extrapolated':bool(obs.get('occlusion_extrapolated',False)), 'raw_target_xyz':obs.get('raw_target_xyz') if detected else None, 'detection_source':obs.get('detection_source','none'), 'top_raw_xy':obs.get('top_raw_xy'), 'wrist_raw_xy':obs.get('wrist_raw_xy'),
+            'top_wrist_diff_mm':obs.get('top_wrist_diff_mm'), 'pred_target_xyz':[*obs['pred_xy'],cfg.table_z_m+.006] if detected and obs.get('pred_xy') is not None else None,
             'target_changed':False, 'cable_vel_xy':obs.get('vel_xy'), 'grasp_yaw':obs.get('grasp_yaw'),
             'window_ready':bool(command['window_ready']),
             'actual_grasped_point':None, 'cmd_q_rad':q_cmd.tolist(), 'meas_q_rad':list(state.q_rad),
@@ -598,6 +685,10 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
     def mark_motion():
         nonlocal motion_active
         motion_active = True
+
+    def feed_pose(state):
+        if dyn.use_wrist_fusion and state.flange_pose_m_rad is not None and state.tcp_pose_m_rad is not None:
+            tracker.update_robot_pose(state.flange_pose_m_rad,state.tcp_pose_m_rad[:3],getattr(state,'flange_mono_ns',0) or state.host_mono_ns)
 
     def approach_solution(seed, observation):
         detected=bool(observation.get('detected'))
@@ -609,11 +700,10 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         for center in centers:
             hover=np.asarray([*center,dyn.hover_z_m],dtype=float)
             if not _valid_dynamic_target(cfg,hover): continue
-            for cand_yaw in (yaw,yaw-math.pi,yaw+math.pi):
-                try:
-                    return kin.solve(seed,hover,cand_yaw),hover,cand_yaw
-                except ValueError:
-                    continue
+            candidate=_best_approach_candidate(kin,seed,hover,yaw)
+            if candidate is not None:
+                solution,chosen_yaw=candidate
+                return solution,hover,chosen_yaw
         raise SafetyError('initial approach IK failed')
 
     try:
@@ -621,8 +711,10 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         # Warm up camera tracker BEFORE connecting CAN so RealSense pipeline startup
         # cannot starve robot feedback or trigger stale-feedback errors.
         camera = camera_factory(cfg) if camera_factory else None
-        tracker = tracker_factory(cfg, camera=camera, lead_time_s=dyn.lead_time_s,
-                                  frame_callback=frame_callback, video_path=out/'top_rgb.mp4')
+        tracker_options=dict(camera=camera,lead_time_s=dyn.lead_time_s,frame_callback=frame_callback,video_path=out/'top_rgb.mp4')
+        if dyn.use_wrist_fusion: tracker_options.update(use_wrist_fusion=True,wrist_frame_callback=wrist_frame_callback)
+        tracker = tracker_factory(cfg,**tracker_options)
+        feed_pose(initial)
         tracker.start()
         cam_deadline = time.monotonic() + 8.0
         while tracker.frame_count == 0 and time.monotonic() < cam_deadline:
@@ -650,6 +742,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         def validate_before_seed():
             state = _stationary_pair(lambda: backend._checked_state(
                 allow_idle_ethernet=claim_idle_ethernet, allow_sticky_motion_status=True))
+            feed_pose(state)
             governor.check(state,kind='jog',jog_whitelisted=True,read_only=False)
             if stop_event.is_set(): raise SafetyError('stopped before seed motion')
             if max(abs(a-b) for a,b in zip(state.q_rad,initial.q_rad))>.010:
@@ -679,6 +772,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
             time.sleep(0.02)
         if latch.latched: raise SafetyError('estop latched')
         current = _stationary_pair(backend._checked_state)
+        feed_pose(current)
         if max(abs(a-b) for a,b in zip(current.q_rad,q_cmd)) > .025:
             raise SafetyError('arm moved while opening gripper')
         q_cmd=np.asarray(current.q_rad,dtype=float); check_pose(q_cmd)
@@ -733,6 +827,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
                         brake(obs,planner.phase); result['status']='stopped' if stop_event.is_set() else 'completed'; break
                     if not track_only: phase_clock.check(planner.phase,now)
                     measured=backend._checked_state()
+                    feed_pose(measured)
                     xyz,rot=kin.fk(measured.q_rad)
                     actual_yaw=math.atan2(rot[1,2],rot[0,2])
                     # Lost or stale frames cannot qualify the timing window.
@@ -869,6 +964,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         if winmm: winmm.timeEndPeriod(1)
         if cleanup_error is not None:
             result.update(status='error',error=f'cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}')
+        result['top_wrist_diff_mm']=_alignment_summary(alignment_differences)
         (out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(result,ensure_ascii=False),flush=True)
         if cleanup_error is not None:
