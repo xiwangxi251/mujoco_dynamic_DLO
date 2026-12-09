@@ -18,6 +18,8 @@ from .perception_static import detect_cable
 from .robot import RealNeroBackend
 from .safety import EstopLatch, SafetyError, SafetyGovernor
 
+_READY_GOAL_TOLERANCE_RAD = .05
+
 
 def _project_base_point(pt_base, T_base_cam, intr):
     T_cam_base = np.linalg.inv(np.asarray(T_base_cam, dtype=float))
@@ -174,6 +176,9 @@ class _TopVideoRecorder:
 
 
 def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_vel, max_accel, traj_file, samples=None, require_reached=False):
+    def close_enough(error):
+        return error <= _READY_GOAL_TOLERANCE_RAD if phase == 'go_ready' else error < .015
+
     if samples is None:
         samples = plan_joint_trajectory(q_start, q_goal, dt=0.02, max_vel=max_vel, max_accel=max_accel)
     winmm = ctypes.windll.winmm if os.name == 'nt' else None
@@ -230,7 +235,7 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             final_err = max(abs(a - b) for a, b in zip(state.q_rad, q_goal))
             final_motion_status = state.motion_status
             max_err = max(max_err, final_err)
-            if final_err < 0.015:
+            if close_enough(final_err):
                 break
         # _checked_state reads backend.state() and checks freshness, faults and latch.
         stable_state = None; stable_since = None
@@ -241,10 +246,10 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             final_err = max(abs(a - b) for a, b in zip(state.q_rad, q_goal))
             final_motion_status = state.motion_status
             max_err = max(max_err, final_err)
-            if final_err < .015 and final_motion_status == 0:
+            if close_enough(final_err) and final_motion_status == 0:
                 reached = True
                 break
-            if phase == 'go_ready' and final_err < .015 and getattr(state, 'host_mono_ns', None) is not None:
+            if phase == 'go_ready' and close_enough(final_err) and getattr(state, 'host_mono_ns', None) is not None:
                 if stable_state is None or max(abs(a-b) for a,b in zip(state.q_rad,stable_state.q_rad)) > .005:
                     stable_state = state; stable_since = time.monotonic()
                 elif time.monotonic()-stable_since >= .15 and state.host_mono_ns > stable_state.host_mono_ns:
@@ -261,16 +266,28 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             winmm.timeEndPeriod(1)
 
 
+def _ready_limits(cfg, q, *, allowance=0.):
+    q = np.asarray(q, dtype=float)
+    if q.shape != (7,) or not np.isfinite(q).all():
+        raise SafetyError('invalid joint sample')
+    lo, hi = np.asarray(cfg.joint_min_rad), np.asarray(cfg.joint_max_rad)
+    bad = np.flatnonzero((q < lo - allowance - 1e-12) | (q > hi + allowance + 1e-12))
+    if len(bad):
+        i = int(bad[0])
+        raise SafetyError(f'physical joint limit violated: joint={i+1}, q_rad={q[i]:.12g}, limits=[{lo[i]:.12g},{hi[i]:.12g}]')
+    return q
+
+
 class _ReadySafetyGovernor(SafetyGovernor):
     """Safety checks specific to a monotonic return to the ready pose."""
     def __init__(self, cfg, latch):
         super().__init__(cfg,latch)
         self.segment_goal = np.asarray(cfg.ready_pose_q_rad,dtype=float)
+        self.initial_violation = None
 
     def set_segment_goal(self, goal):
         goal=np.asarray(goal,dtype=float)
-        if goal.shape!=(7,) or not np.isfinite(goal).all() or np.any(goal<self.cfg.joint_min_rad) or np.any(goal>self.cfg.joint_max_rad):
-            raise SafetyError('physical joint limit violated')
+        _ready_limits(self.cfg, goal)
         self.segment_goal=goal.copy()
     def workspace(self, pose):
         values = np.asarray(pose, dtype=float)
@@ -281,16 +298,28 @@ class _ReadySafetyGovernor(SafetyGovernor):
 
     def check(self, state, **kwargs):
         super().check(state, **kwargs)
-        q = np.asarray(state.q_rad, dtype=float)
-        if q.shape != (7,) or not np.isfinite(q).all() or np.any(q < self.cfg.joint_min_rad) or np.any(q > self.cfg.joint_max_rad):
-            raise SafetyError('physical joint limit violated')
+        q = _ready_limits(self.cfg, state.q_rad, allowance=.10)
+        lo, hi = np.asarray(self.cfg.joint_min_rad), np.asarray(self.cfg.joint_max_rad)
+        violation = np.maximum(np.maximum(lo-q, q-hi), 0.)
+        if self.initial_violation is None:
+            self.initial_violation = violation
+        else:
+            bad = np.flatnonzero(violation > self.initial_violation + 1e-9)
+            if len(bad):
+                i = int(bad[0])
+                raise SafetyError(f'physical joint limit violated: joint={i+1}, q_rad={q[i]:.12g}, limits=[{lo[i]:.12g},{hi[i]:.12g}]')
 
     def trajectory_target(self, target, previous):
         q = np.asarray(target, dtype=float)
         prev = np.asarray(previous, dtype=float)
         goal = self.segment_goal
-        if q.shape != (7,) or prev.shape != (7,) or not np.isfinite(q).all() or not np.isfinite(prev).all() or np.any(q < self.cfg.joint_min_rad) or np.any(q > self.cfg.joint_max_rad):
-            raise SafetyError('physical joint limit violated')
+        _ready_limits(self.cfg, prev, allowance=.10)
+        _ready_limits(self.cfg, q, allowance=.10)
+        lo, hi = np.asarray(self.cfg.joint_min_rad), np.asarray(self.cfg.joint_max_rad)
+        bad = np.flatnonzero(np.maximum(np.maximum(lo-q, q-hi), 0.) > np.maximum(np.maximum(lo-prev, prev-hi), 0.) + 1e-12)
+        if len(bad):
+            i = int(bad[0])
+            raise SafetyError(f'physical joint limit violated: joint={i+1}, q_rad={q[i]:.12g}, limits=[{lo[i]:.12g},{hi[i]:.12g}]')
         if np.any((q - prev) * (goal - prev) < -1e-12) or np.any(np.abs(q - goal) > np.abs(prev - goal) + 1e-12):
             raise SafetyError('ready trajectory must move toward ready pose')
 
@@ -302,17 +331,22 @@ def _ready_trajectory(cfg, kinematics, start, *, goal=None, vertical=False):
     from .ik import plan_joint_trajectory
     start = np.asarray(start, dtype=float)
     goal = np.asarray(cfg.ready_pose_q_rad if goal is None else goal, dtype=float)
-    if start.shape != (7,) or not np.isfinite(start).all() or np.any(start < cfg.joint_min_rad) or np.any(start > cfg.joint_max_rad):
-        raise SafetyError('ready trajectory physical joint limit violated')
-    if goal.shape != (7,) or not np.isfinite(goal).all() or np.any(goal < kinematics.lower) or np.any(goal > kinematics.upper):
-        raise SafetyError('ready trajectory goal joint margin violated')
+    _ready_limits(cfg, start, allowance=.10)
+    _ready_limits(cfg, goal)
+    bad = np.flatnonzero((goal < kinematics.lower) | (goal > kinematics.upper))
+    if len(bad):
+        i = int(bad[0])
+        raise SafetyError(f'ready trajectory goal joint margin violated: joint={i+1}, q_rad={goal[i]:.12g}, limits=[{kinematics.lower[i]:.12g},{kinematics.upper[i]:.12g}]')
     samples = plan_joint_trajectory(start, goal, max_vel=.75, max_accel=1.80)
     initial_z = None
     initial_xy = None
     previous_z = None
+    previous = start
+    governor = _ReadySafetyGovernor(cfg, None)
+    governor.set_segment_goal(goal)
     for q in samples:
-        if not np.isfinite(q).all() or np.any(q < cfg.joint_min_rad) or np.any(q > cfg.joint_max_rad):
-            raise SafetyError('ready trajectory physical joint limit violated')
+        governor.trajectory_target(q, previous)
+        previous = q
         point, _ = kinematics.fk(q)
         if not np.isfinite(point).all() or point[2] < cfg.table_min_z_m:
             raise SafetyError('ready trajectory outside workspace or below table')
@@ -341,17 +375,21 @@ def _ready_plan(cfg, kinematics, start):
             try:
                 q=np.asarray(kinematics.solve(start,target,candidate_yaw)['q_rad'],dtype=float)
                 reached,_=kinematics.fk(q)
-                if np.linalg.norm(reached-np.asarray(target))>.005 or reached[2] < .12-1e-6: continue
+                if np.linalg.norm(reached-np.asarray(target))>.005 or reached[2] < .12-.005: continue
                 lift=_ready_trajectory(cfg,kinematics,start,goal=q,vertical=True)
                 home=_ready_trajectory(cfg,kinematics,q)
                 return [(q,lift), (np.asarray(cfg.ready_pose_q_rad,dtype=float),home)]
             except (KinematicsError,SafetyError,ValueError):
                 continue
     direct=_ready_trajectory(cfg,kinematics,start)
-    if point[2]<.12:
-        heights=[kinematics.fk(q)[0][2] for q in direct]
+    heights=[kinematics.fk(q)[0][2] for q in direct]
+    if point[2]<.06:
         if any(b<a-1e-7 for a,b in zip(heights,heights[1:])):
             raise SafetyError('no safe ascending ready trajectory')
+    else:
+        clearance=max(cfg.table_min_z_m+.03,min(point[2]-.025,.06))
+        if any(not np.isfinite(z) or z<clearance for z in heights):
+            raise SafetyError(f'ready trajectory below high-start clearance: min_z={min(heights):.6g}, required_z={clearance:.6g}')
     return [(np.asarray(cfg.ready_pose_q_rad,dtype=float),direct)]
 
 
@@ -360,13 +398,17 @@ def _stationary_pair(read_state):
     time.sleep(.15)
     deadline=time.monotonic()+.5
     second=read_state()
-    while second.host_mono_ns <= first.host_mono_ns and time.monotonic() < deadline:
+    stamp = lambda state: getattr(state, 'joint_mono_ns', 0) or state.host_mono_ns
+    while stamp(second) <= stamp(first) and time.monotonic() < deadline:
         time.sleep(.02)
         second=read_state()
-    if (second.host_mono_ns <= first.host_mono_ns or len(first.q_rad)!=7 or len(second.q_rad)!=7 or
-        any(not np.isfinite(float(q)) for q in [*first.q_rad,*second.q_rad]) or
-        max(abs(a-b) for a,b in zip(first.q_rad,second.q_rad)) > .01):
-        raise SafetyError('fresh stationary joint feedback required')
+    if stamp(second) <= stamp(first):
+        raise SafetyError('fresh stationary joint feedback required: timeout waiting for joint feedback')
+    if len(first.q_rad)!=7 or len(second.q_rad)!=7 or any(not np.isfinite(float(q)) for q in [*first.q_rad,*second.q_rad]):
+        raise SafetyError('fresh stationary joint feedback required: invalid joint sample')
+    delta=max(abs(a-b) for a,b in zip(first.q_rad,second.q_rad))
+    if delta > .01:
+        raise SafetyError(f'fresh stationary joint feedback required: max_joint_delta={delta:.6g} rad exceeds 0.01 rad')
     return second
 
 
@@ -431,14 +473,16 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
                 target_xyz=kinematics.fk(goal)[0].tolist(),max_vel=.75,max_accel=1.80,
                 traj_file=io.StringIO(),samples=samples,require_reached=True)
             reached=_stationary_pair(backend._checked_state)
-            if max(abs(a-b) for a,b in zip(reached.q_rad,goal))>.015:
+            if max(abs(a-b) for a,b in zip(reached.q_rad,goal))>_READY_GOAL_TOLERANCE_RAD:
                 raise SafetyError('ready segment did not reach target')
             return reached,error
 
         def verify_lift_clearance(state):
-            if (kinematics.fk(state.q_rad)[0][2] < .12-1e-6 or state.tcp_pose_m_rad is None or
-                not np.isfinite(state.tcp_pose_m_rad).all() or state.tcp_pose_m_rad[2] < .12-1e-6):
-                raise SafetyError('lift clearance not reached')
+            fk_z = float(kinematics.fk(state.q_rad)[0][2])
+            tcp = state.tcp_pose_m_rad
+            tcp_z = float(tcp[2]) if tcp is not None and len(tcp) >= 3 else float('nan')
+            if not np.isfinite(fk_z) or not np.isfinite(tcp_z) or fk_z < .10 or tcp_z < .10:
+                raise SafetyError(f'lift clearance not reached: fk_z={fk_z:.6g}, tcp_z={tcp_z:.6g}')
 
         # Near the mat, lift before opening; otherwise release before the lift.
         if open_gripper and kinematics.fk(current.q_rad)[0][2] < .03:

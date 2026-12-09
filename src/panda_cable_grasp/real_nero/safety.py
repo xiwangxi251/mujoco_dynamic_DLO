@@ -26,6 +26,11 @@ class SafetyGovernor:
         if self.latch.latched: raise SafetyError('estop latched')
         age=(time.perf_counter_ns()-state.host_mono_ns)/1e9
         if not 0<=age<=c.feedback_timeout_s: raise SafetyError('feedback timeout')
+        if len(state.limit_errors)==7 and len(state.q_rad)==7:
+            bad=[i for i, flag in enumerate(state.limit_errors) if flag is True]
+            if bad:
+                details=', '.join(f'joint={i+1}, q_rad={state.q_rad[i]:.12g}, limits=[{c.joint_min_rad[i]:.12g},{c.joint_max_rad[i]:.12g}]' for i in bad)
+                raise SafetyError(f'robot fault or missing fault data: joint limit: {details}')
         if len(state.comm_errors)!=7 or len(state.limit_errors)!=7 or any(type(x) is not bool for x in [*state.comm_errors,*state.limit_errors]) or any(state.comm_errors) or any(state.limit_errors): raise SafetyError('robot fault or missing fault data')
         if state.tcp_pose_m_rad is None: raise SafetyError('TCP pose unavailable')
         self.workspace(state.tcp_pose_m_rad)

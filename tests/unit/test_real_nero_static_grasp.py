@@ -1,0 +1,138 @@
+import numpy as np
+import pytest
+import io
+import dataclasses
+from types import SimpleNamespace
+
+from panda_cable_grasp.real_nero.config import load_config
+from panda_cable_grasp.real_nero.ik import KinematicsError
+from panda_cable_grasp.real_nero.safety import SafetyError
+from panda_cable_grasp.real_nero.static_grasp import _ready_plan
+
+
+def fake_kinematics(cfg, start, initial_z, dip):
+    class Kin:
+        lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+        upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self,q):
+            progress=(start[0]-q[0])/.1
+            z=initial_z+.08*progress-dip*np.sin(np.pi*progress)
+            return np.array([-.3,.2,z]),np.eye(3)
+        def solve(self,*args): raise KinematicsError('vertical lift unreachable')
+    return Kin()
+
+
+def test_high_ready_fallback_allows_safe_arc_if_lift_unreachable():
+    cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
+    kin=fake_kinematics(cfg,start,.115,.05)
+    plan=_ready_plan(cfg,kin,start)
+    assert len(plan)==1 and np.allclose(plan[0][0],cfg.ready_pose_q_rad)
+    samples=plan[0][1]; heights=[kin.fk(q)[0][2] for q in samples]
+    assert min(heights)<.115-.01 and min(heights)>=max(cfg.table_min_z_m+.03,.06)
+    assert np.all(np.asarray(samples)>=cfg.joint_min_rad) and np.all(np.asarray(samples)<=cfg.joint_max_rad)
+
+
+def test_high_ready_fallback_rejects_unsafe_clearance():
+    cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
+    with pytest.raises(SafetyError,match='high-start clearance'):
+        _ready_plan(cfg,fake_kinematics(cfg,start,.115,.14),start)
+
+
+def test_near_table_ready_fallback_still_rejects_descent():
+    cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
+    with pytest.raises(SafetyError,match='ascending'):
+        _ready_plan(cfg,fake_kinematics(cfg,start,.05,.06),start)
+
+
+@pytest.mark.parametrize('initial_z,allowed',[(.0599,False),(.06,True)])
+def test_direct_ready_fallback_switches_at_six_centimeters(initial_z,allowed):
+    cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
+    kin=fake_kinematics(cfg,start,initial_z,.04)
+    if allowed:
+        heights=[kin.fk(q)[0][2] for q in _ready_plan(cfg,kin,start)[0][1]]
+        assert min(heights)<initial_z and min(heights)>=max(cfg.table_min_z_m+.03,initial_z-.025)
+    else:
+        with pytest.raises(SafetyError,match='ascending'): _ready_plan(cfg,kin,start)
+
+
+@pytest.mark.parametrize('phase,error,allowed',[
+    ('go_ready',.031,True),('go_ready',.05,True),('go_ready',.0501,False),
+    ('pre_grasp',.0149,True),('pre_grasp',.015,False),('pre_grasp',.031,False)])
+def test_stream_arrival_tolerance_is_specific_to_ready(monkeypatch,phase,error,allowed):
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Backend:
+        _last_send_ns=0
+        def send_move_js_trajectory_point(self,q,**kwargs): return self._checked_state()
+        def _checked_state(self): return SimpleNamespace(q_rad=[error]+[0.]*6,motion_status=0,host_mono_ns=int(clock.now*1e9))
+    args=dict(phase=phase,target_xyz=[0.]*3,max_vel=.2,max_accel=.3,
+              traj_file=io.StringIO(),samples=np.zeros((1,7)),require_reached=True)
+    if allowed:
+        assert sg._stream_segment(Backend(),SimpleNamespace(latched=False),[0.]*7,[0.]*7,**args)==pytest.approx(error)
+        assert clock.now<.1
+    else:
+        with pytest.raises(SafetyError,match='goal not reached'):
+            sg._stream_segment(Backend(),SimpleNamespace(latched=False),[0.]*7,[0.]*7,**args)
+
+
+def test_ready_tolerance_still_requires_stationary_fresh_feedback(monkeypatch):
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Backend:
+        _last_send_ns=0
+        def send_move_js_trajectory_point(self,q,**kwargs): return self._checked_state()
+        def _checked_state(self): return SimpleNamespace(q_rad=[.031]+[0.]*6,motion_status=1,host_mono_ns=100)
+    with pytest.raises(SafetyError,match='goal not reached'):
+        sg._stream_segment(Backend(),SimpleNamespace(latched=False),[0.]*7,[0.]*7,phase='go_ready',
+            target_xyz=[0.]*3,max_vel=.2,max_accel=.3,traj_file=io.StringIO(),samples=np.zeros((1,7)),require_reached=True)
+
+
+def test_ready_tolerance_allows_stable_advancing_feedback_with_sticky_status(monkeypatch):
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Backend:
+        _last_send_ns=0
+        def send_move_js_trajectory_point(self,q,**kwargs): return self._checked_state()
+        def _checked_state(self): return SimpleNamespace(q_rad=[.031]+[0.]*6,motion_status=1,host_mono_ns=int(clock.now*1e9))
+    result=sg._stream_segment(Backend(),SimpleNamespace(latched=False),[0.]*7,[0.]*7,phase='go_ready',
+        target_xyz=[0.]*3,max_vel=.2,max_accel=.3,traj_file=io.StringIO(),samples=np.zeros((1,7)),require_reached=True)
+    assert result==pytest.approx(.031) and clock.now>=.15
+
+
+@pytest.mark.parametrize('error,allowed',[(.031,True),(.049,True),(.051,False)])
+def test_go_ready_segment_postcheck_uses_same_tolerance(monkeypatch,tmp_path,error,allowed):
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    start=list(cfg.ready_pose_q_rad); start[0]+=.08
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=start,motion_status=0)
+    class Kin:
+        def __init__(self,cfg): pass
+        def fk(self,q): return np.array([-.3,.2,.2]),np.eye(3)
+    class Backend:
+        def __init__(self,cfg,read_only): self.q=start.copy(); self._prepared=False; self._trajectory_motion_started=False; self.tx_frames=0
+        def connect(self): pass
+        def close(self): pass
+        def set_governor(self,gov): pass
+        def _checked_state(self,**kwargs): return dataclasses.replace(state,q_rad=self.q.copy())
+        def prepare_streaming(self,q,**kwargs): self._prepared=True; return self._checked_state()
+    monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics',Kin)
+    monkeypatch.setattr(sg,'RealNeroBackend',Backend)
+    monkeypatch.setattr(sg,'read_initial',lambda backend:backend._checked_state())
+    monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
+    monkeypatch.setattr(sg,'_ready_plan',lambda cfg,kin,q:[(np.asarray(cfg.ready_pose_q_rad),np.asarray([q,cfg.ready_pose_q_rad]))])
+    def stream(backend,latch,start_q,goal_q,**kwargs):
+        backend.q=list(goal_q); backend.q[0]+=error
+        return error
+    monkeypatch.setattr(sg,'_stream_segment',stream)
+    if allowed:
+        assert sg.go_ready(cfg,confirm_fn=lambda _:True)['status']=='completed'
+    else:
+        with pytest.raises(SafetyError,match='ready segment did not reach target'):
+            sg.go_ready(cfg,confirm_fn=lambda _:True)

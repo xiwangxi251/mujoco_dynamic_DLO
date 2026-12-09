@@ -194,6 +194,50 @@ def test_stationarity_retries_until_feedback_advances(monkeypatch):
     assert clock.now==pytest.approx(.17)
 
 
+def test_stationarity_uses_joint_packets_and_reports_failure(monkeypatch):
+    import dataclasses, itertools
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    first=dataclasses.replace(MockNeroBackend().state(), joint_mono_ns=100)
+    fresh=dataclasses.replace(first, joint_mono_ns=101)
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    samples=iter([first,fresh])
+    assert sg._stationary_pair(lambda:next(samples)) is fresh
+    with pytest.raises(sg.SafetyError,match='timeout'):
+        sg._stationary_pair(lambda:first)
+    moved=dataclasses.replace(fresh,q_rad=[.02]+fresh.q_rad[1:])
+    samples=iter([first,moved])
+    with pytest.raises(sg.SafetyError,match='max_joint_delta=0.02'):
+        sg._stationary_pair(lambda:next(samples))
+
+
+@pytest.mark.parametrize('side',[-1,1])
+def test_ready_recovers_small_limit_overshoot_and_rejects_outward(tmp_path, side):
+    from panda_cable_grasp.real_nero.static_grasp import _ready_trajectory, _ReadySafetyGovernor
+    from panda_cable_grasp.real_nero.safety import SafetyError, EstopLatch
+    from panda_cable_grasp.real_nero.config import load_config
+    cfg=load_config()
+    class Kin:
+        lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+        upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self,q): return np.array([0.,0.,.2]),np.eye(3)
+    start=np.asarray(cfg.ready_pose_q_rad).copy()
+    start[0]=(cfg.joint_min_rad[0]-.05 if side<0 else cfg.joint_max_rad[0]+.05)
+    samples=_ready_trajectory(cfg,Kin(),start)
+    assert np.all(np.diff(samples[:,0])*side <= 1e-12)
+    gov=_ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'stop'))
+    gov.trajectory_target(samples[1],samples[0])
+    outward=start.copy(); outward[0]+=side*.001
+    with pytest.raises(SafetyError,match='joint=1.*q_rad=.*limits='):
+        gov.trajectory_target(outward,start)
+    start[0]+=side*.051
+    with pytest.raises(SafetyError,match='joint=1.*q_rad=.*limits='):
+        _ready_trajectory(cfg,Kin(),start)
+
+
 def test_ready_allows_nominal_speed_after_delayed_tick(monkeypatch,tmp_path):
     import dataclasses
     import time
@@ -287,7 +331,7 @@ def test_ready_pose_fk_and_trajectory_checks():
     assert np.allclose(samples[-1], cfg.ready_pose_q_rad)
     assert np.max(np.abs(np.diff(samples, axis=0)/.02)) <= .75
     assert np.max(np.abs(np.diff(samples, n=2, axis=0)/.02**2)) <= 1.80
-    start[0] = cfg.joint_max_rad[0] + .01
+    start[0] = cfg.joint_max_rad[0] + .101
     with pytest.raises(SafetyError, match='physical joint limit'): _ready_trajectory(cfg, k, start)
     class UnsafeInterior:
         lower, upper = k.lower, k.upper
@@ -472,7 +516,7 @@ def test_go_ready_offline_mock_order(monkeypatch, tmp_path, open_gripper):
     (.02,True,['lift','open','ready']),(.08,True,['open','lift','ready']),
     (.14,True,['open','ready']),(.02,False,['ready','open']),
     (.08,False,['open','ready']),(.08,'second',['open','lift','ready']),
-    (.02,'bad_feedback',['lift','hold'])])
+    (.02,'bad_feedback',['lift','hold']),(.02,'servo_error',['lift','open','ready'])])
 def test_go_ready_low_lift_release_order_and_speed(monkeypatch,tmp_path,start_z,ik_available,expected):
     import dataclasses
     from types import SimpleNamespace
@@ -504,7 +548,8 @@ def test_go_ready_low_lift_release_order_and_speed(monkeypatch,tmp_path,start_z,
         def set_governor(self,gov): self.gov=gov
         def state(self):
             xyz=Kin(cfg).fk(self.q)[0]
-            if ik_available=='bad_feedback' and np.allclose(self.q,lift): xyz[2]=.119
+            if ik_available=='bad_feedback' and np.allclose(self.q,lift): xyz[2]=.099
+            if ik_available=='servo_error' and np.allclose(self.q,lift): xyz[2]=.117
             return dataclasses.replace(MockNeroBackend().state(),q_rad=self.q.copy(),
                 tcp_pose_m_rad=[*xyz,0.,0.,0.],motion_status=0)
         def _checked_state(self,**kwargs): return self.state()
@@ -527,7 +572,7 @@ def test_go_ready_low_lift_release_order_and_speed(monkeypatch,tmp_path,start_z,
         return .002
     monkeypatch.setattr(sg,'_stream_segment',stream)
     if ik_available=='bad_feedback':
-        with pytest.raises(sg.SafetyError,match='lift clearance'):
+        with pytest.raises(sg.SafetyError,match='lift clearance.*fk_z=.*tcp_z='):
             sg.go_ready(cfg,open_gripper=True,confirm_fn=lambda _:True)
         assert events==expected and (tmp_path/'stop').exists()
     else:
@@ -543,7 +588,7 @@ def test_low_ready_fallback_rejects_downward_path():
         lower,upper=k.lower,k.upper
         def fk(self,q):
             blend=(start[0]-q[0])/.10
-            return np.array([-.3,.2,.08+.15*blend-.08*np.sin(np.pi*blend)]),np.eye(3)
+            return np.array([-.3,.2,.04+.15*blend-.08*np.sin(np.pi*blend)]),np.eye(3)
     with pytest.raises(sg.SafetyError,match='ascending'):
         sg._ready_plan(cfg,Unsafe(),start)
 
@@ -557,7 +602,7 @@ def test_real_kinematics_ready_plan_from_low_pose():
     for _,samples in plan:
         assert all(k.fk(q)[0][2]>=cfg.table_min_z_m for q in samples)
     if len(plan)==2:
-        assert k.fk(plan[0][0])[0][2]>=.12-1e-6
+        assert k.fk(plan[0][0])[0][2]>=.115
     assert np.allclose(plan[-1][0],cfg.ready_pose_q_rad)
 
 

@@ -21,6 +21,7 @@ class RobotState:
     motion_status: int | None = None
     status_sequence: int = 0
     status_mono_ns: int = 0
+    joint_mono_ns: int = 0
 
 class MockNeroBackend:
     def __init__(self): self.q=[0.]*7; self.width=.07
@@ -137,7 +138,8 @@ class RealNeroBackend:
             warnings.filterwarnings('ignore',message='Gimbal lock detected.*')
             tcp_rpy=(rotation*Rotation.from_euler('xyz',offset[3:])).as_euler('xyz')
         tcp=[float(x) for x in [*tcp_xyz,*tcp_rpy]]
-        self._last_state=RobotState(list(j.msg),tcp,float(g.msg.value),str(s.msg.arm_status),str(s.msg.ctrl_mode),[bool(getattr(e,f'communication_status_joint_{i}')) for i in range(1,8)],[bool(getattr(e,f'joint_{i}_angle_limit')) for i in range(1,8)],fresh,time.time_ns(),float(j.hz),list(f.msg),"configured_offset_not_independently_verified",int(s.msg.motion_status),self._status_sequence,self._seen["status"][1])
+        joint_fresh=min(self._seen[name][1] for name in names[:4])
+        self._last_state=RobotState(list(j.msg),tcp,float(g.msg.value),str(s.msg.arm_status),str(s.msg.ctrl_mode),[bool(getattr(e,f'communication_status_joint_{i}')) for i in range(1,8)],[bool(getattr(e,f'joint_{i}_angle_limit')) for i in range(1,8)],fresh,time.time_ns(),float(j.hz),list(f.msg),"configured_offset_not_independently_verified",int(s.msg.motion_status),self._status_sequence,self._seen["status"][1],joint_fresh)
         return self._last_state
     def close(self):
         # If SDK disconnect fails, retain the output guard and lock rather than
@@ -191,6 +193,11 @@ class RealNeroBackend:
             if not self._singularity_warned:
                 print('WARNING: singularity explicitly allowed for joint-space operation',flush=True)
                 self._singularity_warned=True
+        if len(state.limit_errors)==7 and len(state.q_rad)==7:
+            bad=[i for i, flag in enumerate(state.limit_errors) if flag is True]
+            if bad:
+                details=', '.join(f'joint={i+1}, q_rad={state.q_rad[i]:.12g}, limits=[{self.cfg.joint_min_rad[i]:.12g},{self.cfg.joint_max_rad[i]:.12g}]' for i in bad)
+                raise RuntimeError(f'communication or limit fault: {details}')
         if len(state.comm_errors)!=7 or len(state.limit_errors)!=7 or any(type(x) is not bool or x for x in [*state.comm_errors,*state.limit_errors]):
             raise RuntimeError('communication or limit fault')
         if self._governor.latch.latched and not ignore_latch: raise RuntimeError('estop latched')

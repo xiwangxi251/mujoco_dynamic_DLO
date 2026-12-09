@@ -48,7 +48,9 @@ def test_reject_capture_when_not_stationary_or_few_corners(tmp_path):
     assert not list(tmp_path.glob('P*'))
 
 
-def test_capture_output_roundtrips_and_solves(tmp_path):
+def test_capture_output_roundtrips_and_solves(tmp_path, monkeypatch):
+    # Permit this isolated pytest directory when tests run inside a worktree.
+    monkeypatch.setattr(cc, 'PROTECTED', tuple(p for p in cc.PROTECTED if p.name != 'worktrees'))
     archive=load_archived_session(ARCHIVE); X=np.eye(4)
     X[:3,:3]=Rotation.from_rotvec([.2,-.3,.1]).as_matrix(); X[:3,3]=[.2,-.1,.6]
     Q=np.eye(4); Q[:3,:3]=Rotation.from_rotvec([-.1,.1,.2]).as_matrix(); Q[:3,3]=[.03,.04,.02]
@@ -69,7 +71,10 @@ def test_capture_output_roundtrips_and_solves(tmp_path):
     # Exercise the real CLI against samples produced by the capture path.
     import subprocess,os,sys
     env=os.environ.copy();env['PYTHONDONTWRITEBYTECODE']='1';env['TEMP']=str(tmp_path);env['TMP']=str(tmp_path)
-    proc=subprocess.run([sys.executable,'-m','panda_cable_grasp.real_nero.cli','calib-solve','--camera','top',
+    bootstrap = ("import runpy; from panda_cable_grasp.real_nero import calib_capture as cc; "
+                 "cc.PROTECTED=tuple(p for p in cc.PROTECTED if p.name!='worktrees'); "
+                 "runpy.run_module('panda_cable_grasp.real_nero.cli',run_name='__main__')")
+    proc=subprocess.run([sys.executable,'-c',bootstrap,'calib-solve','--camera','top',
                          '--session',str(tmp_path/'session'),'--out',str(tmp_path/'solved_cli')],
                         capture_output=True,text=True,env=env,timeout=30)
     assert proc.returncode==0,proc.stderr
@@ -78,7 +83,8 @@ def test_capture_output_roundtrips_and_solves(tmp_path):
     with pytest.raises(FileExistsError): cc.solve('top',tmp_path/'session',tmp_path/'solved')
 
 
-def test_record_workspace_writes_bounds(tmp_path):
+def test_record_workspace_writes_bounds(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc, 'PROTECTED', tuple(p for p in cc.PROTECTED if p.name != 'worktrees'))
     current={'x':0.}
     class FakeRobot:
         tx_frames=0;blocked_tx_attempts=0
