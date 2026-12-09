@@ -59,6 +59,90 @@ def test_authentication_and_loopback(console_server):
     with pytest.raises(ValueError): make_server(console, 0, host='0.0.0.0')
 
 
+def test_workbench_exposes_modes_resizers_and_global_safety(console_server):
+    console,base=console_server
+    page=requests.get(base+'/',timeout=3).text
+    assert console.token in page
+    for mode in ('dynamic','static','cameras','library'):
+        assert f'data-mode="{mode}"' in page
+    for identifier in ('controlResize','drawerResize','toggleDrawer','ready','dynamicStop','stop','runsPane','replayVideo'):
+        assert f'id="{identifier}"' in page
+    assert "localStorage.setItem" in page and 'padding:10px 12px 28px' in page
+
+
+def test_mock_dual_camera_preview_is_read_only_and_stops(console_server,monkeypatch):
+    from panda_cable_grasp.real_nero import cameras,robot
+    console,base=console_server
+    def forbidden(*args,**kwargs): pytest.fail('mock preview must not construct hardware')
+    monkeypatch.setattr(cameras,'TopD436Camera',forbidden)
+    monkeypatch.setattr(cameras,'create_wrist_camera',forbidden)
+    monkeypatch.setattr(robot,'RealNeroBackend',forbidden)
+    console.dynamic_status={'detected':True,'speed_m_s':99.}
+    assert post(console,base,'dual-camera-preview').status_code==202
+    state=wait_for(console,lambda s:all(s['dual_camera_status'][k]['active'] for k in ('top','wrist')))
+    assert state['pending'] is None and state['task']=='dual-camera-preview' and state['dynamic_status'] is None
+    assert state['dual_camera_status']['top']['center_depth_mm']==pytest.approx(350.)
+    assert state['dual_camera_status']['wrist']['center_depth_mm']==pytest.approx(180.)
+    for route in ('dynamic-image','wrist-image'):
+        response=requests.get(base+'/api/'+route,timeout=3)
+        assert response.status_code==200 and response.headers['Content-Type']=='image/jpeg' and response.content[:2]==b'\xff\xd8'
+    assert post(console,base,'track-preview',{'duration_s':1}).status_code==409
+    assert post(console,base,'stop-dynamic').status_code==200
+    state=wait_for(console,lambda s:s['task'] is None)
+    assert all(not state['dual_camera_status'][k]['active'] for k in ('top','wrist'))
+    assert requests.get(base+'/api/wrist-image',timeout=3).status_code==404
+    assert state['history'][-1]['result']=='stopped' and not console.output_root.exists()
+
+
+@pytest.mark.parametrize('action',['track-only','track-preview'])
+def test_mock_dynamic_wrist_fusion(console_server,monkeypatch,action):
+    from panda_cable_grasp.real_nero import cameras,robot
+    console,base=console_server
+    def forbidden(*args,**kwargs): pytest.fail('mock fusion must not construct hardware')
+    monkeypatch.setattr(cameras,'TopD436Camera',forbidden)
+    monkeypatch.setattr(cameras,'create_wrist_camera',forbidden)
+    monkeypatch.setattr(robot,'RealNeroBackend',forbidden)
+    assert post(console,base,action,{'confirm':'YES','duration_s':2,'use_wrist_fusion':True}).status_code==202
+    if action=='track-only':
+        state=wait_for(console,lambda s:s['pending'] is not None)
+        assert post(console,base,'confirm',{'confirm':'YES','id':state['pending']['id']}).status_code==200
+    state=wait_for(console,lambda s:s['wrist_frame_available'] and s['dynamic_status'] is not None)
+    assert state['wrist_calibration_reviewed'] and state['wrist_fusion_active']
+    if action=='track-preview': assert state['pending'] is None
+    assert state['dynamic_status']['detection_source']=='union'
+    assert requests.get(base+'/api/wrist-image',timeout=3).status_code==200
+    assert requests.get(base+'/api/dynamic-image',timeout=3).status_code==200
+    assert post(console,base,'stop-dynamic').status_code==200
+    wait_for(console,lambda s:s['task'] is None)
+
+
+def test_dual_preview_real_path_uses_injected_rig_and_closes(console_server,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from panda_cable_grasp.real_nero import cameras,robot
+    console,base=console_server; console.mock=False; events=[]
+    monkeypatch.setattr(robot,'RealNeroBackend',lambda *args,**kwargs:pytest.fail('robot must not be constructed'))
+    monkeypatch.setattr(cameras,'TopD436Camera',lambda cfg:'fake_top')
+    monkeypatch.setattr(cameras,'create_wrist_camera',lambda cfg:'fake_wrist')
+    class Rig:
+        def __init__(self,top,wrist):
+            assert (top,wrist)==('fake_top','fake_wrist'); self.lock=threading.Lock()
+            def frame(depth,usb): return SimpleNamespace(bgr=np.zeros((480,640,3),np.uint8),
+                depth_mm=np.full((480,640),depth,np.float32),usb_type=usb,frame_seq=1)
+            self.frames={'top':frame(300.,'3.2'),'wrist':frame(150.,'3.2')}
+        def start(self): events.append('start')
+        def stats(self): return {n:{'fps':30.,'timeout':False,'error':None} for n in ('top','wrist')}
+        def close(self): events.append('close')
+    monkeypatch.setattr(cameras,'DualCameraRig',Rig)
+    assert post(console,base,'dual-camera-preview').status_code==202
+    state=wait_for(console,lambda s:all(s['dual_camera_status'][n]['active'] for n in ('top','wrist')))
+    assert state['dual_camera_status']['wrist']['center_depth_mm']==pytest.approx(150.)
+    assert state['dual_camera_status']['top']['fps']==30.
+    assert post(console,base,'stop-dynamic').status_code==200
+    wait_for(console,lambda s:s['task'] is None)
+    assert events==['start','close']
+
+
 def test_history_runs_and_range_requests(console_server, tmp_path):
     console,base=console_server; console.output_root=tmp_path
     for name in ('dyn_old','dyn_new','dyn_missing'):

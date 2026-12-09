@@ -26,6 +26,7 @@ from ..safety import EstopLatch
 OUTPUT_ROOT = Path('C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage4')
 MOTION = {'hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'}
 DYNAMIC = {'track-preview', 'track-only', 'dynamic-grasp'}
+DUAL_PREVIEW = 'dual-camera-preview'
 _RUN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 _EXPORT_NAME = re.compile(r'^curated_\d{8}_\d{6}_[0-9a-f]{8}\.zip$')
 _DEFAULT_META = {'category':'未分类','tags':[],'starred':False,'note':''}
@@ -232,6 +233,9 @@ class Console:
         self.stop_event = threading.Event()
         self.dynamic_jpeg = None
         self.dynamic_status = None
+        self.wrist_jpeg = None
+        self.wrist_fusion_active = False
+        self.dual_camera_status = {name:{'active':False,'fps':0.,'usb_type':None,'center_depth_mm':None,'error':None} for name in ('top','wrist')}
 
     def log(self, text):
         with self.lock:
@@ -245,6 +249,10 @@ class Console:
                     'preview': self.preview, 'monitor': self.monitor, 'history': list(self.history),
                     'preview_revision': self.preview_dir.name if self.preview_dir else None,
                     'dynamic_status': self.dynamic_status,
+                    'dual_camera_status': {name:dict(value) for name,value in self.dual_camera_status.items()},
+                    'wrist_calibration_reviewed':self.cfg.wrist_calibration_reviewed,
+                    'wrist_fusion_active':self.wrist_fusion_active,
+                    'wrist_frame_available':self.wrist_jpeg is not None,
                     'logs': self.logs, 'pending': dict(self.pending) if self.pending else None,
                     'mock': self.mock}
 
@@ -301,6 +309,8 @@ class Console:
             if action == 'go-ready' and type(payload.get('open_gripper', True)) is not bool:
                 raise ValueError('open_gripper 必须为布尔值')
             if action in DYNAMIC:
+                if type(payload.get('use_wrist_fusion',False)) is not bool: raise ValueError('invalid wrist fusion flag')
+                if payload.get('use_wrist_fusion',False) and (not self.cfg.wrist_calibration_reviewed or self.cfg.T_flange_wrist is None): raise ValueError('reviewed wrist calibration required')
                 duration = payload.get('duration_s', 15.)
                 velocity = payload.get('max_vel_rad_s', .80)
                 lead = payload.get('lead_time_s', .05)
@@ -311,11 +321,16 @@ class Console:
                 from ..dynamic_grasp import DynamicGraspConfig
                 DynamicGraspConfig(max_vel_rad_s=velocity,lead_time_s=lead, **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload})
                 self.stop_event.clear()
-                self.dynamic_jpeg = self.dynamic_status = None
+                self.dynamic_jpeg = self.dynamic_status = self.wrist_jpeg = None
+            if action == DUAL_PREVIEW:
+                self.stop_event.clear(); self.dynamic_jpeg=self.wrist_jpeg=None
+                self.dynamic_status=None
+                self.dual_camera_status={name:{'active':False,'fps':0.,'usb_type':None,'center_depth_mm':None,'error':None} for name in ('top','wrist')}
             if action == 'preview':
                 self.preview = self.preview_dir = None
             stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
             self.task = action
+            self.wrist_fusion_active = action in DYNAMIC and payload.get('use_wrist_fusion',False)
             self.phase = action
             self.active_run_id = ('dyn_'+stamp if action in DYNAMIC else 'day2_console_'+stamp if action=='preview' else
                                   self.preview_dir.name if action in ('hover','grasp') and self.preview_dir else None)
@@ -323,7 +338,7 @@ class Console:
 
     def stop_dynamic(self):
         with self.lock:
-            if self.task not in DYNAMIC: raise RuntimeError('没有动态任务运行')
+            if self.task not in DYNAMIC | {DUAL_PREVIEW}: raise RuntimeError('没有动态任务运行')
             self.stop_event.set()
             if self.pending_event: self.pending_event.set()
 
@@ -331,6 +346,9 @@ class Console:
         with self.lock:
             self.dynamic_jpeg = jpeg
             self.dynamic_status = status
+
+    def wrist_frame(self, jpeg):
+        with self.lock: self.wrist_jpeg=jpeg
 
     def _worker(self, action, payload, stamp):
         original_out, original_err = sys.stdout, sys.stderr
@@ -340,11 +358,14 @@ class Console:
                  'result': 'error', 'closed_width_mm': None, 'max_tracking_error_rad': None, 'artifact_dir': None}
         try:
             self.log(f'\n[{stamp}] {action} 开始\n')
-            if self.mock:
+            if action==DUAL_PREVIEW:
+                result=self._dual_camera_preview()
+            elif self.mock:
                 result = self._mock_action(action, payload, stamp)
             else:
                 result = self._real_action(action, payload, stamp)
             if isinstance(result, dict):
+                entry['top_wrist_diff_mm'] = result.get('top_wrist_diff_mm')
                 entry['artifact_dir'] = result.get('run_dir') or result.get('artifact_dir')
                 width = result.get('closed_gripper_width_m')
                 if width is not None: entry['closed_width_mm'] = float(width)*1000
@@ -361,8 +382,64 @@ class Console:
             with self.lock:
                 self.history.append(entry)
                 self.task = None
+                self.wrist_fusion_active = False
                 self.phase = None
                 self.active_run_id = None
+
+    def _dual_camera_preview(self):
+        import cv2
+        import numpy as np
+        rig=None; started=time.monotonic(); counter=0; last_seq={}
+        try:
+            if not self.mock:
+                from ..cameras import DualCameraRig, TopD436Camera, create_wrist_camera
+                rig=DualCameraRig(TopD436Camera(self.cfg),create_wrist_camera(self.cfg))
+                rig.start()
+            while not self.stop_event.is_set():
+                counter+=1; now=time.monotonic()
+                if self.mock:
+                    frames={}
+                    for name in ('top','wrist'):
+                        image=np.full((480,640,3), (225,235,245) if name=='top' else (240,230,220),np.uint8)
+                        depth=np.full((480,640),350. if name=='top' else 180.,np.float32)
+                        frames[name]=(image,depth,'MOCK',counter,10.)
+                else:
+                    with rig.lock: snapshot=dict(rig.frames)
+                    stats=rig.stats(); frames={}
+                    for name in ('top','wrist'):
+                        info=stats[name]
+                        if info['error']: raise RuntimeError(f'{name}: {info["error"]}')
+                        if info['timeout'] and now-started>3.: raise RuntimeError(f'{name}: 相机帧超时')
+                        frame=snapshot.get(name)
+                        if frame is not None and not info['timeout']:
+                            frames[name]=(frame.bgr,frame.depth_mm,frame.usb_type,frame.frame_seq,info['fps'])
+                for name,(bgr,depth,usb,seq,fps) in frames.items():
+                    if last_seq.get(name)==seq: continue
+                    last_seq[name]=seq; image=np.asarray(bgr).copy(); depth=np.asarray(depth)
+                    h,w=image.shape[:2]; cy,cx=depth.shape[0]//2,depth.shape[1]//2
+                    sample=depth[max(0,cy-5):cy+5,max(0,cx-5):cx+5]
+                    valid=sample[np.isfinite(sample)&(sample>0)]
+                    center=float(np.median(valid)) if valid.size else None
+                    ok,jpeg=cv2.imencode('.jpg',image)
+                    if not ok: raise RuntimeError(f'{name}: JPEG 编码失败')
+                    state={'active':True,'fps':float(fps),'usb_type':str(usb),'center_depth_mm':center,'error':None}
+                    with self.lock:
+                        if name=='top': self.dynamic_jpeg=jpeg.tobytes()
+                        else: self.wrist_jpeg=jpeg.tobytes()
+                        self.dual_camera_status[name]=state
+                self.stop_event.wait(.1 if self.mock else .03)
+            return {'status':'stopped','tx_frames':0}
+        except Exception as exc:
+            with self.lock:
+                for state in self.dual_camera_status.values(): state['error']=str(exc)
+            raise
+        finally:
+            try:
+                if rig is not None: rig.close()
+            finally:
+                with self.lock:
+                    for state in self.dual_camera_status.values(): state['active']=False
+                    self.dynamic_jpeg=self.wrist_jpeg=None
 
     def catalog_list(self, scope):
         if scope not in ('active','trash'): raise ValueError('invalid scope')
@@ -453,7 +530,8 @@ class Console:
             from ..dynamic_grasp import track_preview
             folder = self.output_root / ('dyn_' + stamp)
             result = track_preview(self.cfg, folder, duration_s=payload.get('duration_s',15.),
-                                   stop_event=self.stop_event, frame_callback=self.dynamic_frame,lead_time_s=payload.get('lead_time_s',.05))
+                                   stop_event=self.stop_event, frame_callback=self.dynamic_frame,lead_time_s=payload.get('lead_time_s',.05),
+                                   use_wrist_fusion=payload.get('use_wrist_fusion',False), wrist_frame_callback=self.wrist_frame)
             return {**result, 'artifact_dir': str(folder)}
         if action in {'track-only', 'dynamic-grasp'}:
             from ..dynamic_grasp import DynamicGraspConfig, run_dynamic_grasp
@@ -461,9 +539,10 @@ class Console:
             return run_dynamic_grasp(self.cfg, folder, track_only=action=='track-only',
                 duration_s=payload.get('duration_s',15.),
                 dyn_cfg=DynamicGraspConfig(max_vel_rad_s=payload.get('max_vel_rad_s',.80),lead_time_s=payload.get('lead_time_s',.05),
+                    use_wrist_fusion=payload.get('use_wrist_fusion',False),
                     **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload}),
                 claim_idle_ethernet=True, confirm_fn=self.operator_confirmation,
-                stop_event=self.stop_event, frame_callback=self.dynamic_frame)
+                stop_event=self.stop_event, frame_callback=self.dynamic_frame, wrist_frame_callback=self.wrist_frame)
         if action == 'preview':
             folder = self.output_root / ('day2_console_' + stamp)
             try:
@@ -556,6 +635,9 @@ class Console:
                     x=-.31+.025*math.sin(elapsed*2); v=.05*math.cos(elapsed*2)
                     tcp=[-.30,.20,.09]; raw=[x,.22,.006]
                     snap={'phase':phase,'detected':True,'raw_target_xyz':[x,.22,.006],
+                          'detection_source':'union' if self.wrist_fusion_active else 'top',
+                          'top_raw_xy':[x,.22], 'wrist_raw_xy':[x,.22] if self.wrist_fusion_active else None,
+                          'top_wrist_diff_mm':0. if self.wrist_fusion_active else None,
                           'pred_target_xyz':[x+v*payload.get('lead_time_s',.05),.22,.006],'target_changed':n==0,
                           'cable_vel_xy':[v,0.], 'speed_m_s':abs(v), 'grasp_yaw':0.,
                           'tcp_xyz':tcp,'raw_xy_err_m':math.hypot(tcp[0]-raw[0],tcp[1]-raw[1]),
@@ -565,9 +647,12 @@ class Console:
                     f.write(json.dumps(snap)+'\n'); f.flush()
                     image=np.zeros((360,640,3),np.uint8); center=(int(320+(x+.31)*3000),180)
                     cv2.line(image,(center[0]-60,180),(center[0]+60,180),(0,220,0),12)
-                    cv2.putText(image,f'MOCK {phase}  {abs(v)*100:.1f} cm/s',(12,28),cv2.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),1)
                     writer.write(image); ok,jpeg=cv2.imencode('.jpg',image)
                     if ok: self.dynamic_frame(jpeg.tobytes(),snap)
+                    if self.wrist_fusion_active:
+                        wrist=image.copy()
+                        ok,wrist_jpeg=cv2.imencode('.jpg',wrist)
+                        if ok: self.wrist_frame(wrist_jpeg.tobytes())
                     n+=1; self.stop_event.wait(.1)
             if self.stop_event.is_set(): result['status']='stopped'
             return result
@@ -673,6 +758,9 @@ def make_server(console, port=8789, host='127.0.0.1'):
             if path == '/api/dynamic-image':
                 with console.lock: frame = console.dynamic_jpeg
                 if frame: return self.respond(200, frame, 'image/jpeg')
+            if path == '/api/wrist-image':
+                with console.lock: frame = console.wrist_jpeg
+                if frame: return self.respond(200, frame, 'image/jpeg')
             if path == '/api/preview-image':
                 with console.lock: folder = console.preview_dir
                 if folder and (folder/'target_preview.jpg').is_file():
@@ -708,7 +796,7 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 if path == '/api/cancel-confirm': console.cancel_confirmation(body.get('id')); return self.respond(200, {'ok':True})
                 if path == '/api/stop-dynamic': console.stop_dynamic(); return self.respond(200, {'ok':True})
                 action = path.removeprefix('/api/')
-                if path != '/api/'+action or action not in {'preview','monitor',*MOTION,*DYNAMIC}:
+                if path != '/api/'+action or action not in {'preview','monitor',DUAL_PREVIEW,*MOTION,*DYNAMIC}:
                     return self.respond(404, {'error':'not found'})
                 console.start(action, body)
                 return self.respond(202, {'ok':True})

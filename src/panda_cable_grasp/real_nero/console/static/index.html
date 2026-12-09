@@ -50,6 +50,7 @@
   --code-text: #c7d7ea;
 }
 * { box-sizing: border-box; }
+[hidden] { display:none !important; }
 html, body {
   height: 100%;
   margin: 0;
@@ -503,6 +504,11 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
   display: block;
 }
 .viewport img[hidden] { display: none; }
+.dual-display { display:grid; grid-template-columns:1fr 1fr; gap:8px; width:100%; padding:8px; }
+.dual-display[hidden] { display:none; }
+.dual-camera { min-width:0; color:#e2e8f0; font-size:12px; }
+.dual-camera img { width:100%; height:auto; max-height:46vh; object-fit:contain; }
+.dual-status { padding:6px; background:#17283c; overflow-wrap:anywhere; }
 .empty-view {
   color: #5b7088;
   text-align: center;
@@ -657,12 +663,57 @@ td {
   aside.sidebar { width: 280px; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* Workbench shell: the existing controls and replay player keep their IDs. */
+header { height:52px; padding:0 8px; gap:5px; }
+header .brand { flex:0 0 auto; margin:0; }
+header h1 { font-size:14px; }
+header button { padding:6px 8px; font-size:12px; }
+.header-kpis { display:flex; align-items:center; gap:4px; min-width:0; flex:1; overflow-x:auto; scrollbar-width:none; }
+.header-kpis::-webkit-scrollbar { display:none; }
+.header-kpi { flex:none; border:1px solid var(--border); background:var(--bg-2); border-radius:14px; padding:4px 7px; font-size:11px; white-space:nowrap; color:var(--muted); }
+.header-kpi strong { color:var(--text); font-variant-numeric:tabular-nums; }
+.mode-nav { order:0; flex:none; width:140px; background:var(--bg-1); border-right:1px solid var(--border); display:flex; flex-direction:column; gap:5px; padding:8px 5px; }
+.mode-nav.collapsed { width:54px; }
+.mode-nav button { justify-content:flex-start; border:0; background:transparent; padding:9px 8px; overflow:hidden; }
+.mode-nav button.active { background:var(--bg-3); color:var(--accent); }
+.mode-nav .mode-icon { font-size:17px; flex:none; width:24px; }
+.mode-nav.collapsed .mode-label { display:none; }
+main.stage { order:1; flex:1; min-width:0; min-height:0; overflow:hidden; padding:8px; gap:0; }
+aside.sidebar { order:3; width:var(--control-width,290px); min-height:0; padding:10px; border-left:1px solid var(--border); border-right:0; transition:none; }
+aside.sidebar.collapsed { width:0; padding:0; border:0; }
+.resize-control { order:2; width:6px; cursor:ew-resize; flex:none; background:var(--bg-0); touch-action:none; }
+.resize-control:hover,.resize-drawer:hover { background:var(--accent); }
+.workspace.controls-collapsed .resize-control { display:none; }
+.kpi-grid { display:none; }
+.stage-card { flex:1; min-height:0; }
+.stage-card[hidden], .library-mode .drawer, .library-mode .resize-drawer { display:none; }
+.stage-bar { padding:5px 9px; flex:none; }
+.viewport { flex:1; min-height:0; max-height:none; }
+.viewport img { max-height:none; }
+.dual-display { height:100%; min-height:0; }
+.dual-camera { display:flex; flex-direction:column; min-height:0; }
+.dual-camera img { height:100%; max-height:none; min-height:0; }
+.resize-drawer { flex:none; height:7px; cursor:ns-resize; touch-action:none; background:var(--bg-0); }
+.drawer { flex:none; height:var(--drawer-height,220px); min-height:0; overflow:hidden; }
+.drawer.collapsed { height:40px; }
+.drawer.collapsed > .tab-pane { display:none; }
+.drawer .tab-bar { flex:none; min-height:39px; }
+.drawer .tab-pane { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; padding:6px; }
+.drawer .tab-pane[hidden] { display:none; }
+.drawer pre.codebox { flex:1; height:auto; min-height:0; overflow-y:auto; box-sizing:border-box; padding:10px 12px 28px; }
+.drawer #log { height:auto; padding:10px 12px 28px; }
+.drawer .table-wrap { flex:1; min-height:0; max-height:none; }
+.library-stage { flex:1; min-height:0; overflow:hidden; background:var(--bg-1); border:1px solid var(--border); border-radius:var(--radius); }
+.library-stage[hidden] { display:none; }
+.library-stage .tab-pane { height:100%; display:flex; flex-direction:column; min-height:0; overflow:hidden; padding:12px; gap:8px; }
+.library-stage .table-wrap { flex:1; min-height:0; max-height:none; }
+.context-card[hidden], .safety-note[hidden] { display:none; }
+@media (max-width:1100px) { header h1 { display:none; } header .pill { padding:4px; font-size:10px; } }
 </style>
 </head>
 <body>
 <div class="app">
   <header>
-    <button class="btn-ghost" id="toggleSidebar" title="折叠或展开左侧控制栏">◀ 控制栏</button>
     <div class="brand">
       <span class="brand-dot"></span>
       <h1>NERO 本地操作控制台</h1>
@@ -670,25 +721,42 @@ td {
     </div>
     <span class="pill" id="task">连接中…</span>
     <span class="pill" id="estop">急停未知</span>
+    <div class="header-kpis" id="headerKpis" aria-label="实时指标">
+      <span class="header-kpi">FPS <strong id="headFps">--</strong></span><span class="header-kpi">速度 <strong id="headSpeed">--</strong></span>
+      <span class="header-kpi">工作区 <strong id="headWorkspace">--</strong></span><span class="header-kpi">阶段 <strong id="headPhase">--</strong></span>
+      <span class="header-kpi">来源 <strong id="headSource">--</strong></span><span class="header-kpi">TW <strong id="headTw">--</strong></span>
+      <span class="header-kpi">距离 <strong id="headDistance">--</strong></span><span class="header-kpi">角度 <strong id="headYaw">--</strong></span>
+    </div>
+    <button class="btn-ghost" id="toggleSidebar" title="折叠或展开右侧控制栏">收起控制栏</button>
     <button id="toggleTheme" class="btn-ghost" title="切换浅色/深色主题">🌙 深色</button>
-    <button id="monitor" class="btn-ghost">只读查状态</button>
+    <button id="ready" class="btn-primary">一键松手复位 (Go Ready)</button>
+    <button id="dynamicStop" class="btn-amber">停止当前</button>
     <button id="reset">解除软急停</button>
     <button class="btn-estop" id="stop">软急停 (E-STOP)</button>
   </header>
 
   <div class="workspace">
+    <nav class="mode-nav" id="modeNav" aria-label="工作模式">
+      <button id="toggleNav" title="折叠模式导航"><span class="mode-icon">☰</span><span class="mode-label">折叠导航</span></button>
+      <button data-mode="dynamic" class="active" title="动态抓取"><span class="mode-icon">🎯</span><span class="mode-label">动态抓取</span></button>
+      <button data-mode="static" title="静态抓取"><span class="mode-icon">📌</span><span class="mode-label">静态抓取</span></button>
+      <button data-mode="cameras" title="双摄与状态"><span class="mode-icon">📷</span><span class="mode-label">双摄与状态</span></button>
+      <button data-mode="library" title="录像库"><span class="mode-icon">🎬</span><span class="mode-label">录像库</span></button>
+    </nav>
     <aside class="sidebar" id="sidebar">
       <div id="error" class="error-banner"></div>
+      <details class="card context-card" data-context="cameras" open><summary><span>只读相机预览</span><span class="chev">▶</span></summary>
+        <div class="card-body"><button id="dualPreview" class="btn-primary">双摄实时画面（顶视+腕部）</button><button id="monitor" class="btn-ghost">只读查状态</button><div id="dualFeedback" class="tab-meta">不控制机械臂，不录制腕部视频</div></div>
+      </details>
 
-      <details class="card" open>
+      <details class="card context-card" data-context="dynamic static" open>
         <summary><span>通用复位（静态 / 动态共用）</span><span class="chev">▶</span></summary>
         <div class="card-body">
           <label class="check-row"><input type="checkbox" id="open" checked> 复位前先张开夹爪放下绳子</label>
-          <button id="ready" class="btn-primary">一键松手复位 (Go Ready)</button>
         </div>
       </details>
 
-      <details class="card" open>
+      <details class="card context-card" data-context="dynamic" open>
         <summary><span>动态追绳 / 动态抓绳（方向 A）</span><span class="chev">▶</span></summary>
         <div class="card-body">
           <div class="field">
@@ -708,14 +776,14 @@ td {
             <div class="field-head"><span>持续时长（秒）</span></div>
             <input id="dynDuration" type="number" min="1" max="120" value="15">
           </div>
+          <label><input id="wristFusion" type="checkbox"> 启用顶视+腕部双摄融合</label>
           <button id="trackPreview" class="btn-primary">A1. 实时视觉测速（只读）</button>
           <button id="trackOnly">A2. 悬空闭环追绳（9 cm）</button>
           <button id="dynamicGrasp" class="btn-emerald">A3. 动态时机抓绳</button>
-          <button id="dynamicStop" class="btn-amber">软停止动态任务</button>
         </div>
       </details>
 
-      <details class="card" open>
+      <details class="card context-card" data-context="static" open>
         <summary><span>静态抓绳工作流</span><span class="chev">▶</span></summary>
         <div class="card-body">
           <button id="preview" class="btn-primary">1. 预览目标 (Preview)</button>
@@ -723,10 +791,11 @@ td {
             <button id="hover">2a. 悬停测试</button>
             <button id="grasp" class="btn-emerald">2b. 执行抓取</button>
           </div>
+          <div id="staticSummary" class="tab-meta">等待预检</div>
         </div>
       </details>
 
-      <details class="card">
+      <details class="card context-card" data-context="cameras" open>
         <summary><span>机械臂最新只读状态</span><span class="chev">▶</span></summary>
         <div class="card-body">
           <div class="kv-grid" id="robotKv">
@@ -739,6 +808,7 @@ td {
         软急停通过软件锁存生效，不保证物理制动时限；紧急情况请立即按实体 / NERO 网页红急停。请勿与其他终端 CLI 并发占用 CAN 或相机。
       </div>
     </aside>
+    <div id="controlResize" class="resize-control" role="separator" aria-orientation="vertical" title="拖动调整控制栏宽度"></div>
 
     <main class="stage">
       <!-- 6 Live Numeric KPI Cards -->
@@ -792,6 +862,10 @@ td {
         </div>
         <div class="preview-banner" id="previewBanner" hidden></div>
         <div class="viewport">
+          <div class="dual-display" id="dualDisplay" hidden>
+            <div class="dual-camera"><div id="topCameraStatus" class="dual-status">顶视 D436 · 等待画面</div><img id="dualTopImage" alt="顶视 D436 实时画面"></div>
+            <div class="dual-camera"><div id="wristCameraStatus" class="dual-status">腕部 D405 · 等待画面</div><img id="dualWristImage" alt="腕部 D405 实时画面"></div>
+          </div>
           <img id="dynamicImage" alt="实时追踪画面" hidden>
           <img id="image" alt="静态目标预览" hidden>
           <div id="emptyView" class="empty-view">
@@ -801,16 +875,18 @@ td {
         </div>
       </section>
 
+      <section id="libraryStage" class="library-stage" hidden aria-label="录像库"></section>
+      <div id="drawerResize" class="resize-drawer" role="separator" aria-orientation="horizontal" title="拖动调整日志高度"></div>
+
       <!-- Bottom Tabbed Drawer -->
       <section class="drawer">
         <div class="tab-bar">
           <div class="tabs">
             <button class="tab-btn active" data-tab="logPane">实时日志</button>
             <button class="tab-btn" data-tab="historyPane">本次会话记录</button>
-            <button class="tab-btn" data-tab="runsPane">录像回放</button>
             <button class="tab-btn" data-tab="rawPane">原始遥测 JSON</button>
           </div>
-          <div class="log-controls"><label><input type="checkbox" id="logAuto" checked> 自动滚到底部</label><button id="logBottom" type="button">跳到末尾</button><span class="tab-meta" id="counts"></span></div>
+          <div class="log-controls"><label><input type="checkbox" id="logAuto" checked> 自动滚到底部</label><button id="logBottom" type="button">跳到末尾</button><button id="toggleDrawer" type="button">收起日志</button><span class="tab-meta" id="counts"></span></div>
         </div>
         <div class="tab-pane" id="logPane">
           <pre id="log" class="codebox"></pre>
@@ -825,6 +901,7 @@ td {
                   <th>结果</th>
                   <th>闭合 (mm)</th>
                   <th>最大误差 (rad)</th>
+                  <th>双摄差中位 / P90 (mm)</th>
                   <th>产物目录</th>
                 </tr>
               </thead>
@@ -869,7 +946,7 @@ td {
 <script>
 const token = __TOKEN_JSON__;
 const $ = id => document.getElementById(id);
-let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', lastTask = null;
+let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', lastTask = null, fusionInitialized = false;
 let replayRequest = 0;
 let catalogRuns=[], visibleRuns=[], selectedRuns=new Set(), currentRun=null, catalogScope='active';
 let catalogRequest=0;
@@ -998,10 +1075,58 @@ $('replayRestore').onclick=()=>replayRemove('restore');
 $('replayPurge').onclick=()=>replayRemove('purge');
 refreshRuns();
 
+// Move the existing catalog into a full-size workspace; its player and handlers stay intact.
+$('libraryStage').appendChild($('runsPane'));
+let activeMode='dynamic';
+const workspace=document.querySelector('.workspace'), stage=document.querySelector('main.stage');
+const drawer=document.querySelector('.drawer'), stageCard=document.querySelector('.stage-card');
+stage.prepend($('error'));
+function preference(key, fallback) { try { return localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; } }
+function savePreference(key,value) { try { localStorage.setItem(key,String(value)); } catch (_) {} }
+function controlsCollapsed(collapsed) {
+  $('sidebar').classList.toggle('collapsed',collapsed);
+  workspace.classList.toggle('controls-collapsed',collapsed);
+  $('toggleSidebar').textContent=collapsed?'展开控制栏':'收起控制栏';
+}
+function chooseMode(mode) {
+  activeMode=mode;
+  document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));
+  document.querySelectorAll('.context-card').forEach(c=>{ c.hidden=!c.dataset.context.split(' ').includes(mode); });
+  stage.classList.toggle('library-mode',mode==='library');
+  stageCard.hidden=mode==='library'; $('libraryStage').hidden=mode!=='library'; $('runsPane').hidden=mode!=='library';
+  controlsCollapsed(mode==='library' || preference('nero-control-collapsed','false')==='true');
+  if(mode==='static') setView('static'); else if(mode!=='library') setView('dynamic');
+  if(mode==='library') refreshRuns();
+  updateMediaVisibility();
+}
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>chooseMode(b.dataset.mode));
+$('toggleNav').onclick=()=>{ const folded=$('modeNav').classList.toggle('collapsed'); savePreference('nero-nav-collapsed',folded); };
+$('modeNav').classList.toggle('collapsed',preference('nero-nav-collapsed','false')==='true');
+const width=Math.min(460,Math.max(220,Number(preference('nero-control-width','290'))||290));
+document.documentElement.style.setProperty('--control-width',width+'px');
+const drawerHeight=Math.min(650,Math.max(100,Number(preference('nero-drawer-height','220'))||220));
+document.documentElement.style.setProperty('--drawer-height',drawerHeight+'px');
+function setDrawerCollapsed(collapsed) { drawer.classList.toggle('collapsed',collapsed); $('toggleDrawer').textContent=collapsed?'展开日志':'收起日志'; savePreference('nero-drawer-collapsed',collapsed); }
+setDrawerCollapsed(preference('nero-drawer-collapsed','false')==='true');
+$('toggleDrawer').onclick=()=>setDrawerCollapsed(!drawer.classList.contains('collapsed'));
+function resizeWithPointer(handle, update) {
+  handle.addEventListener('pointerdown',event=>{ event.preventDefault(); handle.setPointerCapture(event.pointerId); });
+  handle.addEventListener('pointermove',event=>{ if(handle.hasPointerCapture(event.pointerId)) update(event); });
+}
+resizeWithPointer($('controlResize'),event=>{
+  const value=Math.min(460,Math.max(220,Math.round(workspace.getBoundingClientRect().right-event.clientX)));
+  document.documentElement.style.setProperty('--control-width',value+'px'); savePreference('nero-control-width',value);
+});
+resizeWithPointer($('drawerResize'),event=>{
+  const value=Math.min(Math.max(100,stage.clientHeight-100),Math.max(100,Math.round(stage.getBoundingClientRect().bottom-event.clientY)));
+  document.documentElement.style.setProperty('--drawer-height',value+'px'); savePreference('nero-drawer-height',value);
+  if(drawer.classList.contains('collapsed')) setDrawerCollapsed(false);
+});
+
 // Sidebar collapse & theme toggle
 $('toggleSidebar').onclick = () => {
-  const collapsed = $('sidebar').classList.toggle('collapsed');
-  $('toggleSidebar').textContent = collapsed ? '▶ 控制栏' : '◀ 控制栏';
+  const collapsed = !$('sidebar').classList.contains('collapsed');
+  controlsCollapsed(collapsed); savePreference('nero-control-collapsed',collapsed);
 };
 $('toggleTheme').onclick = () => {
   const dark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -1027,11 +1152,13 @@ $('viewStaticBtn').onclick = () => setView('static');
 function updateMediaVisibility() {
   const hasDyn = !!status.dynamic_status;
   const hasStatic = !!previewId;
-  const showDyn = activeView === 'dynamic' && hasDyn;
+  const showDual = activeView === 'dynamic' && (activeMode === 'cameras' || status.task === 'dual-camera-preview' || status.wrist_fusion_active);
+  const showDyn = activeView === 'dynamic' && hasDyn && !showDual;
   const showStatic = activeView === 'static' && hasStatic;
+  $('dualDisplay').hidden = !showDual;
   $('dynamicImage').hidden = !showDyn;
   $('image').hidden = !showStatic;
-  $('emptyView').hidden = showDyn || showStatic;
+  $('emptyView').hidden = showDyn || showStatic || showDual;
   const p = status.preview;
   const banner = $('previewBanner');
   if (activeView === 'static' && p) {
@@ -1051,12 +1178,13 @@ function updateMediaVisibility() {
     banner.hidden = true;
   }
 }
+chooseMode('dynamic');
 
 // Bottom Tabs
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.tab-pane').forEach(p => p.hidden = true);
+    document.querySelectorAll('.drawer .tab-pane').forEach(p => p.hidden = true);
     btn.classList.add('active');
     $(btn.dataset.tab).hidden = false;
   };
@@ -1150,11 +1278,12 @@ $('log').addEventListener('scroll', () => {
 });
 $('logBottom').onclick = () => { $('log').scrollTop = $('log').scrollHeight; };
 $('logAuto').onchange = () => { if ($('logAuto').checked) $('log').scrollTop = $('log').scrollHeight; };
-function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value), lead_time_s: Number($('dynLead').value) }; }
+function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value), lead_time_s: Number($('dynLead').value), use_wrist_fusion: $('wristFusion').checked }; }
 $('trackPreview').onclick = () => start('track-preview', dynArgs());
 $('trackOnly').onclick = () => start('track-only', dynArgs());
 $('dynamicGrasp').onclick = () => start('dynamic-grasp', dynArgs());
 $('dynamicStop').onclick = async () => { try { await post('stop-dynamic'); } catch (e) { showError(e); } };
+$('dualPreview').onclick = async () => { try { await post(status.task==='dual-camera-preview' ? 'stop-dynamic' : 'dual-camera-preview'); } catch(e) { showError(e); } };
 $('stop').onclick = async () => { try { await post('estop/trigger'); } catch (e) { showError(e); } };
 $('reset').onclick = async () => {
   if (!await confirmAction('解除软急停前，请确认机械臂静止、夹爪安全且周围无障碍物。', true)) return;
@@ -1162,7 +1291,15 @@ $('reset').onclick = async () => {
 };
 
 function renderKpis(ds) {
-  if (!ds) return;
+  if (!ds) {
+    if (status.task === 'dual-camera-preview') {
+      const top=status.dual_camera_status?.top || {}, wrist=status.dual_camera_status?.wrist || {};
+      $('kpiFps').textContent=`${(Number(top.fps)||0).toFixed(1)} fps`;
+      $('kpiPts').textContent=`腕部 ${(Number(wrist.fps)||0).toFixed(1)} fps · 顶视 USB ${top.usb_type || '--'} / ${top.center_depth_mm == null ? '--' : Number(top.center_depth_mm).toFixed(1)} mm · 腕部 USB ${wrist.usb_type || '--'} / ${wrist.center_depth_mm == null ? '--' : Number(wrist.center_depth_mm).toFixed(1)} mm`;
+      $('kpiPhase').textContent='双摄预览'; $('kpiLost').textContent='来源 -- · 双摄差 --';
+    }
+    return;
+  }
   const spd = Number(ds.speed_m_s ?? 0) * 100;
   const vel = ds.vel_xy || ds.cable_vel_xy || [0, 0];
   $('kpiSpeed').textContent = `${spd.toFixed(1)} cm/s`;
@@ -1202,7 +1339,7 @@ function renderKpis(ds) {
 
   $('kpiPhase').textContent = ds.phase || (status.task ? status.task.toUpperCase() : 'IDLE');
   $('kpiPhase').className = 'kpi-val sm ' + (ds.phase === 'DESCEND' || ds.phase === 'CLOSE' ? 'good' : 'blue');
-  $('kpiLost').textContent = `连续丢帧 ${ds.lost_frames ?? 0}${ds.target_changed ? ' · 目标切换' : ''}`;
+  $('kpiLost').textContent = `来源 ${(ds.detection_source || 'none').toUpperCase()} · 双摄差 ${Number.isFinite(ds.top_wrist_diff_mm) ? ds.top_wrist_diff_mm.toFixed(1)+' mm' : '--'} · 丢帧 ${ds.lost_frames ?? 0}${ds.target_changed ? ' · 目标切换' : ''}`;
 }
 
 function renderRobotKv(m) {
@@ -1220,10 +1357,23 @@ function renderRobotKv(m) {
 }
 
 function render(s) {
+  if (!fusionInitialized) { $('wristFusion').checked = !!s.wrist_calibration_reviewed; fusionInitialized = true; }
+  $('wristFusion').disabled = !!s.task || !s.wrist_calibration_reviewed;
   status = s;
+  const ds=s.dynamic_status || {};
+  $('headFps').textContent=Number.isFinite(ds.fps) ? ds.fps.toFixed(1) : (s.dual_camera_status?.top?.active ? Number(s.dual_camera_status.top.fps).toFixed(1) : '--');
+  $('headSpeed').textContent=Number.isFinite(ds.speed_m_s) ? `${(ds.speed_m_s*100).toFixed(1)} cm/s` : '--';
+  $('headWorkspace').textContent=ds.detected ? (ds.in_annulus?'IN':'OUT') : '--';
+  $('headPhase').textContent=ds.phase || s.phase || 'IDLE';
+  $('headSource').textContent=(ds.detection_source || 'none').toUpperCase();
+  $('headTw').textContent=Number.isFinite(ds.top_wrist_diff_mm) ? `${ds.top_wrist_diff_mm.toFixed(1)} mm` : '--';
+  $('headDistance').textContent=Number.isFinite(ds.raw_xy_err_m) ? `${(ds.raw_xy_err_m*100).toFixed(1)} cm` : '--';
+  $('headYaw').textContent=Number.isFinite(ds.yaw_err_deg) ? `${ds.yaw_err_deg.toFixed(1)}°` : '--';
+  $('reset').hidden=!s.estop_latched;
+  $('staticSummary').textContent=s.preview ? (s.preview.executable ? '预检通过，可执行规划' : `预检未通过：${(s.preview.planning_error || []).join('；')}`) : '等待预检';
   if (lastTask && !s.task) refreshRuns();
   if (s.task && s.task !== lastTask) {
-    if (['track-preview', 'track-only', 'dynamic-grasp'].includes(s.task)) setView('dynamic');
+    if (['track-preview', 'track-only', 'dynamic-grasp', 'dual-camera-preview'].includes(s.task)) setView('dynamic');
     else if (s.task === 'preview') setView('static');
   }
   lastTask = s.task;
@@ -1241,7 +1391,16 @@ function render(s) {
   $('trackPreview').disabled = !!s.task;
   $('trackOnly').disabled = !!s.task || s.estop_latched;
   $('dynamicGrasp').disabled = !!s.task || s.estop_latched;
-  $('dynamicStop').disabled = !['track-preview', 'track-only', 'dynamic-grasp'].includes(s.task);
+  $('dynamicStop').disabled = !['track-preview', 'track-only', 'dynamic-grasp', 'dual-camera-preview'].includes(s.task);
+  $('dynamicStop').title = s.task && $('dynamicStop').disabled ? '此任务不支持软停止；紧急情况使用软急停' : '停止动态任务或双摄预览';
+  $('dualPreview').disabled=!!s.task && s.task!=='dual-camera-preview';
+  $('dualPreview').textContent=s.task==='dual-camera-preview'?'停止双摄预览':'双摄实时画面（顶视+腕部）';
+  for (const [name,id,label] of [['top','topCameraStatus','顶视 D436'],['wrist','wristCameraStatus','腕部 D405']]) {
+    const state=s.dual_camera_status?.[name] || {};
+    $(id).textContent=label;
+  }
+  const dualError=s.dual_camera_status?.top?.error || s.dual_camera_status?.wrist?.error;
+  $('dualFeedback').textContent=dualError || '不控制机械臂，不录制腕部视频';
 
   renderKpis(s.dynamic_status);
   renderRobotKv(s.monitor);
@@ -1279,6 +1438,7 @@ function render(s) {
       resText,
       row.closed_width_mm != null ? Number(row.closed_width_mm).toFixed(2) : '—',
       row.max_tracking_error_rad != null ? Number(row.max_tracking_error_rad).toFixed(4) : '—',
+      row.top_wrist_diff_mm?.count ? `${Number(row.top_wrist_diff_mm.median).toFixed(1)} / ${Number(row.top_wrist_diff_mm.p90).toFixed(1)}` : '—',
       row.artifact_dir || '—'
     ];
     cells.forEach((v, idx) => {
@@ -1310,9 +1470,15 @@ function render(s) {
 }
 
 setInterval(() => {
+  if (status.task==='dual-camera-preview') {
+    if(status.dual_camera_status?.top?.active) $('dualTopImage').src='/api/dynamic-image?v='+Date.now();
+    if(status.dual_camera_status?.wrist?.active) $('dualWristImage').src='/api/wrist-image?v='+Date.now();
+  }
   if (['track-preview', 'track-only', 'dynamic-grasp'].includes(status.task) && status.dynamic_status) {
     $('dynamicImage').src = '/api/dynamic-image?v=' + Date.now();
+    if (status.wrist_fusion_active) $('dualTopImage').src = '/api/dynamic-image?v=' + Date.now();
   }
+  if (status.wrist_fusion_active && status.wrist_frame_available) $('dualWristImage').src = '/api/wrist-image?v=' + Date.now();
 }, 100);
 
 async function poll() {
