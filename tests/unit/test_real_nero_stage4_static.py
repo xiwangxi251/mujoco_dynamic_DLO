@@ -233,7 +233,7 @@ def test_ready_recovers_small_limit_overshoot_and_rejects_outward(tmp_path, side
     outward=start.copy(); outward[0]+=side*.001
     with pytest.raises(SafetyError,match='joint=1.*q_rad=.*limits='):
         gov.trajectory_target(outward,start)
-    start[0]+=side*.051
+    start[0]+=side*.501
     with pytest.raises(SafetyError,match='joint=1.*q_rad=.*limits='):
         _ready_trajectory(cfg,Kin(),start)
 
@@ -331,7 +331,7 @@ def test_ready_pose_fk_and_trajectory_checks():
     assert np.allclose(samples[-1], cfg.ready_pose_q_rad)
     assert np.max(np.abs(np.diff(samples, axis=0)/.02)) <= .75
     assert np.max(np.abs(np.diff(samples, n=2, axis=0)/.02**2)) <= 1.80
-    start[0] = cfg.joint_max_rad[0] + .101
+    start[0] = cfg.joint_max_rad[0] + .551
     with pytest.raises(SafetyError, match='physical joint limit'): _ready_trajectory(cfg, k, start)
     class UnsafeInterior:
         lower, upper = k.lower, k.upper
@@ -513,9 +513,9 @@ def test_go_ready_offline_mock_order(monkeypatch, tmp_path, open_gripper):
 
 
 @pytest.mark.parametrize('start_z,ik_available,expected',[
-    (.02,True,['lift','open','ready']),(.08,True,['open','lift','ready']),
+        (.02,True,['lift','open','ready']),(.08,True,['open','ready']),
     (.14,True,['open','ready']),(.02,False,['ready','open']),
-    (.08,False,['open','ready']),(.08,'second',['open','lift','ready']),
+        (.08,False,['open','ready']),(.08,'second',['open','ready']),
     (.02,'bad_feedback',['lift','hold']),(.02,'servo_error',['lift','open','ready'])])
 def test_go_ready_low_lift_release_order_and_speed(monkeypatch,tmp_path,start_z,ik_available,expected):
     import dataclasses

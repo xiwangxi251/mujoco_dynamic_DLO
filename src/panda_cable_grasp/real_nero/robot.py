@@ -22,6 +22,7 @@ class RobotState:
     status_sequence: int = 0
     status_mono_ns: int = 0
     joint_mono_ns: int = 0
+    flange_mono_ns: int = 0
 
 class MockNeroBackend:
     def __init__(self): self.q=[0.]*7; self.width=.07
@@ -139,7 +140,8 @@ class RealNeroBackend:
             tcp_rpy=(rotation*Rotation.from_euler('xyz',offset[3:])).as_euler('xyz')
         tcp=[float(x) for x in [*tcp_xyz,*tcp_rpy]]
         joint_fresh=min(self._seen[name][1] for name in names[:4])
-        self._last_state=RobotState(list(j.msg),tcp,float(g.msg.value),str(s.msg.arm_status),str(s.msg.ctrl_mode),[bool(getattr(e,f'communication_status_joint_{i}')) for i in range(1,8)],[bool(getattr(e,f'joint_{i}_angle_limit')) for i in range(1,8)],fresh,time.time_ns(),float(j.hz),list(f.msg),"configured_offset_not_independently_verified",int(s.msg.motion_status),self._status_sequence,self._seen["status"][1],joint_fresh)
+        flange_fresh=min(self._seen[name][1] for name in names[4:])
+        self._last_state=RobotState(list(j.msg),tcp,float(g.msg.value),str(s.msg.arm_status),str(s.msg.ctrl_mode),[bool(getattr(e,f'communication_status_joint_{i}')) for i in range(1,8)],[bool(getattr(e,f'joint_{i}_angle_limit')) for i in range(1,8)],fresh,time.time_ns(),float(j.hz),list(f.msg),"configured_offset_not_independently_verified",int(s.msg.motion_status),self._status_sequence,self._seen["status"][1],joint_fresh,flange_fresh)
         return self._last_state
     def close(self):
         # If SDK disconnect fails, retain the output guard and lock rather than

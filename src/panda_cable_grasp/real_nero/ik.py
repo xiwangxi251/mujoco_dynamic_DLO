@@ -44,7 +44,7 @@ class NeroKinematics:
         rotation = sdk_rotation @ Rotation.from_euler('xyz', self.offset[3:]).as_matrix()
         return point, rotation
 
-    def solve(self, q_init, target_tcp_xyz, yaw_rad, *, trace_fn=None):
+    def solve(self, q_init, target_tcp_xyz, yaw_rad, *, trace_fn=None, max_seeds=None, max_iterations=500):
         q_init = np.asarray(q_init, dtype=float)
         target = np.asarray(target_tcp_xyz, dtype=float)
         if q_init.shape != (7,) or target.shape != (3,) or not np.isfinite(q_init).all() or not np.isfinite(target).all() or not np.isfinite(yaw_rad):
@@ -80,9 +80,13 @@ class NeroKinematics:
         best = None
         fallback = None
         fallback_score = float('inf')
+        if max_seeds is not None:
+            if type(max_seeds) is not int or max_seeds < 1: raise KinematicsError('invalid seed budget')
+            seeds=seeds[:max_seeds]
+        if type(max_iterations) is not int or not 1<=max_iterations<=500: raise KinematicsError('invalid iteration budget')
         for seed_index, seed in enumerate(seeds):
             q = seed.copy()
-            for iteration in range(500):
+            for iteration in range(max_iterations):
                 p, r = self.fk(q)
                 poserr = target - p
                 roterr = Rotation.from_matrix(desired @ r.T).as_rotvec()

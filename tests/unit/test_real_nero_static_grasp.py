@@ -32,6 +32,61 @@ def test_high_ready_fallback_allows_safe_arc_if_lift_unreachable():
     assert np.all(np.asarray(samples)>=cfg.joint_min_rad) and np.all(np.asarray(samples)<=cfg.joint_max_rad)
 
 
+def test_ready_at_eight_centimeters_skips_ik():
+    cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
+    kin=fake_kinematics(cfg,start,.08,.01)
+    def forbidden(*args,**kwargs): pytest.fail('high start must skip IK')
+    kin.solve=forbidden
+    assert len(_ready_plan(cfg,kin,start))==1
+
+
+def test_ready_recovers_wrist_from_measured_outside_soft_limit(tmp_path):
+    import time
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    start=np.asarray(cfg.ready_pose_q_rad).copy(); start[6]=1.70
+    class Kin:
+        lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+        upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self,q): return np.array([-.3,.2,.2]),np.eye(3)
+    samples=sg._ready_trajectory(cfg,Kin(),start)
+    assert np.allclose(sg._ready_plan(cfg,Kin(),start)[0][1],samples)
+    assert np.all(np.diff(samples[:,6])<=1e-12)
+    assert samples[-1,6]==pytest.approx(cfg.ready_pose_q_rad[6])
+    gov=sg._ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'estop'))
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=start.tolist(),host_mono_ns=time.perf_counter_ns())
+    gov.check(state,read_only=False)
+    for previous,target in zip(samples,samples[1:]):
+        gov.trajectory_target(target,previous)
+        gov.check(dataclasses.replace(state,q_rad=target.tolist(),host_mono_ns=time.perf_counter_ns()),read_only=False)
+    inward=start.copy(); inward[6]-=.02
+    outward=inward.copy(); outward[6]+=.001
+    with pytest.raises(SafetyError,match='joint=7.*q_rad=.*limits='):
+        gov.trajectory_target(outward,inward)
+    outside=start.copy(); outside[6]+=.001
+    with pytest.raises(SafetyError,match='joint=7.*q_rad=.*limits='):
+        gov.check(dataclasses.replace(state,q_rad=outside.tolist(),host_mono_ns=time.perf_counter_ns()),read_only=False)
+    too_far=start.copy(); too_far[6]=cfg.joint_max_rad[6]+.551
+    with pytest.raises(SafetyError,match='joint=7.*q_rad=.*limits='): sg._ready_plan(cfg,Kin(),too_far)
+
+
+@pytest.mark.parametrize('fault',['limit_errors','comm_errors'])
+def test_ready_recovery_refuses_faulted_feedback(tmp_path,fault):
+    import time
+    from panda_cable_grasp.real_nero.static_grasp import _ReadySafetyGovernor
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    from panda_cable_grasp.real_nero.safety import EstopLatch
+    cfg=dataclasses.replace(load_config(),read_only=False)
+    state=MockNeroBackend().state(); q=list(cfg.ready_pose_q_rad); q[6]=1.70
+    errors=[False]*7; errors[6]=True
+    state=dataclasses.replace(state,q_rad=q,host_mono_ns=time.perf_counter_ns(),**{fault:errors})
+    gov=_ReadySafetyGovernor(cfg,EstopLatch(tmp_path/'estop'))
+    with pytest.raises(SafetyError,match='fault'): gov.check(state,read_only=False)
+    assert gov.start_q is None
+
+
 def test_high_ready_fallback_rejects_unsafe_clearance():
     cfg=load_config(); start=np.asarray(cfg.ready_pose_q_rad).copy(); start[0]+=.1
     with pytest.raises(SafetyError,match='high-start clearance'):

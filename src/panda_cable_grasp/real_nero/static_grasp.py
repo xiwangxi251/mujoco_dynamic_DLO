@@ -266,12 +266,20 @@ def _stream_segment(backend, latch, q_start, q_goal, *, phase, target_xyz, max_v
             winmm.timeEndPeriod(1)
 
 
-def _ready_limits(cfg, q, *, allowance=0.):
+_READY_START_OVERSHOOT_RAD = .55
+
+
+def _ready_limits(cfg, q, *, allowance=0., start_q=None):
     q = np.asarray(q, dtype=float)
     if q.shape != (7,) or not np.isfinite(q).all():
         raise SafetyError('invalid joint sample')
     lo, hi = np.asarray(cfg.joint_min_rad), np.asarray(cfg.joint_max_rad)
-    bad = np.flatnonzero((q < lo - allowance - 1e-12) | (q > hi + allowance + 1e-12))
+    if start_q is None:
+        effective_lo, effective_hi = lo - allowance, hi + allowance
+    else:
+        start = _ready_limits(cfg, start_q, allowance=_READY_START_OVERSHOOT_RAD)
+        effective_lo, effective_hi = np.minimum(lo,start), np.maximum(hi,start)
+    bad = np.flatnonzero((q < effective_lo - 1e-12) | (q > effective_hi + 1e-12))
     if len(bad):
         i = int(bad[0])
         raise SafetyError(f'physical joint limit violated: joint={i+1}, q_rad={q[i]:.12g}, limits=[{lo[i]:.12g},{hi[i]:.12g}]')
@@ -283,7 +291,7 @@ class _ReadySafetyGovernor(SafetyGovernor):
     def __init__(self, cfg, latch):
         super().__init__(cfg,latch)
         self.segment_goal = np.asarray(cfg.ready_pose_q_rad,dtype=float)
-        self.initial_violation = None
+        self.start_q = None
 
     def set_segment_goal(self, goal):
         goal=np.asarray(goal,dtype=float)
@@ -298,23 +306,19 @@ class _ReadySafetyGovernor(SafetyGovernor):
 
     def check(self, state, **kwargs):
         super().check(state, **kwargs)
-        q = _ready_limits(self.cfg, state.q_rad, allowance=.10)
-        lo, hi = np.asarray(self.cfg.joint_min_rad), np.asarray(self.cfg.joint_max_rad)
-        violation = np.maximum(np.maximum(lo-q, q-hi), 0.)
-        if self.initial_violation is None:
-            self.initial_violation = violation
+        if self.start_q is None:
+            self.start_q = _ready_limits(self.cfg, state.q_rad, allowance=_READY_START_OVERSHOOT_RAD).copy()
         else:
-            bad = np.flatnonzero(violation > self.initial_violation + 1e-9)
-            if len(bad):
-                i = int(bad[0])
-                raise SafetyError(f'physical joint limit violated: joint={i+1}, q_rad={q[i]:.12g}, limits=[{lo[i]:.12g},{hi[i]:.12g}]')
+            _ready_limits(self.cfg, state.q_rad, start_q=self.start_q)
 
     def trajectory_target(self, target, previous):
         q = np.asarray(target, dtype=float)
         prev = np.asarray(previous, dtype=float)
         goal = self.segment_goal
-        _ready_limits(self.cfg, prev, allowance=.10)
-        _ready_limits(self.cfg, q, allowance=.10)
+        if self.start_q is None:
+            self.start_q = _ready_limits(self.cfg, prev, allowance=_READY_START_OVERSHOOT_RAD).copy()
+        _ready_limits(self.cfg, prev, start_q=self.start_q)
+        _ready_limits(self.cfg, q, start_q=self.start_q)
         lo, hi = np.asarray(self.cfg.joint_min_rad), np.asarray(self.cfg.joint_max_rad)
         bad = np.flatnonzero(np.maximum(np.maximum(lo-q, q-hi), 0.) > np.maximum(np.maximum(lo-prev, prev-hi), 0.) + 1e-12)
         if len(bad):
@@ -331,7 +335,7 @@ def _ready_trajectory(cfg, kinematics, start, *, goal=None, vertical=False):
     from .ik import plan_joint_trajectory
     start = np.asarray(start, dtype=float)
     goal = np.asarray(cfg.ready_pose_q_rad if goal is None else goal, dtype=float)
-    _ready_limits(cfg, start, allowance=.10)
+    _ready_limits(cfg, start, allowance=_READY_START_OVERSHOOT_RAD)
     _ready_limits(cfg, goal)
     bad = np.flatnonzero((goal < kinematics.lower) | (goal > kinematics.upper))
     if len(bad):
@@ -365,15 +369,19 @@ def _ready_plan(cfg, kinematics, start):
     """Preflight the lift and return; a fallback must still clear the table."""
     from .ik import KinematicsError
     start=np.asarray(start,dtype=float)
+    _ready_limits(cfg, start, allowance=_READY_START_OVERSHOOT_RAD)
     point,rotation=kinematics.fk(start)
     if not np.isfinite(point).all() or point[2]<cfg.table_min_z_m:
         raise SafetyError('ready trajectory outside workspace or below table')
-    if point[2]<.12 and callable(getattr(kinematics,'solve',None)):
+    if point[2]<.06 and callable(getattr(kinematics,'solve',None)):
         target=[float(point[0]),float(point[1]),.12]
         yaw=float(np.arctan2(rotation[1,2],rotation[0,2]))
-        for candidate_yaw in (yaw,yaw+np.pi,yaw-np.pi):
+        for candidate_yaw in (yaw,):
             try:
-                q=np.asarray(kinematics.solve(start,target,candidate_yaw)['q_rad'],dtype=float)
+                import inspect
+                params=inspect.signature(kinematics.solve).parameters
+                budget={'max_seeds':1,'max_iterations':100} if 'max_seeds' in params and 'max_iterations' in params else {}
+                q=np.asarray(kinematics.solve(start,target,candidate_yaw,**budget)['q_rad'],dtype=float)
                 reached,_=kinematics.fk(q)
                 if np.linalg.norm(reached-np.asarray(target))>.005 or reached[2] < .12-.005: continue
                 lift=_ready_trajectory(cfg,kinematics,start,goal=q,vertical=True)
@@ -427,9 +435,10 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
         initial = _stationary_pair(lambda: read_initial(preview))
     finally:
         preview.close()
-    _ReadySafetyGovernor(cfg, latch).workspace(initial.tcp_pose_m_rad)
+    preview_governor = _ReadySafetyGovernor(dataclasses.replace(cfg, read_only=False), latch)
+    preview_governor.check(initial, kind='jog', jog_whitelisted=True, read_only=False)
     kinematics = NeroKinematics(cfg)
-    _ready_plan(cfg, kinematics, initial.q_rad)
+    initial_plan=_ready_plan(cfg, kinematics, initial.q_rad)
     start_xyz = kinematics.fk(initial.q_rad)[0].tolist()
     goal_xyz = kinematics.fk(cfg.ready_pose_q_rad)[0].tolist()
     summary_text = json.dumps({'operation': 'go-ready', 'initial_q_rad': initial.q_rad,
@@ -454,12 +463,14 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
             backend._governor.check(state, kind='jog', jog_whitelisted=True, read_only=False)
             if max(abs(a-b) for a,b in zip(state.q_rad,initial.q_rad)) > .010:
                 raise SafetyError('pose drift before seed')
-            _ready_plan(cfg, kinematics, state.q_rad)
+            if max(abs(a-b) for a,b in zip(state.q_rad,initial.q_rad)) >= .005:
+                _ready_plan(cfg, kinematics, state.q_rad)
             return state
         prepared = backend.prepare_streaming(initial.q_rad, claim_idle_ethernet=claim_idle_ethernet,
                                              allow_confirmation_drift=True, before_seed_motion=validate_before_seed,
                                              allow_sticky_motion_status=True)
-        _ready_plan(cfg, kinematics, prepared.q_rad)
+        if max(abs(a-b) for a,b in zip(prepared.q_rad,initial.q_rad)) >= .005:
+            _ready_plan(cfg, kinematics, prepared.q_rad)
         current = _stationary_pair(backend._checked_state)
         if max(abs(a-b) for a,b in zip(current.q_rad,prepared.q_rad)) > .010:
             raise SafetyError('pose drift after setup or gripper operation')
@@ -486,7 +497,9 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
 
         # Near the mat, lift before opening; otherwise release before the lift.
         if open_gripper and kinematics.fk(current.q_rad)[0][2] < .03:
-            first_goal,first_samples=_ready_plan(cfg,kinematics,current.q_rad)[0]
+            first_plan=(initial_plan if max(abs(a-b) for a,b in zip(current.q_rad,initial.q_rad)) < .005
+                        else _ready_plan(cfg,kinematics,current.q_rad))
+            first_goal,first_samples=first_plan[0]
             current,err=execute(first_goal,first_samples,current)
             max_error=max(max_error,err)
             verify_lift_clearance(current)
@@ -510,7 +523,7 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
             current = _stationary_pair(backend._checked_state)
             if max(abs(a-b) for a,b in zip(current.q_rad,release_reference)) > .04+1e-9:
                 raise SafetyError('pose drift after setup or gripper operation')
-        plan=[] if np.allclose(current.q_rad,cfg.ready_pose_q_rad,atol=1e-9,rtol=0.) else _ready_plan(cfg,kinematics,current.q_rad)
+        plan=[] if np.allclose(current.q_rad,cfg.ready_pose_q_rad,atol=1e-9,rtol=0.) else (initial_plan if max(abs(a-b) for a,b in zip(current.q_rad,initial.q_rad)) < .005 else _ready_plan(cfg,kinematics,current.q_rad))
         for index,(goal,samples) in enumerate(plan):
             if index:
                 samples=_ready_trajectory(cfg,kinematics,current.q_rad)
