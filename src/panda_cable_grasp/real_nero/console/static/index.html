@@ -634,6 +634,21 @@ td {
   gap: 10px;
   margin-top: 12px;
 }
+.replaybox { width: min(960px, 94vw); max-height: 94vh; overflow: auto; }
+.replay-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.replay-head h2 { margin:0; overflow-wrap:anywhere; }
+.replay-summary { color:var(--muted); margin:10px 0; font-size:13px; }
+.replay-video { width:100%; max-height:65vh; background:#111; border-radius:8px; }
+.replay-speeds { display:flex; gap:8px; align-items:center; margin-top:10px; }
+.replay-speeds button { padding:5px 12px; }
+.replay-note { color:var(--muted); font-size:12px; margin:8px 0; }
+.catalog-toolbar { display:flex; flex-wrap:wrap; gap:7px; align-items:center; margin-bottom:8px; }
+.catalog-toolbar input, .catalog-toolbar select, .replay-organize input, .replay-organize select, .replay-organize textarea { max-width:240px; padding:6px 8px; color:var(--text); background:var(--bg-1); border:1px solid var(--border); border-radius:6px; }
+.catalog-toolbar button, .replay-organize button { padding:6px 9px; }
+.catalog-badge { display:inline-block; padding:2px 7px; border-radius:12px; background:#dbeafe; color:#1e40af; }
+.replay-organize { display:flex; flex-wrap:wrap; gap:7px; align-items:center; margin-top:9px; }
+.replay-organize textarea { min-width:220px; flex:1; min-height:38px; resize:vertical; }
+#modalBackdrop { z-index:60; } #confirmbox { z-index:70; }
 
 @media (max-width: 1180px) {
   .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -792,6 +807,7 @@ td {
           <div class="tabs">
             <button class="tab-btn active" data-tab="logPane">实时日志</button>
             <button class="tab-btn" data-tab="historyPane">本次会话记录</button>
+            <button class="tab-btn" data-tab="runsPane">录像回放</button>
             <button class="tab-btn" data-tab="rawPane">原始遥测 JSON</button>
           </div>
           <div class="log-controls"><label><input type="checkbox" id="logAuto" checked> 自动滚到底部</label><button id="logBottom" type="button">跳到末尾</button><span class="tab-meta" id="counts"></span></div>
@@ -816,6 +832,12 @@ td {
             </table>
           </div>
         </div>
+        <div class="tab-pane" id="runsPane" hidden>
+          <div class="catalog-toolbar"><select id="runsView" aria-label="录像视图"></select><input id="runsSearch" type="search" placeholder="搜索编号、备注、标签或状态"><button id="refreshRuns" type="button">刷新列表</button><span class="tab-meta" id="runsMessage"></span></div>
+          <div class="catalog-toolbar"><label><input id="selectRuns" type="checkbox"> 全选当前</label><input id="batchCategory" list="categoryOptions" placeholder="批量分类 / 新分类"><button id="batchSetCategory">批量设分类</button><input id="batchTags" placeholder="添加标签，逗号分隔"><button id="batchAddTags">批量加标签</button><button id="batchStar">批量保留</button><button id="batchTrash">批量移入回收站</button><button id="batchExport">打包导出已选 / 已保留</button><button id="batchRestore" hidden>批量恢复</button><button id="batchPurge" hidden>彻底删除已选</button><button id="clearTrash" hidden>清空回收站</button><a id="exportLink" hidden>下载导出包</a></div>
+          <datalist id="categoryOptions"></datalist>
+          <div class="table-wrap"><table><thead><tr><th>选择</th><th>时间 / 编号</th><th>状态</th><th>夹宽 / 误差</th><th>保留</th><th>分类 / 标签 / 备注</th><th>操作</th></tr></thead><tbody id="runs"></tbody></table></div>
+        </div>
         <div class="tab-pane" id="rawPane" hidden>
           <pre id="rawJson" class="codebox">尚无数据</pre>
         </div>
@@ -834,11 +856,147 @@ td {
     <button id="confirmAccept" class="btn-emerald">确认执行</button>
   </div>
 </section>
+<div class="modal-backdrop" id="replayBackdrop" hidden></div>
+<section class="confirmbox replaybox" id="replayBox" role="dialog" aria-modal="true" aria-labelledby="replayTitle" hidden>
+  <div class="replay-head"><h2 id="replayTitle">录像回放</h2><button id="closeReplay" type="button">关闭</button></div>
+  <div id="replaySummary" class="replay-summary"></div>
+  <video id="replayVideo" class="replay-video" controls preload="metadata"></video>
+  <div class="replay-speeds"><span>播放速度</span><button data-rate="0.25">0.25x</button><button data-rate="0.5">0.5x</button><button data-rate="1">1x</button><button data-rate="2">2x</button></div>
+  <div class="replay-organize"><button id="replayPrev">⬅️ 上一条</button><button id="replayNext">下一条 ➡️</button><button id="replayStar">☆ 保留</button><input id="replayCategory" list="categoryOptions" placeholder="分类或输入新分类"><input id="replayTags" placeholder="标签，逗号分隔"><textarea id="replayNote" placeholder="备注"></textarea><button id="replaySave">保存整理</button><button id="replayTrash">🗑️ 移入回收站并看下一条</button><button id="replayRestore" hidden>恢复</button><button id="replayPurge" hidden>彻底删除</button></div>
+  <div id="replayMessage" class="replay-note">历史录像；工作区投影及逐帧标记未提供。</div>
+</section>
 
 <script>
 const token = __TOKEN_JSON__;
 const $ = id => document.getElementById(id);
 let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', lastTask = null;
+let replayRequest = 0;
+let catalogRuns=[], visibleRuns=[], selectedRuns=new Set(), currentRun=null, catalogScope='active';
+let catalogRequest=0;
+
+async function refreshRuns() {
+  try {
+    const request=++catalogRequest;
+    const view=$('runsView').value || 'all';
+    const scope=view==='trash' ? 'trash' : 'active';
+    if(scope!==catalogScope) { selectedRuns.clear(); catalogScope=scope; }
+    const response=await fetch('/api/runs?scope='+scope,{cache:'no-store'});
+    if (!response.ok) throw Error('历史录像读取失败');
+    const data=await response.json(); if(request!==catalogRequest) return; catalogRuns=data.runs;
+    const select=$('runsView'); select.replaceChildren();
+    const choices=[['all',`全部录像 (${data.counts.all})`],['starred',`⭐ 已保留 (${data.counts.starred})`],['unclassified',`未分类 (${data.counts.categories['未分类'] || 0})`],
+      ...data.categories.filter(c=>c!=='未分类').map(c=>['category:'+c,`${c} (${data.counts.categories[c] || 0})`]),['trash',`🗑️ 回收站 (${data.counts.trash})`]];
+    for(const [value,label] of choices) { const option=document.createElement('option'); option.value=value; option.textContent=label; select.appendChild(option); }
+    select.value=choices.some(c=>c[0]===view) ? view : 'all';
+    const options=$('categoryOptions'); options.replaceChildren();
+    for(const category of data.categories) { const option=document.createElement('option'); option.value=category; options.appendChild(option); }
+    renderRuns();
+  } catch (e) { $('runsMessage').textContent=e.message; }
+}
+function renderRuns() {
+    const view=$('runsView').value, search=$('runsSearch').value.trim().toLocaleLowerCase();
+    visibleRuns=catalogRuns.filter(run=>{
+      if(view==='starred' && !run.starred) return false;
+      if(view==='unclassified' && run.category!=='未分类') return false;
+      if(view.startsWith('category:') && run.category!==view.slice(9)) return false;
+      return [run.run_id,run.note,run.status,...run.tags].some(v=>String(v || '').toLocaleLowerCase().includes(search));
+    });
+    const allowed=new Set(visibleRuns.map(r=>r.run_id)); selectedRuns=new Set([...selectedRuns].filter(id=>allowed.has(id)));
+    const tbody=$('runs'); tbody.replaceChildren();
+    $('runsMessage').textContent=`显示 ${visibleRuns.length} 条 · 已选 ${selectedRuns.size} 条`;
+    $('selectRuns').checked=visibleRuns.length>0 && visibleRuns.every(r=>selectedRuns.has(r.run_id));
+    for (const id of ['batchSetCategory','batchAddTags','batchStar','batchTrash','batchExport','batchCategory','batchTags']) $(id).hidden=catalogScope==='trash';
+    for (const id of ['batchRestore','batchPurge','clearTrash']) $(id).hidden=catalogScope!=='trash';
+    for (const run of visibleRuns) {
+      const tr=document.createElement('tr');
+      const selection=document.createElement('td'), box=document.createElement('input'); box.type='checkbox'; box.checked=selectedRuns.has(run.run_id);
+      box.onchange=()=>{ if(box.checked) selectedRuns.add(run.run_id); else selectedRuns.delete(run.run_id); renderRuns(); }; selection.appendChild(box); tr.appendChild(selection);
+      const width=run.closed_gripper_width_m ?? run.final_gripper_width_m;
+      for (const [index,value] of [run.time+' / '+run.run_id,run.action+' · '+run.status,
+          `${Number.isFinite(width) ? (width*1000).toFixed(2)+' mm' : '—'} / ${Number.isFinite(run.max_tracking_error_rad) ? run.max_tracking_error_rad.toFixed(4)+' rad' : '—'}`].entries()) {
+        const td=document.createElement('td'); td.textContent=value; if(index===1) td.className=run.status==='completed'?'st-ok':run.status==='stopped'?'st-stop':'st-err'; tr.appendChild(td);
+      }
+      const starCell=document.createElement('td'), star=document.createElement('button'); star.textContent=run.starred?'⭐':'☆';
+      star.onclick=async()=>{ try { await post('runs/'+encodeURIComponent(run.run_id)+'/meta?scope='+catalogScope,{starred:!run.starred}); await refreshRuns(); } catch(e){ showError(e); } }; starCell.appendChild(star); tr.appendChild(starCell);
+      const details=document.createElement('td'), badge=document.createElement('span'); badge.className='catalog-badge'; badge.textContent=run.category;
+      const hue=[...run.category].reduce((n,c)=>(n*31+c.codePointAt(0))%360,0); badge.style.background=`hsl(${hue} 80% 92%)`; badge.style.color=`hsl(${hue} 60% 28%)`; details.appendChild(badge);
+      const description=document.createElement('div'); description.textContent=[run.tags.join(' · '),run.note].filter(Boolean).join(' / '); details.appendChild(description); tr.appendChild(details);
+      const cell=document.createElement('td');
+      if (run.has_video) { const button=document.createElement('button'); button.textContent='播放视频'; button.onclick=()=>openReplay(run); cell.appendChild(button); }
+      const action=document.createElement('button'); action.textContent=catalogScope==='trash'?'恢复':'移入回收站';
+      action.onclick=()=>mutateRuns(catalogScope==='trash'?'restore':'trash',[run.run_id]); cell.appendChild(action);
+      tr.appendChild(cell); tbody.appendChild(tr);
+    }
+}
+async function mutateRuns(action, ids, meta) {
+  try {
+    if(!ids.length) throw Error('请先选择录像');
+    if(action==='purge' && !await confirmAction(`将永久删除回收站中的 ${ids.length} 条录像及原始轨迹，此操作无法撤销。`)) return false;
+    await post('runs/batch',{action,run_ids:ids,...(meta ? {meta} : {})});
+    selectedRuns.clear(); await refreshRuns(); return true;
+  } catch(e) { showError(e); return false; }
+}
+$('runsView').onchange=()=>{ selectedRuns.clear(); refreshRuns(); };
+$('runsSearch').oninput=renderRuns;
+$('selectRuns').onchange=()=>{ selectedRuns=$('selectRuns').checked ? new Set(visibleRuns.map(r=>r.run_id)) : new Set(); renderRuns(); };
+$('batchSetCategory').onclick=()=>{ const category=$('batchCategory').value.trim(); if(!category) return showError('请输入分类'); mutateRuns('set_meta',[...selectedRuns],{category}); };
+$('batchAddTags').onclick=()=>{ const tags=$('batchTags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean); if(!tags.length) return showError('请输入标签'); mutateRuns('set_meta',[...selectedRuns],{tags}); };
+$('batchStar').onclick=()=>mutateRuns('set_meta',[...selectedRuns],{starred:true});
+$('batchTrash').onclick=()=>mutateRuns('trash',[...selectedRuns]);
+$('batchRestore').onclick=()=>mutateRuns('restore',[...selectedRuns]);
+$('batchPurge').onclick=()=>mutateRuns('purge',[...selectedRuns]);
+$('clearTrash').onclick=()=>mutateRuns('purge',catalogRuns.map(r=>r.run_id));
+$('batchExport').onclick=async()=>{
+  try {
+    const ids=selectedRuns.size ? [...selectedRuns] : visibleRuns.filter(r=>r.starred).map(r=>r.run_id);
+    if(!ids.length) throw Error('请选择录像或先标记要保留的录像');
+    const result=await post('runs/export',{run_ids:ids}); const link=$('exportLink');
+    link.href=result.download_url; link.textContent='下载 '+result.filename; link.hidden=false; link.click();
+  } catch(e) { showError(e); }
+};
+function closeReplay() {
+  replayRequest++; const video=$('replayVideo'); video.pause(); video.removeAttribute('src'); video.load();
+  $('replayBox').hidden=true; $('replayBackdrop').hidden=true; currentRun=null;
+}
+async function openReplay(run) {
+  currentRun=run;
+  const request=++replayRequest; const video=$('replayVideo'); video.pause(); video.removeAttribute('src'); video.load();
+  $('replayTitle').textContent=run.run_id;
+  const mm=v=>Number.isFinite(v) ? (v*1000).toFixed(2)+' mm' : '—';
+  $('replaySummary').textContent=`${run.action} · ${run.status} · 闭合 ${mm(run.closed_gripper_width_m)} · 最终 ${mm(run.final_gripper_width_m)} · 最大跟踪误差 ${Number.isFinite(run.max_tracking_error_rad) ? run.max_tracking_error_rad.toFixed(4)+' rad' : '—'}`;
+  $('replayCategory').value=run.category; $('replayTags').value=run.tags.join(', '); $('replayNote').value=run.note;
+  $('replayStar').textContent=run.starred?'⭐ 已保留':'☆ 保留';
+  $('replayTrash').hidden=catalogScope==='trash';
+  $('replayRestore').hidden=$('replayPurge').hidden=catalogScope!=='trash';
+  const index=visibleRuns.findIndex(r=>r.run_id===run.run_id);
+  $('replayPrev').disabled=index<=0; $('replayNext').disabled=index<0 || index>=visibleRuns.length-1;
+  $('replayMessage').textContent='正在准备录像；首次转换可能需要一些时间。';
+  $('replayBackdrop').hidden=false; $('replayBox').hidden=false;
+  const url='/api/runs/'+encodeURIComponent(run.run_id)+'/video?scope='+catalogScope;
+  try {
+    const response=await fetch(url,{headers:{Range:'bytes=0-0'},cache:'no-store'});
+    if (!response.ok) { const body=await response.json(); throw Error(body.error || '录像加载失败'); }
+    if (request!==replayRequest) return;
+    video.src=url; video.playbackRate=1; video.load();
+    $('replayMessage').textContent='历史录像；工作区投影及逐帧标记未提供。';
+  } catch(e) { if(request===replayRequest) $('replayMessage').textContent=e.message; }
+}
+$('refreshRuns').onclick=refreshRuns;
+$('closeReplay').onclick=closeReplay;
+$('replayBackdrop').onclick=closeReplay;
+document.querySelectorAll('[data-rate]').forEach(button=>button.onclick=()=>{ $('replayVideo').playbackRate=Number(button.dataset.rate); });
+$('replayPrev').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>0) openReplay(visibleRuns[i-1]); };
+$('replayNext').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>=0 && i+1<visibleRuns.length) openReplay(visibleRuns[i+1]); };
+$('replaySave').onclick=async()=>{ try { const id=currentRun.run_id; await post('runs/'+encodeURIComponent(id)+'/meta?scope='+catalogScope,{category:$('replayCategory').value.trim(),tags:$('replayTags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean),note:$('replayNote').value}); await refreshRuns(); currentRun=catalogRuns.find(r=>r.run_id===id) || currentRun; $('replayMessage').textContent='整理信息已保存'; } catch(e){ $('replayMessage').textContent=e.message; } };
+$('replayStar').onclick=async()=>{ try { const id=currentRun.run_id, starred=!currentRun.starred; await post('runs/'+encodeURIComponent(id)+'/meta?scope='+catalogScope,{starred}); await refreshRuns(); currentRun=catalogRuns.find(r=>r.run_id===id) || {...currentRun,starred}; $('replayStar').textContent=currentRun.starred?'⭐ 已保留':'☆ 保留'; } catch(e){ $('replayMessage').textContent=e.message; } };
+async function replayRemove(action) {
+  const id=currentRun.run_id, index=visibleRuns.findIndex(r=>r.run_id===id), next=visibleRuns[index+1]?.run_id || visibleRuns[index-1]?.run_id;
+  if(await mutateRuns(action,[id])) { const run=visibleRuns.find(r=>r.run_id===next); if(run) openReplay(run); else closeReplay(); }
+}
+$('replayTrash').onclick=()=>replayRemove('trash');
+$('replayRestore').onclick=()=>replayRemove('restore');
+$('replayPurge').onclick=()=>replayRemove('purge');
+refreshRuns();
 
 // Sidebar collapse & theme toggle
 $('toggleSidebar').onclick = () => {
@@ -1063,6 +1221,7 @@ function renderRobotKv(m) {
 
 function render(s) {
   status = s;
+  if (lastTask && !s.task) refreshRuns();
   if (s.task && s.task !== lastTask) {
     if (['track-preview', 'track-only', 'dynamic-grasp'].includes(s.task)) setView('dynamic');
     else if (s.task === 'preview') setView('static');
@@ -1136,6 +1295,7 @@ function render(s) {
     : `共 ${s.history.length} 条记录`;
 
   if (s.pending && s.pending.id !== pendingShown) {
+    if (!$('replayBox').hidden) closeReplay();
     pendingShown = s.pending.id;
     setTimeout(async () => {
       const yes = await confirmAction(s.pending.summary);

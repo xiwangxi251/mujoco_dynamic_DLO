@@ -4,16 +4,21 @@ import dataclasses
 import hmac
 import json
 import math
+import os
+import re
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote, parse_qs
 
 from ..config import load_config
 from ..safety import EstopLatch
@@ -21,6 +26,170 @@ from ..safety import EstopLatch
 OUTPUT_ROOT = Path('C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage4')
 MOTION = {'hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'}
 DYNAMIC = {'track-preview', 'track-only', 'dynamic-grasp'}
+_RUN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+_EXPORT_NAME = re.compile(r'^curated_\d{8}_\d{6}_[0-9a-f]{8}\.zip$')
+_DEFAULT_META = {'category':'未分类','tags':[],'starred':False,'note':''}
+_CATEGORIES = ['未分类','精选/论文','成功抓取','失败分析','调试废片']
+
+
+def _reject_link(path):
+    if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0) & 0x400):
+        raise ValueError('symbolic links or junctions are not allowed')
+
+
+def _system_dir(root, name, *, create=False):
+    root=Path(root).resolve()
+    path=root/name
+    _reject_link(path)
+    if path.resolve().parent!=root: raise ValueError('invalid system directory')
+    if create: path.mkdir(parents=True,exist_ok=True)
+    return path
+
+
+def _run_dir(root, run_id):
+    if not isinstance(run_id,str) or not _RUN_NAME.fullmatch(run_id) or '..' in run_id or run_id.endswith('.'):
+        raise ValueError('invalid run id')
+    root=Path(root).resolve(); path=root/run_id
+    _reject_link(path)
+    folder=path.resolve()
+    if folder.parent != root: raise ValueError('invalid run directory')
+    if path.exists() and folder.name != run_id: raise ValueError('run id must match directory name')
+    return folder
+
+
+def _run_video(folder, name):
+    path=folder/name
+    _reject_link(path)
+    if path.resolve().parent != folder: raise ValueError('invalid video path')
+    return path
+
+
+def _ffmpeg_path():
+    executable=shutil.which('ffmpeg')
+    if executable: return executable
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+
+def _is_h264(video):
+    # OpenCV reports the stream's container fourcc without decoding or changing it.
+    import cv2
+    capture=cv2.VideoCapture(str(video))
+    try:
+        if not capture.isOpened(): return False
+        fourcc=int(capture.get(cv2.CAP_PROP_FOURCC))
+        return ''.join(chr((fourcc >> (8*i)) & 255) for i in range(4)).lower() in ('avc1','h264')
+    finally:
+        capture.release()
+
+
+def _browser_video(folder):
+    source=_run_video(folder,'top_rgb.mp4'); web=_run_video(folder,'top_rgb_web.mp4')
+    if not source.is_file(): raise FileNotFoundError('video not found')
+    if web.is_file(): return web
+    if _is_h264(source): return source
+    ffmpeg=_ffmpeg_path()
+    if not ffmpeg: raise RuntimeError('未找到 ffmpeg，无法转换录像；请安装 ffmpeg 或 imageio-ffmpeg。')
+    temp=folder/('top_rgb_web.'+uuid.uuid4().hex+'.tmp.mp4')
+    try:
+        result=subprocess.run([ffmpeg,'-nostdin','-y','-i',str(source),'-an','-c:v','libx264',
+            '-pix_fmt','yuv420p','-bf','0','-g','30','-fps_mode','passthrough','-movflags','+faststart',str(temp)],
+            capture_output=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if result.returncode or not temp.is_file() or not temp.stat().st_size:
+            raise RuntimeError('录像转码失败：请检查 ffmpeg 是否支持 libx264 及原始录像是否完整。')
+        os.replace(temp,web)
+        return web
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'录像转码失败：{exc}') from exc
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _list_runs(root, *, include_missing=False):
+    root=Path(root).resolve()
+    if not root.is_dir(): return []
+    entries=[]
+    for item in root.iterdir():
+        try:
+            folder=_run_dir(root,item.name)
+            video=_run_video(folder,'top_rgb.mp4')
+            if not folder.is_dir(): continue
+            has_video=video.is_file()
+            if not has_video and not include_missing: continue
+            stamp=video.stat().st_mtime if has_video else folder.stat().st_mtime
+            result_path=_run_video(folder,'result.json')
+            try:
+                data=json.loads(result_path.read_text(encoding='utf-8'))
+                if not isinstance(data,dict): data={}
+            except (OSError,ValueError): data={}
+            action=data.get('action') or ('track-only' if data.get('track_only') is True else
+                'dynamic-grasp' if data.get('track_only') is False else 'track-preview' if 'frames' in data else '未知')
+            size=sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and not p.is_symlink())
+            entries.append((stamp,folder.name,{'run_id':folder.name,'action':action,'status':data.get('status','未知'),
+                'time':time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(stamp)),
+                'max_tracking_error_rad':data.get('max_tracking_error_rad'),
+                'closed_gripper_width_m':data.get('closed_gripper_width_m'),
+                'final_gripper_width_m':data.get('final_gripper_width_m'),
+                'has_video':has_video,'artifact_dir':str(folder),'size_mb':round(size/(1024*1024),3)}))
+        except (OSError,ValueError): continue
+    entries.sort(key=lambda e:(e[0],e[1]),reverse=True)
+    return [entry[2] for entry in entries]
+
+
+def _catalog_path(root):
+    path=Path(root).resolve()/'_catalog.json'
+    _reject_link(path)
+    return path
+
+
+def _load_catalog(root):
+    path=_catalog_path(root)
+    if not path.exists(): return {}
+    try:
+        data=json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data,dict): raise ValueError('not an object')
+        return data
+    except (OSError,ValueError) as exc:
+        raise RuntimeError(f'录像目录元数据无法读取，未进行覆盖：{exc}') from exc
+
+
+def _write_catalog(root, catalog):
+    root=Path(root).resolve(); root.mkdir(parents=True,exist_ok=True)
+    path=_catalog_path(root); temp=root/('_catalog.'+uuid.uuid4().hex+'.tmp')
+    try:
+        with temp.open('x',encoding='utf-8') as f:
+            json.dump(catalog,f,ensure_ascii=False,indent=2,allow_nan=False)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(temp,path)
+    finally: temp.unlink(missing_ok=True)
+
+
+def _metadata(value, current=None, *, add_tags=False):
+    if not isinstance(value,dict) or set(value)-{'category','tags','starred','note'}:
+        raise ValueError('invalid metadata')
+    result={**_DEFAULT_META,**(current or {})}
+    if 'category' in value:
+        category=value['category']
+        if not isinstance(category,str) or not category.strip() or len(category)>80: raise ValueError('invalid category')
+        result['category']=category.strip()
+    if 'note' in value:
+        note=value['note']
+        if not isinstance(note,str) or len(note)>2000: raise ValueError('invalid note')
+        result['note']=note
+    if 'starred' in value:
+        if type(value['starred']) is not bool: raise ValueError('invalid starred')
+        result['starred']=value['starred']
+    if 'tags' in value:
+        tags=value['tags']
+        if not isinstance(tags,list) or len(tags)>50 or any(not isinstance(t,str) or not t.strip() or len(t)>80 for t in tags):
+            raise ValueError('invalid tags')
+        combined=(result['tags'] if add_tags else [])+[t.strip() for t in tags]
+        result['tags']=list(dict.fromkeys(combined))
+        if len(result['tags'])>50: raise ValueError('too many tags')
+    return result
 
 
 class _ThreadOutput:
@@ -45,6 +214,9 @@ class Console:
         self.output_root = Path(self._mock_dir.name)/'outputs' if mock else Path(output_root)
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
+        self.video_lock = threading.Lock()
+        self.catalog_lock = threading.RLock()
+        self.active_run_id = None
         self.task = None
         self.phase = None
         self.preview = None
@@ -142,9 +314,12 @@ class Console:
                 self.dynamic_jpeg = self.dynamic_status = None
             if action == 'preview':
                 self.preview = self.preview_dir = None
+            stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
             self.task = action
             self.phase = action
-            threading.Thread(target=self._worker, args=(action, payload), daemon=True).start()
+            self.active_run_id = ('dyn_'+stamp if action in DYNAMIC else 'day2_console_'+stamp if action=='preview' else
+                                  self.preview_dir.name if action in ('hover','grasp') and self.preview_dir else None)
+            threading.Thread(target=self._worker, args=(action, payload, stamp), daemon=True).start()
 
     def stop_dynamic(self):
         with self.lock:
@@ -157,11 +332,10 @@ class Console:
             self.dynamic_jpeg = jpeg
             self.dynamic_status = status
 
-    def _worker(self, action, payload):
+    def _worker(self, action, payload, stamp):
         original_out, original_err = sys.stdout, sys.stderr
         sys.stdout = _ThreadOutput(threading.get_ident(), original_out, self.log)
         sys.stderr = _ThreadOutput(threading.get_ident(), original_err, self.log)
-        stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
         entry = {'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'id': stamp, 'action': action,
                  'result': 'error', 'closed_width_mm': None, 'max_tracking_error_rad': None, 'artifact_dir': None}
         try:
@@ -188,6 +362,90 @@ class Console:
                 self.history.append(entry)
                 self.task = None
                 self.phase = None
+                self.active_run_id = None
+
+    def catalog_list(self, scope):
+        if scope not in ('active','trash'): raise ValueError('invalid scope')
+        with self.catalog_lock:
+            catalog=_load_catalog(self.output_root)
+            active=_list_runs(self.output_root)
+            trash=_list_runs(_system_dir(self.output_root,'_trash'),include_missing=True)
+            for row in active+trash:
+                row.update(_metadata({},catalog.get(row['run_id'])))
+            counts={}
+            for row in active: counts[row['category']]=counts.get(row['category'],0)+1
+            categories=sorted(set(_CATEGORIES)|{r['category'] for r in active+trash})
+            return {'runs':active if scope=='active' else trash,'scope':scope,
+                    'counts':{'all':len(active),'starred':sum(r['starred'] for r in active),
+                              'trash':len(trash),'categories':counts},'categories':categories}
+
+    def catalog_batch(self, action, ids, meta=None, *, add_tags=False, scope='active'):
+        if action not in ('set_meta','trash','restore','purge'): raise ValueError('invalid action')
+        if scope not in ('active','trash'): raise ValueError('invalid scope')
+        if not isinstance(ids,list) or not ids or len(ids)>2000 or any(not isinstance(x,str) for x in ids) or len(ids)!=len({x.casefold() for x in ids}):
+            raise ValueError('invalid run ids')
+        root=Path(self.output_root).resolve()
+        for run_id in ids: _run_dir(root,run_id)
+        with self.catalog_lock, self.video_lock:
+            trash=_system_dir(root,'_trash',create=action in ('trash','restore','purge'))
+            catalog=_load_catalog(root)
+            paths=[]
+            for run_id in ids:
+                active=_run_dir(root,run_id); discarded=_run_dir(trash,run_id)
+                source=discarded if action in ('restore','purge') or (action=='set_meta' and scope=='trash') else active
+                destination=active if action=='restore' else discarded
+                if not source.is_dir() or (source==active and not _run_video(source,'top_rgb.mp4').is_file()):
+                    raise FileNotFoundError(f'录像不存在：{run_id}')
+                if action in ('trash','restore') and destination.exists(): raise RuntimeError(f'目标目录已存在：{run_id}')
+                paths.append((run_id,source,destination))
+            if action=='set_meta':
+                # Validate the entire batch before changing the persistent file.
+                updates={run_id:_metadata(meta,catalog.get(run_id),add_tags=add_tags) for run_id,_,_ in paths}
+                catalog.update(updates); _write_catalog(root,catalog)
+            elif action=='trash':
+                with self.lock:
+                    if self.task and (self.active_run_id is None or self.active_run_id.casefold() in {x.casefold() for x in ids}):
+                        raise RuntimeError('运行中的任务目录不能移入回收站')
+                    for _,source,destination in paths: os.rename(source,destination)
+            elif action=='restore':
+                for _,source,destination in paths: os.rename(source,destination)
+            else:
+                for run_id,source,_ in paths:
+                    shutil.rmtree(source)
+                    if not _run_dir(root,run_id).exists(): catalog.pop(run_id,None)
+                _write_catalog(root,catalog)
+        return {'ok':True,'count':len(ids)}
+
+    def export_runs(self, ids):
+        if not isinstance(ids,list) or not ids or len(ids)>2000 or any(not isinstance(x,str) for x in ids) or len(ids)!=len({x.casefold() for x in ids}):
+            raise ValueError('invalid run ids')
+        root=Path(self.output_root).resolve()
+        with self.catalog_lock:
+            catalog=_load_catalog(root); files=[]; summary=[]
+            indexed={row['run_id']:row for row in _list_runs(root)}
+            with self.lock:
+                if self.task and (self.active_run_id is None or self.active_run_id.casefold() in {x.casefold() for x in ids}):
+                    raise RuntimeError('运行中的任务目录不能导出')
+            for run_id in ids:
+                folder=_run_dir(root,run_id)
+                if not folder.is_dir() or run_id not in indexed: raise FileNotFoundError(f'录像不存在：{run_id}')
+                sources=[]
+                for name in ('top_rgb.mp4','result.json','trajectory.jsonl'):
+                    source=_run_video(folder,name)
+                    if not source.is_file(): raise RuntimeError(f'{run_id} 缺少 {name}，无法完整导出')
+                    sources.append(source)
+                files.append((run_id,sources)); summary.append({**indexed[run_id],**_metadata({},catalog.get(run_id))})
+            exports=_system_dir(root,'_exports',create=True)
+            name='curated_'+time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:8]+'.zip'
+            temp=exports/('.'+uuid.uuid4().hex+'.tmp')
+            try:
+                with zipfile.ZipFile(temp,'x',compression=zipfile.ZIP_DEFLATED,allowZip64=True) as archive:
+                    for run_id,sources in files:
+                        for source in sources: archive.write(source,f'{run_id}/{source.name}')
+                    archive.writestr('catalog_summary.json',json.dumps(summary,ensure_ascii=False,indent=2))
+                os.replace(temp,exports/name)
+            finally: temp.unlink(missing_ok=True)
+        return {'ok':True,'download_url':'/api/exports/'+name,'filename':name}
 
     def _real_action(self, action, payload, stamp):
         from ..static_grasp import preview_grasp, run_static_grasp, go_ready
@@ -331,17 +589,87 @@ def make_server(console, port=8789, host='127.0.0.1'):
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-            self.end_headers(); self.wfile.write(data)
+            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            try:
+                self.end_headers(); self.wfile.write(data)
+            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): pass
         def host_ok(self):
             return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
+        def video(self, run_id, scope):
+            try:
+                if scope not in ('active','trash'): raise ValueError('invalid scope')
+                with console.catalog_lock, console.video_lock:
+                    root=console.output_root if scope=='active' else _system_dir(console.output_root,'_trash')
+                    folder=_run_dir(root,unquote(run_id))
+                    video=_browser_video(folder)
+                    stream=video.open('rb')
+                with stream:
+                    size=os.fstat(stream.fileno()).st_size
+                    start,end=0,size-1
+                    header=self.headers.get('Range')
+                    if header:
+                        match=re.fullmatch(r'bytes=(\d*)-(\d*)',header.strip())
+                        if not match or not (match[1] or match[2]) or not size:
+                            return self.bad_range(size)
+                        if not match[1]:
+                            count=int(match[2])
+                            if count<=0: return self.bad_range(size)
+                            start=max(0,size-count)
+                        else:
+                            start=int(match[1]); end=min(int(match[2]),size-1) if match[2] else size-1
+                        if start>=size or start>end: return self.bad_range(size)
+                    self.send_response(206 if header else 200)
+                    self.send_header('Content-Type','video/mp4')
+                    self.send_header('Accept-Ranges','bytes')
+                    self.send_header('Content-Length',str(max(0,end-start+1)))
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('X-Content-Type-Options','nosniff')
+                    if header: self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+                    self.end_headers()
+                    stream.seek(start); remaining=max(0,end-start+1)
+                    while remaining:
+                        chunk=stream.read(min(1024*256,remaining))
+                        if not chunk: break
+                        self.wfile.write(chunk); remaining-=len(chunk)
+            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): pass
+            except ValueError as exc: self.respond(400,{'error':str(exc)})
+            except FileNotFoundError: self.respond(404,{'error':'video not found'})
+            except (OSError,RuntimeError) as exc: self.respond(503,{'error':str(exc)})
+        def bad_range(self, size):
+            self.send_response(416)
+            self.send_header('Accept-Ranges','bytes')
+            self.send_header('Content-Range',f'bytes */{size}')
+            self.send_header('Content-Length','0')
+            self.end_headers()
         def do_GET(self):
             if not self.host_ok(): return self.respond(403, {'error':'invalid host'})
-            path = urlsplit(self.path).path
+            parsed=urlsplit(self.path); path=parsed.path
+            query=parse_qs(parsed.query,keep_blank_values=True)
             if path == '/':
                 page = (Path(__file__).parent/'static'/'index.html').read_text(encoding='utf-8')
                 return self.respond(200, page.replace('__TOKEN_JSON__', json.dumps(console.token)).encode('utf-8'), 'text/html; charset=utf-8')
             if path == '/api/status': return self.respond(200, console.status())
+            if path == '/api/runs':
+                try: return self.respond(200, console.catalog_list(query.get('scope',['active'])[0]))
+                except ValueError as exc: return self.respond(400,{'error':str(exc)})
+                except (OSError,RuntimeError) as exc: return self.respond(503,{'error':str(exc)})
+            if path.startswith('/api/runs/') and path.endswith('/video'):
+                return self.video(path[len('/api/runs/'):-len('/video')],query.get('scope',['active'])[0])
+            if path.startswith('/api/exports/'):
+                name=unquote(path[len('/api/exports/'):])
+                if not _EXPORT_NAME.fullmatch(name): return self.respond(400,{'error':'invalid export name'})
+                try:
+                    folder=_system_dir(console.output_root,'_exports'); file=_run_video(folder,name)
+                    with file.open('rb') as stream:
+                        self.send_response(200); self.send_header('Content-Type','application/zip')
+                        self.send_header('Content-Length',str(os.fstat(stream.fileno()).st_size))
+                        self.send_header('Content-Disposition',f'attachment; filename="{name}"')
+                        self.send_header('X-Content-Type-Options','nosniff'); self.end_headers()
+                        while chunk:=stream.read(256*1024): self.wfile.write(chunk)
+                    return
+                except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): return
+                except FileNotFoundError: return self.respond(404,{'error':'export not found'})
+                except (ValueError,OSError) as exc: return self.respond(400,{'error':str(exc)})
             if path == '/api/dynamic-image':
                 with console.lock: frame = console.dynamic_jpeg
                 if frame: return self.respond(200, frame, 'image/jpeg')
@@ -360,7 +688,17 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 if n < 0 or n > 16384: raise ValueError('invalid body length')
                 body = json.loads(self.rfile.read(n) or b'{}')
                 if not isinstance(body, dict): raise ValueError('body must be an object')
-                path = urlsplit(self.path).path
+                parsed=urlsplit(self.path); path=parsed.path
+                if path == '/api/runs/batch':
+                    return self.respond(200,console.catalog_batch(body.get('action'),body.get('run_ids'),body.get('meta'),add_tags=True,scope=body.get('scope','active')))
+                if path == '/api/runs/export':
+                    return self.respond(200,console.export_runs(body.get('run_ids')))
+                match=re.fullmatch(r'/api/runs/([^/]+)/(meta|trash|restore|purge)',path)
+                if match:
+                    run_id=unquote(match[1]); action=match[2]
+                    meta=body.get('meta',body) if action=='meta' else None
+                    scope=parse_qs(parsed.query,keep_blank_values=True).get('scope',['active'])[0]
+                    return self.respond(200,console.catalog_batch('set_meta' if action=='meta' else action,[run_id],meta,scope=scope))
                 if path == '/api/estop/trigger':
                     console.trigger(); return self.respond(200, {'ok':True})
                 if path in {'/api/estop/reset', '/api/confirm'} or path in {'/api/'+x for x in MOTION}:
@@ -375,7 +713,9 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 console.start(action, body)
                 return self.respond(202, {'ok':True})
             except ValueError as exc: return self.respond(400, {'error':str(exc)})
+            except FileNotFoundError as exc: return self.respond(404, {'error':str(exc)})
             except RuntimeError as exc: return self.respond(409, {'error':str(exc)})
+            except OSError as exc: return self.respond(409, {'error':str(exc)})
             except Exception as exc: return self.respond(500, {'error':str(exc)})
     return ThreadingHTTPServer((host, port), Handler)
 

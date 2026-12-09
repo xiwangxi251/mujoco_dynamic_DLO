@@ -1,4 +1,10 @@
 import dataclasses
+import json
+import os
+import shutil
+import subprocess
+import io
+import zipfile
 import threading
 import time
 from pathlib import Path
@@ -49,7 +55,185 @@ def test_authentication_and_loopback(console_server):
         assert post(console,base,'estop/trigger',extra=extra).status_code==403
     assert not console.estop.latched
     assert requests.get(base+'/',headers={'Host':'evil.example'},timeout=3).status_code==403
+    assert "media-src 'self'" in requests.get(base+'/',timeout=3).headers['Content-Security-Policy']
     with pytest.raises(ValueError): make_server(console, 0, host='0.0.0.0')
+
+
+def test_history_runs_and_range_requests(console_server, tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    for name in ('dyn_old','dyn_new','dyn_missing'):
+        folder=tmp_path/name; folder.mkdir(); (folder/'top_rgb.mp4').write_bytes(b'original')
+        (folder/'top_rgb_web.mp4').write_bytes(b'0123456789')
+    (tmp_path/'dyn_new'/'result.json').write_text(json.dumps({'status':'completed','track_only':True,
+        'max_tracking_error_rad':.02,'closed_gripper_width_m':.01,'final_gripper_width_m':.02}),encoding='utf-8')
+    (tmp_path/'dyn_missing'/'result.json').write_text('{bad',encoding='utf-8')
+    os.utime(tmp_path/'dyn_new'/'top_rgb.mp4',(2000000000,2000000000))
+    rows=requests.get(base+'/api/runs',timeout=3).json()['runs']
+    assert len(rows)==3 and rows[0]['run_id']=='dyn_new' and rows[0]['action']=='track-only'
+    assert rows[0]['status']=='completed' and rows[0]['closed_gripper_width_m']==.01
+    assert next(row for row in rows if row['run_id']=='dyn_missing')['status']=='未知'
+    url=base+'/api/runs/dyn_new/video'
+    full=requests.get(url,timeout=3)
+    assert full.status_code==200 and full.headers['Accept-Ranges']=='bytes' and full.content==b'0123456789'
+    for header,expected,content in [('bytes=2-5','bytes 2-5/10',b'2345'),('bytes=7-','bytes 7-9/10',b'789'),('bytes=-3','bytes 7-9/10',b'789')]:
+        response=requests.get(url,headers={'Range':header},timeout=3)
+        assert response.status_code==206 and response.headers['Content-Range']==expected
+        assert int(response.headers['Content-Length'])==len(content) and response.content==content
+    response=requests.get(url,headers={'Range':'bytes=20-30'},timeout=3)
+    assert response.status_code==416 and response.headers['Content-Range']=='bytes */10'
+    for name in ('..%2fsecret','%2e%2e%5csecret','dyn_.._escape','%2fetc'):
+        assert requests.get(base+'/api/runs/'+name+'/video',timeout=3).status_code in (400,403,404)
+    assert requests.get(url,headers={'Host':'evil.example'},timeout=3).status_code==403
+
+
+def test_browser_video_transcodes_without_touching_original(console_server,tmp_path):
+    import cv2
+    import numpy as np
+    console,base=console_server; console.output_root=tmp_path
+    folder=tmp_path/'dyn_sample'; folder.mkdir(); source=folder/'top_rgb.mp4'
+    writer=cv2.VideoWriter(str(source),cv2.VideoWriter_fourcc(*'mp4v'),10.,(64,48))
+    assert writer.isOpened()
+    for frame in range(12): writer.write(np.full((48,64,3),frame*15,np.uint8))
+    writer.release(); original=source.read_bytes()
+    response=requests.get(base+'/api/runs/dyn_sample/video',headers={'Range':'bytes=0-31'},timeout=30)
+    assert response.status_code==206 and response.headers['Content-Range'].startswith('bytes 0-31/')
+    web=folder/'top_rgb_web.mp4'; assert web.exists() and source.read_bytes()==original
+    capture=cv2.VideoCapture(str(web)); ok,image=capture.read(); capture.release()
+    assert ok and image.shape[:2]==(48,64)
+    ffprobe=shutil.which('ffprobe')
+    if ffprobe:
+        probe=subprocess.run([ffprobe,'-v','error','-select_streams','v:0','-show_entries',
+            'stream=codec_name,codec_tag_string,has_b_frames','-of','json',str(web)],capture_output=True,text=True,check=True)
+        stream=json.loads(probe.stdout)['streams'][0]
+        assert stream['codec_name']=='h264' and stream['codec_tag_string']=='avc1' and stream['has_b_frames']==0
+
+
+def test_video_missing_ffmpeg_returns_json(console_server,tmp_path,monkeypatch):
+    from panda_cable_grasp.real_nero.console import server
+    console,base=console_server; console.output_root=tmp_path
+    folder=tmp_path/'dyn_no_ffmpeg'; folder.mkdir(); (folder/'top_rgb.mp4').write_bytes(b'not h264')
+    monkeypatch.setattr(server,'_is_h264',lambda _:False)
+    monkeypatch.setattr(server,'_ffmpeg_path',lambda:None)
+    response=requests.get(base+'/api/runs/dyn_no_ffmpeg/video',timeout=3)
+    assert response.status_code==503 and 'ffmpeg' in response.json()['error']
+
+
+def make_recording(root,run_id):
+    folder=root/run_id; folder.mkdir(parents=True)
+    (folder/'top_rgb.mp4').write_bytes(b'original video')
+    (folder/'top_rgb_web.mp4').write_bytes(b'browser copy')
+    (folder/'result.json').write_text('{"status":"completed","track_only":true}',encoding='utf-8')
+    (folder/'trajectory.jsonl').write_text('{"phase":"TRACK"}\n',encoding='utf-8')
+    return folder
+
+
+def test_catalog_metadata_persists_and_counts(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    folder=make_recording(tmp_path,'dyn_a'); before={p.name:p.read_bytes() for p in folder.iterdir()}
+    meta={'category':'精选/论文','tags':['自主机械蛇','贴边蹲守'],'starred':True,'note':'保留抓点'}
+    assert post(console,base,'runs/dyn_a/meta',meta).status_code==200
+    restarted=Console(load_config(),mock=False,output_root=tmp_path)
+    data=restarted.catalog_list('active'); row=data['runs'][0]
+    assert all(row[k]==v for k,v in meta.items())
+    assert data['counts']['starred']==1 and data['counts']['categories']['精选/论文']==1
+    assert row['size_mb']>=0 and '精选/论文' in data['categories']
+    assert {p.name:p.read_bytes() for p in folder.iterdir()}==before
+    assert post(console,base,'runs/dyn_a/meta',{'category':'自定义'}).status_code==200
+    assert restarted.catalog_list('active')['runs'][0]['tags']==meta['tags']
+
+
+def test_catalog_batch_trash_restore_purge_and_running_guard(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    a=make_recording(tmp_path,'dyn_a'); b=make_recording(tmp_path,'dyn_b')
+    assert post(console,base,'runs/dyn_a/meta',{'tags':['旧标签']}).status_code==200
+    batch={'action':'set_meta','run_ids':['dyn_a','dyn_b'],'meta':{'category':'失败分析','tags':['新标签'],'starred':True}}
+    assert post(console,base,'runs/batch',batch).status_code==200
+    runs=requests.get(base+'/api/runs',timeout=3).json()['runs']; by_id={r['run_id']:r for r in runs}
+    assert by_id['dyn_a']['tags']==['旧标签','新标签'] and by_id['dyn_b']['starred'] is True
+    with console.lock: console.task='dynamic-grasp'; console.active_run_id='dyn_a'
+    assert post(console,base,'runs/batch',{'action':'trash','run_ids':['dyn_b','dyn_a']}).status_code==409
+    assert a.exists() and b.exists()
+    with console.lock: console.task=None; console.active_run_id=None
+    assert post(console,base,'runs/batch',{'action':'trash','run_ids':['dyn_a','dyn_b']}).status_code==200
+    assert not a.exists() and not b.exists()
+    listed=requests.get(base+'/api/runs?scope=trash',timeout=3).json()
+    assert len(listed['runs'])==2 and listed['counts']['trash']==2
+    assert post(console,base,'runs/dyn_a/meta?scope=trash',{'note':'回收站复核'}).status_code==200
+    assert requests.get(base+'/api/runs/dyn_a/video?scope=trash',headers={'Range':'bytes=0-3'},timeout=3).content==b'brow'
+    assert post(console,base,'runs/dyn_a/restore').status_code==200 and a.exists()
+    assert post(console,base,'runs/dyn_a/purge').status_code==404 and a.exists()
+    (tmp_path/'_trash'/'dyn_b'/'top_rgb.mp4').unlink()
+    assert requests.get(base+'/api/runs?scope=trash',timeout=3).json()['runs'][0]['has_video'] is False
+    assert post(console,base,'runs/batch',{'action':'purge','run_ids':['dyn_b']}).status_code==200
+    assert not (tmp_path/'_trash'/'dyn_b').exists() and a.exists()
+    restored=requests.get(base+'/api/runs',timeout=3).json()['runs'][0]
+    assert restored['category']=='失败分析' and restored['note']=='回收站复核'
+
+
+def test_export_preserves_originals_and_downloads_zip(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    a=make_recording(tmp_path,'dyn_a'); make_recording(tmp_path,'dyn_b')
+    assert post(console,base,'runs/dyn_a/meta',{'category':'精选/论文','note':'保留'}).status_code==200
+    response=post(console,base,'runs/export',{'run_ids':['dyn_a','dyn_b']})
+    assert response.status_code==200
+    download=requests.get(base+response.json()['download_url'],timeout=3)
+    assert download.status_code==200 and download.headers['Content-Type']=='application/zip'
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        assert set(archive.namelist())=={'catalog_summary.json',*[f'{r}/{n}' for r in ('dyn_a','dyn_b') for n in ('top_rgb.mp4','result.json','trajectory.jsonl')]}
+        assert archive.read('dyn_a/top_rgb.mp4')==a.joinpath('top_rgb.mp4').read_bytes()
+        assert json.loads(archive.read('catalog_summary.json'))[0]['note']=='保留'
+    a.joinpath('trajectory.jsonl').unlink()
+    response=post(console,base,'runs/export',{'run_ids':['dyn_a']})
+    assert response.status_code==409 and 'trajectory.jsonl' in response.json()['error']
+    assert requests.get(base+'/api/exports/..%2fsecret.zip',timeout=3).status_code in (400,403,404)
+
+
+def test_catalog_rejects_unauthorized_and_invalid_ids(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path; folder=make_recording(tmp_path,'dyn_safe')
+    for extra in ({'Host':'evil.example'},{'Origin':'http://evil.example'},{'X-Console-Token':'wrong'}):
+        assert post(console,base,'runs/dyn_safe/trash',extra=extra).status_code==403
+    assert requests.post(base+'/api/runs/dyn_safe/trash',json={},headers={'Origin':base},timeout=3).status_code==403
+    for bad in ('..%2fsecret','dyn_.._escape','_trash','%5csecret','dyn_safe.'):
+        assert post(console,base,'runs/'+bad+'/trash').status_code in (400,403,404)
+        assert post(console,base,'runs/batch',{'action':'purge','run_ids':[bad]}).status_code in (400,403,404)
+    assert folder.exists()
+
+
+def test_catalog_does_not_move_real_active_mock_run(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    assert post(console,base,'track-preview',{'duration_s':3.}).status_code==202
+    wait_for(console,lambda s:s['dynamic_status'] is not None)
+    with console.lock: run_id=console.active_run_id
+    assert run_id and (tmp_path/run_id/'top_rgb.mp4').exists()
+    assert post(console,base,'runs/'+run_id+'/trash').status_code==409
+    assert post(console,base,'runs/batch',{'action':'trash','run_ids':[run_id.upper()]}).status_code in (400,409)
+    assert post(console,base,'runs/export',{'run_ids':[run_id]}).status_code==409
+    assert post(console,base,'stop-dynamic').status_code==200
+    wait_for(console,lambda s:s['task'] is None)
+    assert (tmp_path/run_id/'top_rgb.mp4').exists()
+
+
+def test_catalog_lists_more_than_forty_and_rejects_corrupt_catalog(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    for i in range(45):
+        folder=tmp_path/f'dyn_{i:03d}'; folder.mkdir(); (folder/'top_rgb.mp4').write_bytes(b'video')
+    system=tmp_path/'_ignored'; system.mkdir(); (system/'top_rgb.mp4').write_bytes(b'video')
+    data=requests.get(base+'/api/runs',timeout=3).json()
+    assert len(data['runs'])==45 and data['counts']['all']==45
+    catalog=tmp_path/'_catalog.json'; catalog.write_text('{broken',encoding='utf-8')
+    assert post(console,base,'runs/dyn_000/meta',{'starred':True}).status_code==409
+    assert catalog.read_text(encoding='utf-8')=='{broken'
+
+
+def test_catalog_rejects_linked_run_and_trash(console_server,tmp_path):
+    console,base=console_server; console.output_root=tmp_path
+    outside=tmp_path/'elsewhere'; outside.mkdir(); (outside/'top_rgb.mp4').write_bytes(b'original')
+    link=tmp_path/'dyn_link'
+    try: link.symlink_to(outside,target_is_directory=True)
+    except OSError: pytest.skip('directory symlinks unavailable')
+    assert post(console,base,'runs/dyn_link/trash').status_code==400
+    assert requests.get(base+'/api/runs/dyn_link/video',timeout=3).status_code==400
+    assert (outside/'top_rgb.mp4').read_bytes()==b'original'
 
 
 def test_confirmation_required_before_action(console_server):
