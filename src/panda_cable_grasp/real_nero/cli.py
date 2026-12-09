@@ -3,19 +3,26 @@ import numpy as np
 from .config import load_config
 from .safety import SafetyGovernor,EstopLatch,SafetyError
 from .robot import MockNeroBackend,RealNeroBackend
-from .cameras import TopD436Camera,WristDaBaiCamera,DualCameraRig
+from .cameras import TopD436Camera,create_wrist_camera,DualCameraRig
 from pathlib import Path
 STAGE2_RECEIPT_DIR=Path('C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage2')
 
 def doctor(c):
-    import importlib.metadata as md, torch, pyrealsense2 as rs, pyorbbecsdk as ob
+    import importlib.metadata as md, torch, pyrealsense2 as rs
     from .usb_can import scan_gs_usb_devices
     top=[{'serial':d.get_info(rs.camera_info.serial_number),'usb':d.get_info(rs.camera_info.usb_type_descriptor)} for d in rs.context().query_devices()]
-    ctx=ob.Context(); devices=ctx.query_devices(); wrist=[]
-    for i in range(devices.get_count()):
-        d=devices.get_device_by_index(i); info=d.get_device_info(); wrist.append({'serial':info.get_serial_number(),'name':info.get_name()})
+    wrist=[d for d in top if d['serial']==c.wrist_serial]
+    try:
+        import pyorbbecsdk as ob
+        ctx=ob.Context(); devices=ctx.query_devices()
+        for i in range(devices.get_count()):
+            d=devices.get_device_by_index(i); info=d.get_device_info(); wrist.append({'serial':info.get_serial_number(),'name':info.get_name()})
+    except ImportError: pass
     can=scan_gs_usb_devices()
-    result={'config':'valid','read_only':c.read_only,'torch':torch.__version__,'cuda_available':torch.cuda.is_available(),'cuda':torch.version.cuda,'gpu':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,'sdk_versions':{n:md.version(n) for n in ('pyAgxArm','gs-usb','libusb-package','pyrealsense2','pyorbbecsdk')},'can_detected':can,'top':top,'wrist':wrist}
+    def version(name):
+        try: return md.version(name)
+        except md.PackageNotFoundError: return None
+    result={'config':'valid','read_only':c.read_only,'torch':torch.__version__,'cuda_available':torch.cuda.is_available(),'cuda':torch.version.cuda,'gpu':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,'sdk_versions':{n:version(n) for n in ('pyAgxArm','gs-usb','libusb-package','pyrealsense2','pyorbbecsdk')},'can_detected':can,'top':top,'wrist':wrist}
     print(json.dumps(result,default=str,ensure_ascii=False));
     if not any(x['serial']==c.top_serial for x in top) or not any(x['serial']==c.wrist_serial for x in wrist) or not can: raise RuntimeError('hardware missing')
 
@@ -46,7 +53,7 @@ def monitor_robot(c,seconds):
     finally: b.close()
 
 def monitor_cameras(c,seconds,allow):
-    rig=DualCameraRig(TopD436Camera(c,allow),WristDaBaiCamera(c)); pair=None; skews=[]
+    rig=DualCameraRig(TopD436Camera(c,allow),create_wrist_camera(c,allow)); pair=None; skews=[]
     try:
         rig.start(); end=time.monotonic()+seconds
         while time.monotonic()<end:
@@ -64,7 +71,7 @@ def monitor_cameras(c,seconds,allow):
     finally: rig.close()
     reconnect=[]
     for cycle in range(2):
-        camera=WristDaBaiCamera(c); received=0; previous=None; gaps=0
+        camera=create_wrist_camera(c,allow); received=0; previous=None; gaps=0
         try:
             camera.start(); deadline=time.monotonic()+10
             while received<15 and time.monotonic()<deadline:

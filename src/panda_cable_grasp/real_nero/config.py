@@ -48,6 +48,8 @@ class SiteConfig:
     top_leave_one_out_mm: float
     ready_pose_q_rad: list[float]
     T_base_cam: list[list[float]]
+    T_flange_wrist: list[list[float]] | None = None
+    wrist_calibration_date: str = ''
 
     def __post_init__(self):
         for name in ('read_only','tcp_reviewed','workspace_reviewed','joint_limits_reviewed','stopping_test_passed','calibration_reviewed','wrist_calibration_reviewed'):
@@ -61,6 +63,10 @@ class SiteConfig:
         import numpy as np
         T=np.asarray(self.T_base_cam,dtype=float)
         if T.shape!=(4,4) or not np.isfinite(T).all() or not np.allclose(T[3],[0,0,0,1]) or not np.allclose(T[:3,:3].T@T[:3,:3],np.eye(3),atol=1e-5) or not np.isclose(np.linalg.det(T[:3,:3]),1,atol=1e-5): raise ValueError('invalid T_base_cam')
+        if self.T_flange_wrist is not None:
+            W=np.asarray(self.T_flange_wrist,dtype=float)
+            if W.shape!=(4,4) or not np.isfinite(W).all() or not np.allclose(W[3],[0,0,0,1]) or not np.allclose(W[:3,:3].T@W[:3,:3],np.eye(3),atol=1e-5) or not np.isclose(np.linalg.det(W[:3,:3]),1,atol=1e-5): raise ValueError('invalid T_flange_wrist')
+        if not isinstance(self.wrist_calibration_date,str): raise ValueError('invalid wrist calibration date')
         if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in (self.top_consistency_mm,self.top_consistency_deg,self.top_leave_one_out_mm)): raise ValueError('invalid calibration residuals')
         if not math.isfinite(self.table_z_m) or not isinstance(self.top_calibration_date,str): raise ValueError('invalid calibration metadata')
         if self.tcp_min!=self.workspace_min_m or self.tcp_max!=self.workspace_max_m: raise ValueError('TCP and workspace bounds disagree')
@@ -74,5 +80,6 @@ class SiteConfig:
 def load_config(path=None):
     if path is None: path=Path(__file__).resolve().parents[3]/'configs'/'real_nero_site_local.yaml'
     with open(path,encoding='utf-8-sig') as f: data=yaml.safe_load(f)
-    if not isinstance(data,dict) or set(data)!={f.name for f in fields(SiteConfig)}: raise ValueError('missing or unknown configuration fields')
+    optional={'T_flange_wrist','wrist_calibration_date'}
+    if not isinstance(data,dict) or set(data)-{f.name for f in fields(SiteConfig)} or ({f.name for f in fields(SiteConfig)}-optional)-set(data): raise ValueError('missing or unknown configuration fields')
     return SiteConfig(**data)

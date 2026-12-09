@@ -92,7 +92,7 @@ def test_live_always_read_only_and_no_command(monkeypatch, tmp_path):
         def close(self): calls.append(('rig_close',))
     monkeypatch.setattr(robot, 'RealNeroBackend', Robot)
     monkeypatch.setattr(cameras, 'TopD436Camera', lambda *a: object())
-    monkeypatch.setattr(cameras, 'WristDaBaiCamera', lambda *a: object())
+    monkeypatch.setattr(cameras, 'create_wrist_camera', lambda *a: object())
     monkeypatch.setattr(cameras, 'DualCameraRig', Rig)
     d = Dashboard(SimpleNamespace(estop_file=str(tmp_path/'estop'), read_only=False), 'live')
     d.acquire()

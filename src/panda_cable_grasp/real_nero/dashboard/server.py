@@ -67,12 +67,12 @@ class Dashboard:
             if self.robot is not None or self.rig is not None:
                 raise RuntimeError('previous hardware release failed; restart only after resolving it')
             from ..robot import RealNeroBackend
-            from ..cameras import TopD436Camera, WristDaBaiCamera, DualCameraRig
+            from ..cameras import TopD436Camera, create_wrist_camera, DualCameraRig
             # This is the sole backend construction path, always read-only.
             self.robot = RealNeroBackend(self.cfg, read_only=True)
             try:
                 self.robot.connect()
-                self.rig = DualCameraRig(TopD436Camera(self.cfg, self.allow), WristDaBaiCamera(self.cfg))
+                self.rig = DualCameraRig(TopD436Camera(self.cfg, self.allow), create_wrist_camera(self.cfg, self.allow))
                 self.rig.start()
                 self.connected = True
                 self.error = None

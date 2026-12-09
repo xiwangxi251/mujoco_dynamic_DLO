@@ -63,6 +63,34 @@ class WristDaBaiCamera:
     def close(self):
         if self.pipeline: self.pipeline.stop(); self.pipeline=None
 
+class WristD405Camera(TopD436Camera):
+    def start(self):
+        import pyrealsense2 as rs
+        self.rs=rs
+        dev=next((d for d in rs.context().query_devices() if d.get_info(rs.camera_info.serial_number)==self.cfg.wrist_serial),None)
+        if dev is None: raise RuntimeError('D405 not found')
+        self.usb=dev.get_info(rs.camera_info.usb_type_descriptor); self.degraded=self.usb.startswith('2')
+        if self.degraded and not self.allow: raise RuntimeError('USB 2 fallback not allowed')
+        fps=15 if self.degraded else self.cfg.wrist_fps
+        p=rs.pipeline(); c=rs.config(); c.enable_device(self.cfg.wrist_serial)
+        c.enable_stream(rs.stream.color,640,480,rs.format.bgr8,fps)
+        c.enable_stream(rs.stream.depth,640,480,rs.format.z16,fps)
+        profile=p.start(c); self.pipeline=p; self.align=rs.align(rs.stream.color)
+        self.scale=profile.get_device().first_depth_sensor().get_depth_scale()*1000
+        i=profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.ppx,cy=i.ppy,coeffs=list(i.coeffs),model=str(i.model),width=i.width,height=i.height)
+
+
+def create_wrist_camera(cfg,allow_usb2_fallback=False):
+    serial=str(cfg.wrist_serial)
+    if serial.isdigit(): return WristD405Camera(cfg,allow_usb2_fallback)
+    try:
+        import pyrealsense2 as rs
+        if any(d.get_info(rs.camera_info.serial_number)==serial for d in rs.context().query_devices()):
+            return WristD405Camera(cfg,allow_usb2_fallback)
+    except (ImportError,RuntimeError,OSError): pass
+    return WristDaBaiCamera(cfg)
+
 class DualCameraRig:
     def __init__(self,top,wrist):
         self.cameras={'top':top,'wrist':wrist}; self.lock=threading.Lock(); self.frames={}; self.counts={'top':0,'wrist':0}; self.first={}; self.last={}; self.errors={}; self.last_seq={}; self.seq_gaps={'top':0,'wrist':0}; self.seq_duplicates={'top':0,'wrist':0}; self.seq_resets={'top':0,'wrist':0}; self.stop_event=threading.Event(); self.threads=[]

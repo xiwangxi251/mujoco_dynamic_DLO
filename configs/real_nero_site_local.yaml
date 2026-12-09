@@ -30,11 +30,13 @@ estop_file: 'C:/Users/27642/Desktop/mujoco/outputs/tmp/real_nero_stage1/estop.lo
 top_serial: '408122071713'
 top_fps: 30
 top_intrinsics_reference: [386.578, 386.180, 324.119, 239.057]
-wrist_serial: 'CC1N16200AG'
+wrist_serial: '262122272098'
 wrist_fps: 30
-wrist_intrinsics_reference: [489.3185, 489.3185, 322.0326, 214.0756]
-extrinsics_note: 'Top D436 reviewed 2026-12-02; wrist DC1 remains uncalibrated'
-wrist_calibration_reviewed: false
+wrist_intrinsics_reference: [392.504, 392.003, 317.170, 234.708]
+extrinsics_note: 'Top D436 reviewed 2026-12-02 (2.43mm); wrist D405 reviewed 2026-12-09 (13 samples, 2.55mm/0.90deg, LOO 3.15mm)'
+wrist_calibration_reviewed: true
+wrist_calibration_date: '2026-12-09'
+T_flange_wrist: [[-0.019500226518647783, 0.3451721675759204, -0.9383367817029564, -0.06194593032007452], [0.013380836619324349, -0.9383410834208662, -0.34545182641856403, 0.07917154602445403], [-0.9997203080747574, -0.019292120036312477, 0.013679171298588883, -0.011070343253210546], [0.0, 0.0, 0.0, 1.0]]
 table_z_m: 0.0
 top_calibration_date: '2026-12-02'
 top_consistency_mm: 2.43

@@ -12,7 +12,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from .calibration import BoardSpec, detect_charuco_pose, load_archived_session, render_verification_montage, solve_handeye
 from .robot import RealNeroBackend
-from .cameras import TopD436Camera, WristDaBaiCamera
+from .cameras import TopD436Camera, create_wrist_camera
 
 ROOT=Path('C:/Users/27642/Desktop/mujoco')
 TEMP_ROOT=ROOT/'outputs/tmp/real_nero_stage3'
@@ -120,7 +120,7 @@ def capture_sample(session,frame,state,stable,board_spec,min_corners=12,*,now_ns
 def capture(camera_name,session,cfg,board_spec=None,min_corners=12):
     root=writable_path(session); spec=board_spec_for(root,board_spec)
     if min_corners<4: raise ValueError('min_corners must be at least 4')
-    camera=TopD436Camera(cfg) if camera_name=='top' else WristDaBaiCamera(cfg)
+    camera=TopD436Camera(cfg) if camera_name=='top' else create_wrist_camera(cfg)
     robot=RealNeroBackend(cfg,read_only=True); window=StationarityWindow(max_age_s=cfg.feedback_timeout_s)
     saved=0
     try:
