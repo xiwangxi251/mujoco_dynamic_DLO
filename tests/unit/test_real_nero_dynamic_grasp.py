@@ -26,20 +26,20 @@ def test_tracker_velocity_prediction_yaw_lost_and_annulus():
     lost=tracker.update(None,.2)
     assert not lost['detected'] and lost['lost_frames']==1 and lost['raw_xy']==second['raw_xy']
     regained=tracker.update(detection(-.31),.3)
-    assert regained['target_changed'] and regained['vel_xy']==[0.,0.]
-    jumped=tracker.update(detection(-.28),.31)
-    assert jumped['target_changed'] and jumped['vel_xy']==[0.,0.]
+    assert not regained['target_changed'] and regained['vel_xy'][0]==pytest.approx(.025)
+    jumped=tracker.update(detection(-.22),.31)
+    assert jumped['occlusion_extrapolated'] and not jumped['target_changed'] and not jumped['in_annulus']
     outside=tracker.update(detection(-.45,y=.40),.4)
     assert not outside['in_annulus']
     assert not tracker.update({**detection(-.3),'segmentation':'foreground'},.5)['detected']
 
 
 def test_tracker_expanded_annulus_and_workspace_margin():
-    tracker=DynamicCableTracker(load_config(),camera=object(),alpha=1.,velocity_alpha=1.)
-    assert tracker.update(detection(-.28,y=0.),1.)['in_annulus']
-    assert tracker.update(detection(-.56*np.cos(np.pi/6),y=.28),2.)['in_annulus']
-    assert not tracker.update(detection(-.56,y=0.),3.)['in_annulus']  # 2 cm edge margin
-    assert not tracker.update(detection(-.50,y=.30),4.)['in_annulus']
+    def once(x,y): return DynamicCableTracker(load_config(),camera=object(),alpha=1.,velocity_alpha=1.).update(detection(x,y=y),1.)
+    assert once(-.28,0.)['in_annulus']
+    assert once(-.56*np.cos(np.pi/6),.28)['in_annulus']
+    assert not once(-.56,0.)['in_annulus']  # 2 cm edge margin
+    assert not once(-.50,.30)['in_annulus']
 
 
 def test_tracker_prediction_capped():
@@ -80,11 +80,106 @@ def test_tracking_and_grasp_completion_have_separate_deadlines():
     with pytest.raises(SafetyError,match='completion timed out'): grasp.check('LIFT',24.91)
 
 
+@pytest.mark.parametrize('previous',['DESCEND','RECOVER'])
+def test_return_to_tracking_resets_committed_phase_clock(previous):
+    from panda_cable_grasp.real_nero.dynamic_grasp import _GraspPhaseClock
+    clock=_GraspPhaseClock(0.,25.)
+    clock.check('DESCEND',1.)
+    assert clock.committed_at==1.
+    clock.transition(previous,'TRACK')
+    assert clock.committed_at is None
+    clock.check('TRACK',11.1)
+    clock.check('DESCEND',11.2)
+    assert clock.committed_at==pytest.approx(11.2)
+
+
 def test_window_is_immediate_and_does_not_require_slow_cable():
     from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
     planner=DynamicGraspPlanner(load_config()); planner.phase='TRACK'
     obs={'detected':True,'in_annulus':True,'pred_xy':[-.31,.22],'grasp_yaw':0.,'speed_m_s':.25}
     assert planner.step(obs,[-.31,.22,.09],0.,0.)['phase']=='DESCEND'
+
+
+def test_occlusion_continues_committed_descent_but_cannot_start_it():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    cfg=load_config()
+    obs={'detected':True,'in_annulus':False,'occlusion_extrapolated':True,
+         'pred_xy':[-.30,.22],'vel_xy':[.02,0.],'grasp_yaw':0.}
+    tracking=DynamicGraspPlanner(cfg)
+    assert tracking.step({**obs,'in_annulus':True},[-.30,.22,.09],0.,0.)['phase']=='TRACK'
+    planner=DynamicGraspPlanner(cfg); planner.phase='DESCEND'; planner.phase_started=0.
+    result=planner.step(obs,[-.314,.22,.04],0.,.2,gripper_width_m=.07)
+    assert result['phase']=='DESCEND' and result['target_xyz'][2]<.04 and result['gripper'] is None
+    assert result['target_xyz'][0]==pytest.approx(-.30+.02*.02)
+    still_inside=planner.step({**obs,'occlusion_extrapolated':False},[-.30,.22,.03],0.,.3,gripper_width_m=.07)
+    assert still_inside['phase']=='DESCEND'
+    close=planner.step(obs,[-.30,.22,.009],0.,.4,gripper_width_m=.07)
+    assert close['phase']=='CLOSE' and close['gripper']=='close'
+
+
+def test_outside_extrapolation_holds_descent_and_real_outside_returns_tracking():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    cfg=load_config(); planner=DynamicGraspPlanner(cfg); planner.phase='DESCEND'; planner.phase_started=0.
+    obs={'detected':True,'in_annulus':False,'occlusion_extrapolated':True,
+         'pred_xy':[cfg.workspace_min_m[0]-.1,.22],'vel_xy':[0.,0.],'grasp_yaw':0.}
+    held=planner.step(obs,[-.31,.22,.04],0.,.2,gripper_width_m=.07)
+    assert held['phase']=='DESCEND' and held['target_xyz'][2]==pytest.approx(.04) and held['gripper'] is None
+    assert held['extrapolation_safe'] is False
+    real=planner.step({**obs,'occlusion_extrapolated':False},[-.31,.22,.04],0.,.3,gripper_width_m=.07)
+    assert real['phase']=='TRACK' and real['target_xyz'][2]==pytest.approx(planner.cfg.hover_z_m)
+    planner.phase='DESCEND'; planner.phase_started=.3
+    real=planner.step({**obs,'occlusion_extrapolated':False,'pred_xy':[-.30,.22],
+                       'raw_target_xyz':[cfg.workspace_min_m[0]-.1,.22,.006]},[-.31,.22,.04],0.,.4,gripper_width_m=.07)
+    assert real['phase']=='TRACK'
+
+
+def test_workspace_projection_nearest_points_and_invalid_inputs():
+    from panda_cable_grasp.real_nero.dynamic_grasp import _project_xy_to_workspace, _valid_dynamic_target
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-.6,-.6,.001],workspace_max_m=[.6,.6,.45],
+                            tcp_min=[-.6,-.6,.001],tcp_max=[.6,.6,.45])
+    for source,expected in [([.35,.1],[.35,.1]),([.8,0.],[.55,0.]),([.1,0.],[.29,0.]),([0.,0.],[.29,0.])]:
+        result=_project_xy_to_workspace(cfg,source)
+        assert result==pytest.approx(expected)
+        assert _valid_dynamic_target(cfg,[*result,.09])
+    narrow=dataclasses.replace(cfg,workspace_min_m=[-.5,.30,.001],workspace_max_m=[-.2,.50,.45],
+                              tcp_min=[-.5,.30,.001],tcp_max=[-.2,.50,.45])
+    result=_project_xy_to_workspace(narrow,[-.7,2.])
+    assert result==pytest.approx([-(.55**2-.49**2)**.5,.49])
+    assert _valid_dynamic_target(narrow,[*result,.09])
+    with pytest.raises(ValueError): _project_xy_to_workspace(cfg,[float('nan'),0.])
+    empty=dataclasses.replace(cfg,workspace_min_m=[.01,.01,.001],workspace_max_m=[.1,.1,.45],
+                              tcp_min=[.01,.01,.001],tcp_max=[.1,.1,.45])
+    with pytest.raises(ValueError,match='empty workspace'): _project_xy_to_workspace(empty,[0.,0.])
+
+
+def test_outside_target_tracks_projection_without_grasp_then_transitions():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner, _project_xy_to_workspace
+    cfg=load_config(); planner=DynamicGraspPlanner(cfg)
+    outside=[cfg.workspace_min_m[0]-.03,.22]
+    edge=_project_xy_to_workspace(cfg,outside)
+    obs={'detected':True,'in_annulus':True,'pred_xy':outside,'grasp_yaw':.3,'vel_xy':[0.,0.]}
+    pos=[*edge,.09]
+    result=planner.step(obs,pos,.3,0.)
+    assert result['phase']=='TRACK' and not result['window_ready'] and result['gripper'] is None
+    assert result['target_xyz'][:2]==pytest.approx(edge)
+    assert result['target_yaw']==pytest.approx(.3)
+    obs['pred_xy']=edge.tolist()
+    result=planner.step(obs,pos,.3,.02)
+    assert result['phase']=='DESCEND' and result['window_ready']
+    obs['pred_xy']=outside
+    result=planner.step(obs,[*edge,.02],.3,.04,gripper_width_m=.07)
+    assert result['phase']=='TRACK' and result['gripper'] is None and result['target_xyz'][2]==pytest.approx(.09)
+
+
+@pytest.mark.parametrize('phase',['TRACK','DESCEND','CLOSE'])
+def test_projected_control_target_stays_in_workspace_with_feedforward(phase):
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner, _valid_dynamic_target
+    cfg=load_config(); planner=DynamicGraspPlanner(cfg); planner.phase=phase
+    obs={'detected':True,'in_annulus':False,'pred_xy':[cfg.workspace_min_m[0]-.10,.22],
+         'grasp_yaw':0.,'vel_xy':[-5.,0.]}
+    command=planner.step(obs,[-.31,.22,.09],0.,0.,gripper_width_m=.07)
+    assert _valid_dynamic_target(cfg,command['target_xyz'])
+    assert not command['window_ready']
 
 
 def test_incremental_step_respects_velocity_acceleration_and_workspace(monkeypatch):
@@ -187,9 +282,9 @@ def test_vertical_speed_follows_dynamic_limit(velocity,vertical,lift):
     obs={'detected':True,'in_annulus':True,'pred_xy':[-.31,.22], 'grasp_yaw':0.,'speed_m_s':0.}
     position=np.array([-.31,.22,.10])
     planner.phase='DESCEND'
-    assert planner.step(obs,position,0.,0.)['target_xyz'][2]==pytest.approx(planner.cfg.grasp_z_m(load_config()))
+    assert planner.step(obs,position,0.,0.)['target_xyz'][2]==pytest.approx(.065)
     planner.phase='LIFT'
-    assert planner.step(obs,position,0.,0.)['target_xyz'][2]==pytest.approx(planner.cfg.lift_z_m)
+    assert planner.step(obs,position,0.,0.,gripper_width_m=.020)['target_xyz'][2]==pytest.approx(planner.cfg.lift_z_m)
 
 
 def test_descent_landing_flare_and_continuous_xy_tracking():
@@ -198,21 +293,21 @@ def test_descent_landing_flare_and_continuous_xy_tracking():
     planner.phase='DESCEND'
     obs={'detected':True,'in_annulus':True,'pred_xy':[-.27,.25], 'grasp_yaw':0.,'speed_m_s':0.}
     pos=np.array([-.31,.22,.04]); result=planner.step(obs,pos,0.,0.)
-    assert result['target_xyz'][:2]==pytest.approx([-.274,.247])
-    assert result['target_xyz'][2]==pytest.approx(cfg.table_min_z_m+.004)
+    assert result['target_xyz'][:2]==pytest.approx([-.27,.25])
+    assert result['target_xyz'][2]==pytest.approx(.028)
     pos=np.array([-.30,.23,.019]); result=planner.step(obs,pos,0.,.02)
-    assert result['target_xyz'][:2]==pytest.approx([-.273,.248])
+    assert result['target_xyz'][:2]==pytest.approx([-.27,.25])
     pos=np.array([-.29,.24,.018]); result=planner.step(obs,pos,0.,.04)
-    assert result['target_xyz'][:2]==pytest.approx([-.272,.249])
+    assert result['target_xyz'][:2]==pytest.approx([-.27,.25])
     obs['pred_xy']=[-.20,.35]
-    assert planner.step(obs,pos,0.,.06)['target_xyz'][:2]==pytest.approx([-.209,.339])
+    assert planner.step(obs,pos,0.,.06)['target_xyz'][:2]==pytest.approx([-.20,.35])
     pos[2]=.009
     assert planner.step(obs,pos,0.,.08)['phase']=='CLOSE'
     lost=DynamicGraspPlanner(cfg); lost.phase='DESCEND'
     obs.update(detected=False,pred_xy=None)
     assert lost.step(obs,[-.31,.22,.06],0.,0.)['target_xyz'][:2]==pytest.approx([-.31,.22])
     obs.update(detected=True,pred_xy=[-.25,.3])
-    assert lost.step(obs,[-.31,.22,.055],0.,.02)['target_xyz'][:2]==pytest.approx([-.256,.292])
+    assert lost.step(obs,[-.31,.22,.055],0.,.02)['target_xyz'][:2]==pytest.approx([-.25,.30])
 
 
 def test_descent_resumes_tracking_after_two_lost_frames():
@@ -227,8 +322,56 @@ def test_descent_resumes_tracking_after_two_lost_frames():
         assert planner.locked_xy is None
     obs['pred_xy']=[-.27,.26]
     result=planner.step(obs,pos,.2,.06)
-    assert result['target_xyz'][:2]==pytest.approx([-.274,.256])
+    assert result['target_xyz'][:2]==pytest.approx([-.27,.26])
     assert planner.locked_xy is None
+
+
+@pytest.mark.parametrize('error,step',[(.0349,.035),(.0351,.012)])
+def test_descent_carrot_and_live_xy_prediction(error,step):
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    planner=DynamicGraspPlanner(load_config()); planner.phase='DESCEND'
+    obs={'detected':True,'in_annulus':True,'pred_xy':[-.31+error,.22],
+         'vel_xy':[.05,0.],'grasp_yaw':0.}
+    cmd=planner.step(obs,[-.31,.22,.10],0.,0.)
+    assert cmd['target_xyz'][:2]==pytest.approx([-.31+error+.001,.22])
+    assert cmd['target_xyz'][2]==pytest.approx(.10-step)
+    cmd=planner.step(obs,[-.31,.22,.010],0.,.02)
+    assert cmd['target_xyz'][2]>=planner.cfg.grasp_z_m(planner.site_cfg)
+
+
+def test_real_kinematics_descent_step_corrects_moving_xy():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    from panda_cable_grasp.real_nero.ik import NeroKinematics
+    kin=NeroKinematics(); q=np.asarray(kin.solve(kin.cfg.ready_pose_q_rad,[-.30,.20,.10],2.8)['q_rad'])
+    pos,rot=kin.fk(q); yaw=float(np.arctan2(rot[1,2],rot[0,2]))
+    planner=DynamicGraspPlanner(kin.cfg); planner.phase='DESCEND'
+    obs={'detected':True,'in_annulus':True,'pred_xy':[pos[0]+.02,pos[1]],'vel_xy':[.05,0.],'grasp_yaw':yaw}
+    command=planner.step(obs,pos,yaw,0.)
+    result,valid=solve_incremental(kin,q,command['target_xyz'],yaw,max_vel=.8,max_accel=2.4,phase='DESCEND')
+    point,_=kin.fk(result)
+    assert valid and point[0]-pos[0]>1e-5 and point[2]<pos[2]
+    assert np.max(np.abs((result-q)/.02))<=2.4*.02+1e-8
+    assert np.all(result>=kin.lower) and np.all(result<=kin.upper) and point[2]>=kin.cfg.table_min_z_m
+
+
+def test_incremental_weighted_progress_accepts_xy_priority(monkeypatch):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-1.); upper=np.full(7,1.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],0.,.1+q[0]]),rot
+    def jac(model,data,jp,jr,point,body): jp[0,0]=jp[2,0]=1.
+    monkeypatch.setattr(mujoco,'mj_jac',jac)
+    q=np.zeros(7); target=np.array([.025,0.,.065])
+    result,valid=solve_incremental(Kin(),q,target,0.,max_vel=.8,max_accel=2.4,phase='DESCEND')
+    assert valid and result[0]>1e-4
+    balanced,valid=solve_incremental(Kin(),q,target,0.,max_vel=.8,max_accel=2.4)
+    assert valid and balanced[0]<0
+    before=np.linalg.norm(target-Kin().fk(q)[0]); after=np.linalg.norm(target-Kin().fk(result)[0])
+    assert after>before  # XY-weighted improvement can initially increase ordinary distance.
 
 
 def test_preclose_and_following_during_close():
@@ -244,7 +387,7 @@ def test_preclose_and_following_during_close():
     assert close['phase']=='CLOSE' and close['gripper'] is None
     following=planner.step(obs,[-.31,.22,.009],.9,.51,gripper_width_m=.020)
     assert following['phase']=='CLOSE' and following['gripper'] is None
-    assert following['target_xyz'][0]==pytest.approx(-.31+.60*.01+.90*.1*.02)
+    assert following['target_xyz'][0]==pytest.approx(-.30+.90*.1*.02)
     assert following['target_yaw']==pytest.approx(0.)
     grasped=planner.step(obs,[-.309,.22,.009],.8,.62,gripper_width_m=.020)
     assert grasped['phase']=='LIFT' and grasped['target_xyz']==pytest.approx([-.309,.22,.15])
@@ -313,14 +456,65 @@ def test_lift_ignores_camera_after_position_and_yaw_locked():
     assert planner.step(obs,[-.31,.22,.009],.38,.44,gripper_width_m=.020)['phase']=='LIFT'
     for i,detected in enumerate((True,False,True)):
         noisy={**obs,'detected':detected,'pred_xy':None,'grasp_yaw':float('nan'),'speed_m_s':None}
-        cmd=planner.step(noisy,[-.30,.24,.04+i*.02],1.8,.46+i*.02)
+        cmd=planner.step(noisy,[-.30,.24,.04+i*.02],1.8,.46+i*.02,gripper_width_m=.020)
         assert cmd['target_xyz']==pytest.approx([-.31,.22,planner.cfg.lift_z_m])
         assert cmd['target_yaw']==pytest.approx(.38)
-    done=planner.step({'detected':False},[-.30,.24,.135],-1.1,.6)
+    done=planner.step({'detected':False},[-.30,.24,.135],-1.1,.6,gripper_width_m=.020)
     assert done['phase']=='DONE' and done['target_yaw']==pytest.approx(.38)
 
 
-@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','ik_margin_drift','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close','soft_stop','estop','release_jitter','release_excess','brake_low','brake_near_limit'])
+@pytest.mark.parametrize('retries,can_retry,expected',[(0,True,'RECOVER'),(2,True,'FAILED'),(0,False,'FAILED')])
+def test_lift_slip_debounce_prevents_false_completion(retries,can_retry,expected):
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    planner=DynamicGraspPlanner(load_config()); planner.phase='LIFT'; planner.retries=retries
+    planner.locked_xy=np.array([-.31,.22]); planner.locked_yaw=0.
+    obs={'detected':False}; pos=[-.31,.22,.14]
+    assert planner.step(obs,pos,0.,1.,gripper_width_m=.003,can_retry=can_retry)['phase']=='LIFT'
+    assert planner.step(obs,pos,0.,1.159,gripper_width_m=.003,can_retry=can_retry)['phase']=='LIFT'
+    slipped=planner.step(obs,pos,0.,1.16,gripper_width_m=.003,can_retry=can_retry)
+    assert slipped['phase']==expected and slipped['slip_count']==1
+    assert slipped['gripper']==('open' if expected=='RECOVER' else None)
+    assert slipped['retries']==retries+(expected=='RECOVER')
+
+
+def test_lift_transient_narrow_width_resets_slip_timer():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    planner=DynamicGraspPlanner(load_config()); planner.phase='LIFT'
+    obs={'detected':False}; pos=[-.31,.22,.10]
+    planner.step(obs,pos,0.,0.,gripper_width_m=.003)
+    planner.step(obs,pos,0.,.1,gripper_width_m=.005)
+    assert planner.step(obs,pos,0.,.2,gripper_width_m=.003)['phase']=='LIFT'
+    assert planner.step(obs,pos,0.,.35,gripper_width_m=.003)['phase']=='LIFT'
+    assert planner.step(obs,pos,0.,.36,gripper_width_m=.003)['phase']=='RECOVER'
+
+
+def test_edge_lift_finishes_after_wait_only_with_secure_width():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    planner=DynamicGraspPlanner(load_config()); planner.phase='LIFT'; planner.phase_started=1.
+    obs={'detected':False}; pos=[-.31,.22,.11]
+    assert planner.step(obs,pos,0.,2.49,gripper_width_m=.006)['phase']=='LIFT'
+    assert planner.step(obs,pos,0.,2.5,gripper_width_m=.006)['phase']=='DONE'
+    planner=DynamicGraspPlanner(load_config()); planner.phase='LIFT'; planner.phase_started=1.
+    assert planner.step(obs,pos,0.,2.5,gripper_width_m=.005)['phase']=='LIFT'
+    assert planner.step(obs,[-.31,.22,.094],0.,2.6,gripper_width_m=.02)['phase']=='LIFT'
+    assert planner.step(obs,[-.31,.22,.135],0.,2.61,gripper_width_m=.02)['phase']=='DONE'
+
+
+def test_recover_tracks_only_after_safe_height():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner, _project_xy_to_workspace
+    planner=DynamicGraspPlanner(load_config()); planner.phase='RECOVER'
+    planner.locked_xy=np.array([-.31,.22]); planner.locked_yaw=0.
+    obs={'detected':True,'pred_xy':[-.28,.24],'grasp_yaw':.3,'vel_xy':[.1,0.]}
+    below=planner.step(obs,[-.31,.22,.054],0.,0.)
+    assert below['target_xyz'][:2]==pytest.approx(planner.locked_xy)
+    above=planner.step(obs,[-.31,.22,.055],0.,.02)
+    assert above['target_xyz'][:2]==pytest.approx(_project_xy_to_workspace(planner.site_cfg,[-.28+.8*.1*.02,.24]))
+    assert above['target_xyz'][2]==pytest.approx(planner.cfg.hover_z_m)
+    lost=planner.step({'detected':False},[-.31,.22,.06],0.,.04)
+    assert lost['target_xyz'][:2]==pytest.approx(planner.locked_xy)
+
+
+@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','ik_margin_drift','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry','soft_stop','estop','release_jitter','release_excess','brake_low','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback'])
 def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     import cv2
     import threading
@@ -328,7 +522,10 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     from panda_cable_grasp.real_nero.robot import MockNeroBackend
     from panda_cable_grasp.real_nero.safety import SafetyError
     cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'estop'))
-    stop=threading.Event(); events=[]; backends=[]
+    if scenario=='brake_xy_edge':
+        hi=list(cfg.workspace_max_m); hi[0]=-.29
+        cfg=dataclasses.replace(cfg,workspace_max_m=hi,tcp_max=hi)
+    stop=threading.Event(); events=[]; backends=[]; trackers=[]
     clock=SimpleNamespace(now=10.)
     monkeypatch.setattr(dg,'time',SimpleNamespace(monotonic=lambda:clock.now,perf_counter=lambda:clock.now,
         perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),
@@ -341,6 +538,10 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def __init__(self,cfg): self.cfg=cfg
         def fk(self,q): return np.array(q[:3]),rot
         def solve(self,q,target,yaw):
+            if scenario in ('approach_edge','approach_edge_fallback'):
+                events.append(('ik_target',list(target)))
+                if scenario=='approach_edge_fallback' and not np.allclose(target[:2],[-.31,.22]):
+                    raise ValueError('edge IK unreachable')
             goal=np.array(q,dtype=float); goal[:3]=target
             if scenario=='ik_margin_drift' and backends and not backends[-1].read_only and backends[-1].connected:
                 backends[-1].q[3]=2.001
@@ -356,8 +557,9 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def close(self): events.append(('close',self.read_only))
         def set_governor(self,gov): self.gov=gov
         def state(self):
+            width=.001 if scenario=='lift_slip_retry' and getattr(self,'close_count',0)==1 and trackers and trackers[-1].phase=='LIFT' else self.width
             return dataclasses.replace(MockNeroBackend().state(),q_rad=list(self.q),tcp_pose_m_rad=[*self.q[:3],0.,0.,0.],
-                gripper_width_m=self.width,arm_status='NORMAL',ctrl_mode='CAN_CTRL',motion_status=1 if scenario in ('sticky_a2','sticky_a3') or scenario=='release_jitter' and self.counter==0 and not self.read_only else 0)
+                gripper_width_m=width,arm_status='NORMAL',ctrl_mode='CAN_CTRL',motion_status=1 if scenario in ('sticky_a2','sticky_a3') or scenario=='release_jitter' and self.counter==0 and not self.read_only else 0)
         def _checked_state(self,**kw): return self.state()
         def prepare_streaming(self,q,**kw):
             assert kw['allow_sticky_motion_status'] is True
@@ -374,7 +576,8 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             assert kwargs['max_vel'] == pytest.approx(dyn.max_vel_rad_s*1.25)
             assert kwargs['max_accel'] == pytest.approx(dyn.max_accel_rad_s2*1.35)
             self.q=list(q); self.counter+=1; self.tx_frames+=1
-            if scenario in ('soft_stop','release_jitter','sticky_a2') and self.counter==10: stop.set()
+            if scenario=='brake_xy_edge': self.gov.workspace(self.state().tcp_pose_m_rad)
+            if scenario in ('soft_stop','release_jitter','sticky_a2','approach_edge','approach_edge_fallback') and self.counter==10: stop.set()
             if scenario=='brake_low' and self.q[2]<=.0641: stop.set()
             if scenario=='brake_near_limit' and self.counter==30: stop.set()
             if scenario=='estop' and self.counter==10: self.gov.latch.trigger()
@@ -388,6 +591,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
                 object.__setattr__(self,'error','injected camera failure during lift')
         def __init__(self,cfg,camera,lead_time_s,frame_callback,video_path):
             self.video_path=video_path; self.phase=''; self.control_status={}; self.tracking_start=None
+            trackers.append(self)
         def start(self):
             self.writer=cv2.VideoWriter(str(self.video_path),cv2.VideoWriter_fourcc(*'mp4v'),30.,(64,64))
             assert self.writer.isOpened()
@@ -395,6 +599,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def snapshot(self):
             if scenario=='lift_camera_failure' and self.phase=='LIFT': pytest.fail('lift must not read camera')
             target_x = -.30 if scenario=='soft_stop' else -.31
+            if scenario in ('approach_edge','approach_edge_fallback'): target_x=cfg.workspace_min_m[0]-.03
             if scenario=='follow_close': target_x=-.31+.01*(clock.now-10.)
             if scenario=='late_trigger' and self.phase=='TRACK' and self.tracking_start is None: self.tracking_start=clock.now
             detected=not (scenario=='late_trigger' and self.phase=='TRACK' and clock.now-self.tracking_start<14.85)
@@ -402,12 +607,22 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             if jitter: detected=int(clock.now*50)%2==0
             return {'timestamp_s':clock.now,'detected':detected,'lost_frames':0,'target_changed':False,
                 'raw_target_xyz':[target_x,.22,.006],'pred_xy':[target_x,.22],'vel_xy':[.01 if scenario=='follow_close' else 0.,0.],
-                'speed_m_s':0.,'grasp_yaw':(1.5 if int(clock.now*50)%2 else -1.5) if jitter else 0.,'in_annulus':True}
+                'speed_m_s':0.,'grasp_yaw':(1.5 if int(clock.now*50)%2 else -1.5) if jitter else 0.,'in_annulus':scenario not in ('approach_edge','approach_edge_fallback')}
         def stop(self):
             self.writer.release(); events.append(('metrics',dict(self.control_status))); events.append('tracker_stop')
-    def incremental(kin,q,target,yaw,previous_velocity,dt,max_vel,max_accel,track_only=False):
+    def incremental(kin,q,target,yaw,previous_velocity,dt,max_vel,max_accel,track_only=False,phase='TRACK'):
         if scenario=='lift_jitter' and target[2]>=.14: events.append(('lift_yaw',yaw))
         q=np.array(q); delta=np.array(target)-q[:3]
+        if scenario=='brake_xy_edge':
+            if 'edge_braked' in events:
+                assert q[0]>cfg.workspace_max_m[0]
+                stop.set()
+                return q.copy(),True
+            if q[0]>=cfg.workspace_max_m[0]-.002:
+                events.append('edge_braked')
+                return q.copy(),False
+            v=np.array(previous_velocity); v[0]=min(v[0]+max_accel*dt,.4)
+            return q+v*dt,True
         if scenario=='brake_low':
             v=np.array(previous_velocity); v[2]=max(v[2]-max_accel*dt,-.2)
             return q+v*dt,True
@@ -428,8 +643,19 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
                 raise SafetyError('injected unsafe predicted stop')
             return original_preflight(q,velocity,lower,upper,acceleration,check)
         monkeypatch.setattr(dg,'_preflight_braking',preflight)
+    if scenario in ('descent_brake_half','descent_brake_retry'):
+        original_preflight=dg._preflight_braking
+        def preflight(q,velocity,lower,upper,acceleration,check):
+            count=sum(e=='injected_high_brake' for e in events)
+            limit=1 if scenario=='descent_brake_half' else 2
+            if count<limit and q[2]>.05 and velocity[2]<0:
+                events.append('injected_high_brake')
+                raise SafetyError('injected unsafe predicted stop')
+            if count==limit and not any(e=='retry_preflight_passed' for e in events): events.append('retry_preflight_passed')
+            return original_preflight(q,velocity,lower,upper,acceleration,check)
+        monkeypatch.setattr(dg,'_preflight_braking',preflight)
     out=tmp_path/'run'
-    kwargs=dict(track_only=scenario not in ('complete','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close'),duration_s=15. if scenario=='late_trigger' else 20.,stop_event=stop,confirm_fn=lambda _:True,
+    kwargs=dict(track_only=scenario not in ('complete','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry'),duration_s=15. if scenario=='late_trigger' else 20.,stop_event=stop,confirm_fn=lambda _:True,
         backend_factory=Backend,tracker_factory=Tracker,kinematics_factory=Kin,camera_factory=lambda _:object())
     if scenario=='follow_close': kwargs['dyn_cfg']=DynamicGraspConfig(hover_z_m=.065)
     if scenario in ('estop','release_excess','ik_margin_drift'):
@@ -438,7 +664,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         assert (tmp_path/'estop').exists() and 'hold' in events
     else:
         result=dg.run_dynamic_grasp(cfg,out,**kwargs)
-        assert result['status']==('stopped' if scenario in ('soft_stop','release_jitter','sticky_a2','brake_low','brake_near_limit') else 'completed')
+        assert result['status']==('stopped' if scenario in ('soft_stop','release_jitter','sticky_a2','brake_low','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback') else 'completed')
         assert not (tmp_path/'estop').exists()
     rows=[json.loads(line) for line in (out/'trajectory.jsonl').read_text().splitlines()]
     fields={'t_wall_ns','phase','detected','raw_target_xyz','pred_target_xyz','target_changed','cable_vel_xy',
@@ -459,13 +685,22 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             tcp=np.asarray(metrics['tcp_xyz']); raw=np.array([-.31,.22,.006])
             assert metrics['raw_xy_err_m']==pytest.approx(np.linalg.norm(tcp[:2]-raw[:2]))
             assert metrics['dist_3d_m']==pytest.approx(np.linalg.norm(tcp-raw))
-    if scenario in ('complete','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','follow_close','descent_brake_close'):
+    if scenario in ('complete','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry'):
         assert {'APPROACH_HOVER','DESCEND','CLOSE','LIFT'} <= {r['phase'] for r in rows}
         assert any(r['phase']=='TRACK' or r['previous_phase']=='TRACK' for r in rows)
         assert ('gripper',0.) in events
         if scenario=='descent_brake_close':
             assert 'injected_brake_precheck' in events
             assert 'CLOSE' in {r['phase'] for r in rows} and not (tmp_path/'estop').exists()
+        if scenario in ('descent_brake_half','descent_brake_retry'):
+            assert sum(e=='injected_high_brake' for e in events)==(1 if scenario=='descent_brake_half' else 2)
+            assert 'retry_preflight_passed' in events and result['status']=='completed'
+            commands=np.asarray([r['cmd_q_rad'] for r in rows]); velocities=np.diff(commands,axis=0)/.02
+            assert np.max(np.abs(np.diff(velocities,axis=0)))/.02 <= dg.DynamicGraspConfig().max_accel_rad_s2+1e-7
+        if scenario=='lift_slip_retry':
+            assert result['slip_count']==1 and result['retry_count']==1
+            assert any(r['slip_count']==1 and r['phase']=='RECOVER' for r in rows)
+            assert [e for e in events if e==('gripper',0.)]==[('gripper',0.),('gripper',0.)]
         if scenario=='follow_close':
             pre=[r for r in rows if r.get('gripper_command')=='close' and r.get('pre_close')]
             assert len(pre)==1 and pre[0]['phase'] in ('DESCEND','CLOSE') and pre[0]['meas_tcp'][2]<=.012
@@ -499,6 +734,22 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         assert np.max(velocities[:,3])==pytest.approx(.4)
         assert np.max(commands[:,3])<=2. and np.allclose(velocities[-1],0.)
         assert np.max(np.abs(np.diff(velocities,axis=0)))/.02<=dg.DynamicGraspConfig().max_accel_rad_s2+1e-7
+    if scenario=='brake_xy_edge':
+        braking=[r for r in rows if r['phase']=='TRACK' and r['braking']]
+        assert braking and 'edge_braked' in events
+        assert cfg.workspace_max_m[0]+.01 < max(r['cmd_q_rad'][0] for r in braking) < cfg.workspace_max_m[0]+.08
+        velocities=np.diff(np.asarray([r['cmd_q_rad'] for r in rows]),axis=0)/.02
+        assert np.max(np.abs(np.diff(velocities,axis=0)))/.02<=dg.DynamicGraspConfig().max_accel_rad_s2+1e-7
+    if scenario in ('approach_edge','approach_edge_fallback'):
+        expected=dg._project_xy_to_workspace(cfg,[cfg.workspace_min_m[0]-.03,.22])
+        targets=[e[1] for e in events if isinstance(e,tuple) and e[0]=='ik_target']
+        assert targets[0][:2]==pytest.approx(expected)
+        if scenario=='approach_edge_fallback': assert any(np.allclose(t[:2],[-.31,.22]) for t in targets)
+        assert not any(r['phase']=='DESCEND' for r in rows)
+        assert all(r['pred_target_xyz'][0]==pytest.approx(cfg.workspace_min_m[0]-.03) for r in rows if r['detected'])
+        approach_rows=[r for r in rows if r['phase']=='APPROACH_HOVER' and not r['braking']]
+        desired=expected if scenario=='approach_edge' else [-.31,.22]
+        assert approach_rows and all(r['target_xyz'][:2]==pytest.approx(desired) and r['target_source']=='planner' for r in approach_rows)
 
 
 def test_real_kinematics_moving_target_converges(tmp_path):
@@ -611,6 +862,40 @@ def test_pre_motion_approach_failure_does_not_latch(monkeypatch,tmp_path):
     assert 'hold' not in events and not (tmp_path/'estop').exists()
 
 
+@pytest.mark.parametrize('track_only',[False,True])
+def test_approach_preflight_allows_start_outside_xy(monkeypatch,tmp_path,track_only):
+    from panda_cable_grasp.real_nero import dynamic_grasp as dg, static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    start=np.asarray(cfg.ready_pose_q_rad,dtype=float)
+    goal=start.copy(); goal[0]+=.1
+    x0=cfg.workspace_max_m[0]+.05
+    x1=(cfg.workspace_min_m[0]+cfg.workspace_max_m[0])/2
+    class Kin:
+        lower=np.full(7,-10.); upper=np.full(7,10.)
+        def __init__(self,cfg): pass
+        def fk(self,q): return np.array([x0+(x1-x0)*(q[0]-start[0])/.1,.2,.10]),np.eye(3)
+        def solve(self,*args): return {'q_rad':goal.tolist()}
+    class Backend:
+        def __init__(self,cfg,read_only): self.cfg=cfg; self.read_only=read_only; self.tx_frames=0; self._prepared=False
+        def connect(self):
+            if not self.read_only: raise RuntimeError('preflight completed')
+        def close(self): pass
+        def state(self): return dataclasses.replace(MockNeroBackend().state(),q_rad=start.tolist(),
+            tcp_pose_m_rad=[x0,.2,.10,0.,0.,0.],arm_status='NORMAL',ctrl_mode='CAN_CTRL',motion_status=0)
+        def set_governor(self,gov): pass
+    class Tracker:
+        frame_count=1; error=None
+        def __init__(self,*args,**kwargs): pass
+        def start(self): pass
+        def stop(self): pass
+        def snapshot(self): return {'timestamp_s':time.perf_counter(),'detected':False}
+    monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
+    with pytest.raises(RuntimeError,match='preflight completed'):
+        dg.run_dynamic_grasp(cfg,tmp_path/'run',track_only=track_only,confirm_fn=lambda _:True,
+            backend_factory=Backend,tracker_factory=Tracker,kinematics_factory=Kin,camera_factory=lambda _:object())
+
+
 def test_tracker_draws_measured_tcp_and_distance(monkeypatch):
     import cv2
     from panda_cable_grasp.real_nero import tracker_dynamic as module
@@ -715,6 +1000,109 @@ def test_incremental_rejects_irrecoverable_joint_speed(monkeypatch):
     assert not ok and np.array_equal(new,q)
 
 
+@pytest.mark.parametrize('target_x',[.002,-.02])
+def test_incremental_high_speed_keeps_safe_inertial_steps(monkeypatch,target_x):
+    import mujoco
+    from panda_cable_grasp.real_nero.dynamic_grasp import _braking_trajectory
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    kin=Kin(); q=np.zeros(7); velocity=np.zeros(7); velocity[0]=2.
+    first_distance=abs(target_x-q[0]); turned=False
+    for index in range(40):
+        result,valid=solve_incremental(kin,q,[target_x,0.,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+        assert valid
+        next_velocity=(result-q)/.02
+        assert np.max(np.abs(next_velocity))<=2.5+1e-8
+        assert np.max(np.abs(next_velocity-velocity))/.02<=6.+1e-7
+        assert np.all(result>=kin.lower) and np.all(result<=kin.upper)
+        _braking_trajectory(result,next_velocity,kin.lower,kin.upper,6.)
+        if index==0:
+            assert abs(target_x-result[0])>first_distance and 0<next_velocity[0]<velocity[0]
+        turned |= next_velocity[0]<0
+        q=result; velocity=next_velocity
+    assert turned
+
+
+@pytest.mark.parametrize('distance',[.01,.02])
+def test_incremental_near_target_uses_linear_speed_envelope(monkeypatch,distance):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    q=np.zeros(7); velocity=np.zeros(7); velocity[:2]=[.1,.05]
+    result,valid=solve_incremental(Kin(),q,[distance,distance/2,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+    assert valid
+    actual=(result-q)/.02
+    assert actual[0]==pytest.approx(6.*distance,rel=.001)
+    assert actual[1]/actual[0]==pytest.approx(.5,rel=.001)
+    assert np.max(np.abs(actual-velocity))/.02<=6.+1e-7
+
+
+def test_incremental_stationary_approach_converges_without_command_overshoot(monkeypatch):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    q=np.zeros(7); velocity=np.zeros(7); target=.04
+    for _ in range(80):
+        result,valid=solve_incremental(Kin(),q,[target,0.,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+        assert valid and q[0]-1e-10<=result[0]<=target+1e-10
+        next_velocity=(result-q)/.02
+        assert np.max(np.abs(next_velocity-velocity))/.02<=6.+1e-7
+        q=result; velocity=next_velocity
+    assert abs(target-q[0])<1e-5
+
+
+def test_incremental_moving_does_not_bypass_workspace_or_table(monkeypatch):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    q=np.zeros(7); q[0]=1.075; velocity=np.zeros(7); velocity[0]=2.
+    result,valid=solve_incremental(Kin(),q,[.99,0.,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+    assert not valid and np.array_equal(result,q)
+    q=np.zeros(7); q[2]=cfg.table_min_z_m+.005-.1; velocity=np.zeros(7); velocity[2]=-1.
+    result,valid=solve_incremental(Kin(),q,[0.,0.,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+    assert not valid and np.array_equal(result,q)
+
+
+def test_incremental_moving_rejects_nonfinite_result_rotation(monkeypatch):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q):
+            return np.array([q[0],q[1],.1+q[2]]), (np.full((3,3),np.nan) if q[0]>.03 else rot)
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    q=np.zeros(7); velocity=np.zeros(7); velocity[0]=2.
+    result,valid=solve_incremental(Kin(),q,[.01,0.,.1],0.,previous_velocity=velocity,max_vel=2.5,max_accel=6.)
+    assert not valid and np.array_equal(result,q)
+
+
 def test_incremental_reserves_discrete_stopping_distance(monkeypatch):
     import mujoco
     from panda_cable_grasp.real_nero.dynamic_grasp import solve_incremental, _braking_trajectory
@@ -735,3 +1123,39 @@ def test_incremental_reserves_discrete_stopping_distance(monkeypatch):
         _braking_trajectory(new,next_v,kin.lower,kin.upper,1.)
         advanced |= new[0]>q[0]; q=new; v=next_v
     assert advanced
+
+
+@pytest.mark.parametrize('offset',[.01,.03,.05])
+def test_incremental_returns_from_xy_buffer(monkeypatch,offset):
+    import mujoco
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    q=np.zeros(7); q[0]=1.+offset
+    result,valid=solve_incremental(Kin(),q,[.95,0,.1],0.,max_vel=.6,max_accel=1.)
+    assert valid and 1. < result[0] < q[0]
+    assert abs((result[0]-q[0])/.02)/.02 <= 1.+1e-7
+    q[0]=1.081
+    assert not solve_incremental(Kin(),q,[.95,0,.1],0.)[1]
+    q[0]=1.03
+    assert not solve_incremental(Kin(),q,[1.001,0,.1],0.)[1]
+
+
+def test_motion_buffer_bounds_and_target_are_distinct():
+    from panda_cable_grasp.real_nero.dynamic_grasp import _check_motion_xyz, _valid_dynamic_target
+    from panda_cable_grasp.real_nero.safety import SafetyError
+    cfg=load_config(); lo=np.array(cfg.workspace_min_m); hi=np.array(cfg.workspace_max_m)
+    point=np.array([hi[0]+.05, (lo[1]+hi[1])/2, .10])
+    _check_motion_xyz(cfg,point,context='trajectory FK outside workspace')
+    for bad in ([hi[0]+.081,point[1],.1], [point[0],point[1],cfg.table_min_z_m-.001],
+                [point[0],point[1],hi[2]+.051]):
+        with pytest.raises(SafetyError,match='xyz=.*bounds_min=.*bounds_max='):
+            _check_motion_xyz(cfg,bad,context='trajectory FK outside workspace')
+    assert not _valid_dynamic_target(cfg,point)
+    assert not _valid_dynamic_target(cfg,[0.,0.,.1])
+    assert _valid_dynamic_target(cfg,[-.31,.22,.1])

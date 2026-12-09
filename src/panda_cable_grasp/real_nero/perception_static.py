@@ -32,7 +32,7 @@ def _camera_rays(xs, ys, intrinsics):
     return np.column_stack((x, y, np.ones_like(x)))
 
 
-def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0.):
+def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., hint_xy=None):
     bgr = np.asarray(bgr); depth_mm = np.asarray(depth_mm)
     T = np.asarray(T_base_cam, dtype=float)
     lo = np.asarray(workspace_min, dtype=float); hi = np.asarray(workspace_max, dtype=float)
@@ -40,6 +40,9 @@ def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace
         raise PerceptionError('invalid RGB-D input')
     if not np.isfinite(T).all() or not np.isfinite(lo).all() or not np.isfinite(hi).all():
         raise PerceptionError('invalid transform or workspace')
+    hint=None if hint_xy is None else np.asarray(hint_xy,dtype=float)
+    if hint is not None and (hint.shape!=(2,) or not np.isfinite(hint).all()):
+        raise PerceptionError('invalid tracking hint')
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     green = cv2.inRange(hsv, np.array([38, 110, 50], np.uint8), np.array([88, 255, 255], np.uint8)) > 0
     # A fallback is deliberately conservative: depth and workspace still have to agree.
@@ -65,22 +68,28 @@ def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
         if count <= 1: continue
-        component = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-        selected = valid & (labels[ys, xs] == component)
-        if np.count_nonzero(selected) < 30: continue
-        pts = pts[selected]; xy_pixels = np.column_stack((xs[selected], ys[selected]))
-        mean = np.median(pts[:, :2], axis=0)
-        _, _, vh = np.linalg.svd(pts[:, :2] - mean, full_matrices=False)
-        axis = vh[0]; projection = (pts[:, :2] - mean) @ axis
-        extent = np.percentile(projection, [15, 85])
-        central = np.abs(projection - np.mean(extent)) <= max(.025, .25 * (extent[1] - extent[0]))
-        if np.count_nonzero(central) < 10: continue
-        local = pts[central]; pixel = np.median(xy_pixels[central], axis=0).astype(int)
-        _, _, local_v = np.linalg.svd(local[:, :2] - np.mean(local[:, :2], axis=0), full_matrices=False)
-        tangent = float(np.arctan2(local_v[0, 1], local_v[0, 0]))
-        return {'point_xyz_m': np.median(local, axis=0).tolist(), 'pixel_xy': pixel.tolist(),
-                'tangent_yaw': tangent, 'grasp_yaw': tangent + np.pi/2,
-                'point_count': int(len(pts)), 'thickness_m': float(np.ptp(local[:, 2])),
-                'confidence': min(1., len(pts) / 500.), 'segmentation': label,
-                'mask': (labels == component).astype(np.uint8) * 255}
+        components=([i for i in range(1,count) if stats[i,cv2.CC_STAT_AREA]>=30]
+                    if label=='green' and hint is not None else [1+np.argmax(stats[1:,cv2.CC_STAT_AREA])])
+        candidates=[]
+        for component in components:
+            selected = valid & (labels[ys, xs] == component)
+            if np.count_nonzero(selected) < 30: continue
+            component_pts = pts[selected]; xy_pixels = np.column_stack((xs[selected], ys[selected]))
+            mean = np.median(component_pts[:, :2], axis=0)
+            _, _, vh = np.linalg.svd(component_pts[:, :2] - mean, full_matrices=False)
+            axis = vh[0]; projection = (component_pts[:, :2] - mean) @ axis
+            extent = np.percentile(projection, [15, 85])
+            central = np.abs(projection - np.mean(extent)) <= max(.025, .25 * (extent[1] - extent[0]))
+            if np.count_nonzero(central) < 10: continue
+            local = component_pts[central]; pixel = np.median(xy_pixels[central], axis=0).astype(int)
+            _, _, local_v = np.linalg.svd(local[:, :2] - np.mean(local[:, :2], axis=0), full_matrices=False)
+            tangent = float(np.arctan2(local_v[0, 1], local_v[0, 0]))
+            result={'point_xyz_m': np.median(local, axis=0).tolist(), 'pixel_xy': pixel.tolist(),
+                    'tangent_yaw': tangent, 'grasp_yaw': tangent + np.pi/2,
+                    'point_count': int(len(component_pts)), 'thickness_m': float(np.ptp(local[:, 2])),
+                    'confidence': min(1., len(component_pts) / 500.), 'segmentation': label,
+                    'mask': (labels == component).astype(np.uint8) * 255}
+            candidates.append(result)
+        if candidates:
+            return min(candidates,key=lambda c:np.linalg.norm(np.asarray(c['point_xyz_m'][:2])-hint)) if label=='green' and hint is not None else candidates[0]
     raise PerceptionError('no sufficiently large cable candidate in the workspace height band')

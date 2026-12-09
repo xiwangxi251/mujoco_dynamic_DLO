@@ -1,5 +1,6 @@
 """Threaded RGB-D tracking with bounded prediction, independently testable offline."""
 import math
+import inspect
 import threading
 import time
 from pathlib import Path
@@ -14,7 +15,7 @@ from .static_grasp import _project_base_point
 
 class DynamicCableTracker:
     def __init__(self, cfg, *, camera=None, lead_time_s=.05, detector=detect_cable,
-                 frame_callback=None, video_path=None, alpha=.45, velocity_alpha=.35):
+                 frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35):
         if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
             raise ValueError('invalid filter parameters')
         self.cfg, self.camera, self.detector = cfg, camera or TopD436Camera(cfg), detector
@@ -24,6 +25,29 @@ class DynamicCableTracker:
         self._snapshot = {'detected': False, 'lost_frames': 0, 'target_changed': False}
         self._jpeg = None; self._filt = None; self._vel = np.zeros(2); self._yaw = None
         self._last_t = None; self._last_raw = None; self.phase = 'TRACKING'; self.control_status = {}; self.error = None; self.frame_count = 0
+        self._jump_count=0; self._jump_anchor=None
+        try:
+            params=inspect.signature(detector).parameters
+            self._supports_hint=('hint_xy' in params and params['hint_xy'].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,inspect.Parameter.KEYWORD_ONLY) or
+                                 any(p.kind==inspect.Parameter.VAR_KEYWORD for p in params.values()))
+        except (TypeError,ValueError): self._supports_hint=False
+
+    def _expected_xy(self, now):
+        if self._filt is None or self._last_t is None: return None
+        dt=max(0.,min(.5,now-self._last_t))
+        offset=self._vel*dt
+        distance=np.linalg.norm(offset)
+        if distance>.10: offset=offset*(.10/distance)
+        return self._filt+offset
+
+    def _tracking_hint(self, now):
+        with self._lock:
+            return None if self._filt is None else self._filt.copy()
+
+    def _cap_occlusion(self, point):
+        offset=point-self._last_raw
+        distance=np.linalg.norm(offset)
+        return self._last_raw+offset*(.04/distance) if distance>.04 else point.copy()
 
     def update(self, result, timestamp_s):
         """Apply one observed result, or None for a lost frame."""
@@ -34,15 +58,36 @@ class DynamicCableTracker:
         with self._lock:
             prev = self._snapshot
             if result is None:
+                self._jump_count=0; self._jump_anchor=None
                 self._snapshot = {**prev, 'detected':False, 'lost_frames':prev.get('lost_frames',0)+1,
-                                  'target_changed':False, 'timestamp_s':now}
+                                  'target_changed':False, 'occlusion_extrapolated':False, 'timestamp_s':now}
                 return dict(self._snapshot)
             raw = np.asarray(result['point_xyz_m'], dtype=float)
             yaw = float(result['grasp_yaw'])
             if raw.shape != (3,) or not np.isfinite(raw).all() or not math.isfinite(yaw):
                 raise ValueError('invalid detection')
-            changed = self._last_raw is None or not prev.get('detected',False) or np.linalg.norm(raw[:2]-self._last_raw) > .015
             dt = now-self._last_t if self._last_t is not None else None
+            expected=self._expected_xy(now)
+            if expected is not None and dt is not None and 0<dt<=.5 and np.linalg.norm(raw[:2]-expected)>.06:
+                if self._jump_anchor is None or np.linalg.norm(raw[:2]-self._jump_anchor)>.04:
+                    self._jump_anchor=raw[:2].copy(); self._jump_count=1
+                else: self._jump_count+=1
+                if self._jump_count<=8:
+                    self._filt=self._cap_occlusion(expected); self._vel*=.95; self._last_t=now
+                    offset=self._vel*self.lead_time_s
+                    norm=np.linalg.norm(offset)
+                    if norm>.10: offset*=.10/norm
+                    pred=self._cap_occlusion(self._filt+offset)
+                    self._snapshot={**prev,'timestamp_s':now,'detected':True,'lost_frames':0,
+                        'target_changed':False,'occlusion_extrapolated':True,'in_annulus':False,
+                        'raw_xy':raw[:2].tolist(),'raw_target_xyz':raw.tolist(),
+                        'filt_xy':self._filt.tolist(),'pred_xy':pred.tolist(),'vel_xy':self._vel.tolist(),
+                        'speed_m_s':float(np.linalg.norm(self._vel)),'pixel_xy':list(result['pixel_xy']),
+                        'point_count':result['point_count']}
+                    return dict(self._snapshot)
+            persistent_jump=self._jump_count>8
+            self._jump_count=0; self._jump_anchor=None
+            changed = persistent_jump or self._last_raw is None or np.linalg.norm(raw[:2]-self._last_raw) > .06
             if changed or dt is None or not 0 < dt <= .5:
                 self._filt = raw[:2].copy(); self._vel = np.zeros(2)
             else:
@@ -61,6 +106,7 @@ class DynamicCableTracker:
             radius = np.linalg.norm(self._filt)
             inside = bool(.280 <= radius <= .560 and np.all(self._filt >= lo[:2]+.02) and np.all(self._filt <= hi[:2]-.02))
             self._snapshot = {'timestamp_s':now, 'detected':True, 'lost_frames':0, 'target_changed':bool(changed),
+                'occlusion_extrapolated':False,
                 'raw_xy':raw[:2].tolist(), 'raw_target_xyz':raw.tolist(), 'filt_xy':self._filt.tolist(),
                 'vel_xy':self._vel.tolist(), 'speed_m_s':float(np.linalg.norm(self._vel)), 'pred_xy':pred.tolist(),
                 'grasp_yaw':yaw, 'in_annulus':inside, 'pixel_xy':list(result['pixel_xy']),
@@ -146,8 +192,10 @@ class DynamicCableTracker:
                     self.update(None,time.perf_counter()); self._stop.wait(.005); continue
                 t=frame.host_mono_ns/1e9
                 try:
+                    hint=self._tracking_hint(t) if self._supports_hint else None
+                    kwargs={'hint_xy':hint} if hint is not None else {}
                     result=self.detector(frame.bgr, frame.depth_mm, frame.intrinsics, self.cfg.T_base_cam,
-                        self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m)
+                        self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
                     if result['segmentation'] != 'green' or result['point_count'] > 12000: result=None
                 except PerceptionError: result=None
                 fps=1/(t-previous) if previous is not None and t>previous else 0.; previous=t
