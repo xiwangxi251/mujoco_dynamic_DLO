@@ -6,6 +6,61 @@ from panda_cable_grasp.real_nero.config import load_config
 from panda_cable_grasp.real_nero.tracker_dynamic import DynamicCableTracker
 
 
+def test_wrist_recording_flushes_every_frame_and_decodes(tmp_path):
+    import cv2
+    import threading
+    class Camera:
+        def __init__(self): self.n=0
+        def start(self): pass
+        def read(self):
+            if self.n==8: tracker._stop.set(); return None
+            self.n+=1
+            return SimpleNamespace(bgr=np.full((48,64,3),self.n*10,np.uint8),host_mono_ns=self.n*33_333_333)
+        def close(self): pass
+    path=tmp_path/'wrist_rgb.mp4'
+    tracker=DynamicCableTracker(load_config(),camera=object(),wrist_camera=Camera(),use_wrist_fusion=True,wrist_video_path=path)
+    tracker._wrist_thread=threading.Thread(target=tracker._run_wrist); tracker._wrist_thread.start()
+    tracker._wrist_thread.join(timeout=5); tracker.stop()
+    assert tracker.wrist_error is None and tracker.video_stats()['wrist_video_frames']==8
+    assert tracker.video_stats()['wrist_video_actual_fps']==pytest.approx(30.,rel=.001)
+    capture=cv2.VideoCapture(str(path)); count=0
+    while True:
+        ok,frame=capture.read()
+        if not ok: break
+        count+=1
+    capture.release(); assert count==8
+
+
+def test_wrist_recording_uses_only_fresh_detected_overlay(monkeypatch,tmp_path):
+    from panda_cable_grasp.real_nero import tracker_dynamic as td
+    frames=[]; mask=np.zeros((60,80),np.uint8); mask[15:35,10:30]=255
+    stamp=1_000_000_000
+    class Writer:
+        def __init__(self,path): pass
+        def write(self,image,t): frames.append(image.copy())
+        def close(self): pass
+    class Camera:
+        def __init__(self): self.n=0
+        def start(self): pass
+        def read(self):
+            timestamps=[stamp,stamp+150_000_000,stamp+150_000_001,stamp+160_000_000]
+            if self.n==len(timestamps): tracker._stop.set(); return None
+            if self.n==0: tracker._cache_wrist_overlay({'mask':mask,'pixel_xy':(20,25)},stamp)
+            if self.n==3: tracker._cache_wrist_overlay(None,timestamps[self.n])
+            result=SimpleNamespace(bgr=np.zeros((60,80,3),np.uint8),host_mono_ns=timestamps[self.n])
+            self.n+=1; return result
+        def close(self): pass
+    monkeypatch.setattr(td,'_AsyncVideoWriter',Writer)
+    tracker=DynamicCableTracker(load_config(),camera=object(),wrist_camera=Camera(),use_wrist_fusion=True,
+                                wrist_video_path=tmp_path/'wrist.mp4')
+    tracker._run_wrist()
+    assert tracker.wrist_error is None and len(frames)==4
+    assert all(np.array_equal(image[25,20],[0,0,255]) for image in frames[:2])
+    assert all(np.any(np.all(image==[0,225,255],axis=2)) for image in frames[:2])
+    assert not frames[2].any() and not frames[3].any()
+    assert not frames[0][30,40].any()
+
+
 def test_top_overlay_draws_wrist_marker_and_alignment(monkeypatch):
     import cv2
     from panda_cable_grasp.real_nero import tracker_dynamic as td
@@ -37,6 +92,75 @@ def test_wrist_pose_transform_freshness_and_fusion():
     assert snapshot['detection_source']=='union' and snapshot['top_wrist_diff_mm']==pytest.approx(10.)
 
 
+@pytest.mark.parametrize('green',[False,True])
+@pytest.mark.parametrize('fusion',[False,True])
+def test_default_tracker_extracts_each_green_view_once(monkeypatch,green,fusion):
+    import dataclasses
+    import time
+    import cv2
+    from panda_cable_grasp.real_nero import tracker_dynamic as td
+    transform=np.eye(4); transform[:3,3]=[-.3,.2,-.98]
+    cfg=dataclasses.replace(load_config(),T_base_cam=transform.tolist())
+    bgr=np.full((120,160,3),180,np.uint8)
+    if green: cv2.line(bgr,(40,60),(120,60),(0,255,0),10)
+    intr={'width':160,'height':120,'fx':600.,'fy':600.,'cx':80.,'cy':60.,'model':'none'}
+    stamp=time.perf_counter_ns()
+    frame=SimpleNamespace(bgr=bgr,depth_mm=np.full((120,160),1000.,np.float32),intrinsics=intr,host_mono_ns=stamp)
+    class Camera:
+        def __init__(self): self.count=0
+        def start(self): pass
+        def read(self):
+            self.count+=1
+            if self.count==1: return frame
+            tracker._stop.set(); return None
+        def close(self): pass
+    def forbidden(*args,**kwargs): pytest.fail('default tracker must not call foreground or detect_cable')
+    monkeypatch.setattr(td,'detect_cable',forbidden)
+    original=td.extract_green_table_points; calls=[]
+    def extract(*args,**kwargs): calls.append((kwargs['max_points'],kwargs['stride'])); return original(*args,**kwargs)
+    monkeypatch.setattr(td,'extract_green_table_points',extract)
+    snapshots=[]; wrist=[]
+    tracker=DynamicCableTracker(cfg,camera=Camera(),detector=forbidden,use_wrist_fusion=fusion,wrist_camera=object(),
+                                frame_callback=lambda jpg,snap:snapshots.append(snap),wrist_frame_callback=wrist.append)
+    tracker._wrist_frame=frame
+    tracker._wrist_transform=lambda *args:(transform,None)
+    tracker._render=lambda frame,result,snap,fps:frame.bgr
+    tracker._run()
+    assert tracker.error is None and len(snapshots)==1
+    assert calls==([(12000,1),(220000,2)] if fusion else [(12000,1)])
+    assert snapshots[0]['detected'] is green
+    if green: assert snapshots[0]['detection_source']==('union' if fusion else 'top')
+    if fusion:
+        assert wrist
+        assert (tracker._wrist_overlay is not None) is green
+        if green: assert tracker._wrist_overlay['timestamp_ns']==stamp
+
+
+@pytest.mark.parametrize('green',[False,True])
+def test_dual_green_detection_offline_frame_budget(green):
+    import dataclasses
+    import time
+    import cv2
+    transform=np.eye(4); transform[:3,3]=[-.3,.2,-.98]
+    cfg=dataclasses.replace(load_config(),T_base_cam=transform.tolist())
+    image=np.full((480,640,3),180,np.uint8)
+    if green: cv2.line(image,(200,240),(440,240),(0,255,0),8)
+    intr={'width':640,'height':480,'fx':1000.,'fy':1000.,'cx':320.,'cy':240.,
+          'model':'inverse_brown_conrady','coeffs':[.03,-.02,.001,-.002,.005]}
+    frame=SimpleNamespace(bgr=image,depth_mm=np.full((480,640),1000.,np.float32),intrinsics=intr,host_mono_ns=0)
+    tracker=DynamicCableTracker(cfg,camera=object(),use_wrist_fusion=True,wrist_camera=object())
+    tracker._wrist_frame=frame; tracker._wrist_transform=lambda *args:(transform,None)
+    def measure():
+        frame.host_mono_ns=time.perf_counter_ns()
+        return tracker._detect_green_views(frame,None)[0]
+    for _ in range(3): measure()
+    elapsed=[]
+    for _ in range(15):
+        start=time.perf_counter(); result=measure(); elapsed.append(time.perf_counter()-start)
+        assert (result is not None) is green
+    assert np.median(elapsed)<.010
+
+
 def test_wrist_large_segmentation_and_top_loss_are_used(monkeypatch):
     import time
     from panda_cable_grasp.real_nero.perception_static import PerceptionError
@@ -65,6 +189,8 @@ def test_wrist_large_segmentation_and_top_loss_are_used(monkeypatch):
     tracker._run()
     assert tracker.error is None
     assert snapshots[0]['detection_source']=='wrist' and snapshots[0]['point_count']>5
+    assert tracker._wrist_overlay['timestamp_ns']==stamp
+    assert tracker._wrist_overlay['pixel_xy']==tuple(detection(-.31)['pixel_xy'])
 
 
 def test_wrist_config_validation_and_legacy_yaml(tmp_path):

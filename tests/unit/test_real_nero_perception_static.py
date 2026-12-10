@@ -2,6 +2,33 @@ import cv2
 import numpy as np
 
 
+def test_cached_camera_rays_match_formula_and_are_faster():
+    import time
+    from panda_cable_grasp.real_nero.perception_static import _camera_rays, _camera_rays_formula
+    intr={'width':640,'height':480,'fx':430.,'fy':432.,'cx':320.,'cy':240.,
+          'model':'inverse_brown_conrady','coeffs':[.03,-.02,.001,-.002,.005]}
+    rng=np.random.default_rng(7); xs=rng.integers(0,640,60000); ys=rng.integers(0,480,60000)
+    actual=_camera_rays(xs,ys,intr); expected=_camera_rays_formula(xs,ys,intr)
+    assert np.max(np.abs(actual-expected))<1e-4
+    start=time.perf_counter(); _camera_rays(xs,ys,intr); fast=time.perf_counter()-start
+    start=time.perf_counter(); _camera_rays_formula(xs,ys,intr); slow=time.perf_counter()-start
+    assert fast<slow
+    assert np.allclose(_camera_rays(xs[:5]+.3,ys[:5]+.2,intr),_camera_rays_formula(xs[:5]+.3,ys[:5]+.2,intr))
+
+
+def test_stride_two_green_points_preserve_table_geometry():
+    from panda_cable_grasp.real_nero.perception_static import extract_green_table_points
+    image=np.zeros((80,100,3),np.uint8); cv2.rectangle(image,(20,25),(80,55),(0,255,0),-1)
+    depth=np.full((80,100),1000.,np.float32)
+    intr={'width':100,'height':80,'fx':400.,'fy':400.,'cx':50.,'cy':40.,'model':'none'}
+    transform=np.eye(4); transform[:3,3]=[-.3,.2,-.98]
+    args=(image,depth,intr,transform,[-1,-1,0],[1,1,.45])
+    full,_,a=extract_green_table_points(*args); sampled,mask,b=extract_green_table_points(*args,stride=2)
+    assert len(full)>len(sampled)>100 and np.allclose(sampled[:,2],.006)
+    assert np.allclose(a,b,atol=.004) and np.all(mask[1::2]==0) and np.all(mask[:,1::2]==0)
+    assert set(map(tuple,np.round(sampled,6))) <= set(map(tuple,np.round(full,6)))
+
+
 def test_union_grid_removes_view_pixel_density_bias():
     from panda_cable_grasp.real_nero.perception_static import detect_cable_from_views
     lo=[-.5,.1,-.01]; hi=[-.1,.4,.4]
@@ -18,6 +45,16 @@ def test_union_grid_removes_view_pixel_density_bias():
 import pytest
 
 from panda_cable_grasp.real_nero.perception_static import detect_cable, PerceptionError
+
+
+def test_foreground_fallback_remains_default_and_can_be_disabled():
+    image=np.full((80,100,3),(70,90,160),np.uint8)
+    depth=np.full((80,100),1000.,np.float32)
+    intr={'width':100,'height':80,'fx':400.,'fy':400.,'cx':50.,'cy':40.,'model':'none'}
+    transform=np.eye(4); transform[:3,3]=[-.3,.2,-.98]
+    args=(image,depth,intr,transform,[-1,-1,0],[1,1,.45])
+    assert detect_cable(*args)['segmentation']=='foreground'
+    with pytest.raises(PerceptionError): detect_cable(*args,allow_foreground_fallback=False)
 
 
 def test_extract_green_points_uses_depth_workspace_and_opening():

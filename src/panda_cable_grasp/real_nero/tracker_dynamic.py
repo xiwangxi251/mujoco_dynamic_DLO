@@ -7,21 +7,70 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import queue
 
 from .cameras import TopD436Camera, create_wrist_camera
 from .perception_static import detect_cable, extract_green_table_points, detect_cable_from_views, PerceptionError
 from .static_grasp import _project_base_point
 
 
+class _AsyncVideoWriter:
+    """Bounded, ordered recording with backpressure and explicit failures."""
+    def __init__(self,path):
+        self.path=Path(path); self.queue=queue.Queue(maxsize=120); self.error=None
+        self.count=0; self.first=None; self.last=None
+        self.thread=threading.Thread(target=self._run,daemon=True); self.thread.start()
+
+    def _run(self):
+        writer=None
+        try:
+            while True:
+                item=self.queue.get()
+                if item is None: break
+                frame,stamp=item
+                if writer is None:
+                    self.path.parent.mkdir(parents=True,exist_ok=True)
+                    writer=cv2.VideoWriter(str(self.path),cv2.VideoWriter_fourcc(*'mp4v'),30.,(frame.shape[1],frame.shape[0]))
+                    if not writer.isOpened(): raise RuntimeError('video writer failed')
+                writer.write(frame)
+                self.count+=1
+                if self.first is None: self.first=stamp
+                self.last=stamp
+        except Exception as exc: self.error=exc
+        finally:
+            if writer is not None: writer.release()
+
+    def _put(self,item):
+        deadline=time.monotonic()+3.
+        while True:
+            if self.error: raise RuntimeError(f'video writer failed: {self.error}') from self.error
+            if not self.thread.is_alive(): raise RuntimeError('video writer stopped unexpectedly')
+            if time.monotonic()>=deadline: raise RuntimeError('video writer queue remained full')
+            try: self.queue.put(item,timeout=.1); return
+            except queue.Full: continue
+
+    def write(self,frame,stamp): self._put((frame.copy(),float(stamp)))
+    def close(self):
+        self._put(None); self.thread.join(timeout=30.)
+        if self.thread.is_alive(): raise RuntimeError('video writer did not finish')
+        if self.error: raise RuntimeError(f'video writer failed: {self.error}') from self.error
+    def stats(self):
+        duration=self.last-self.first if self.count>1 else 0.
+        return {'frames':self.count,'duration_s':duration,'actual_fps':(self.count-1)/duration if duration>0 else None,
+                'first_mono_s':self.first}
+
+
 class DynamicCableTracker:
     def __init__(self, cfg, *, camera=None, lead_time_s=.05, detector=detect_cable,
                  frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35,
-                 wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None):
+                 wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None, wrist_video_path=None):
         if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
             raise ValueError('invalid filter parameters')
         self.cfg, self.camera, self.detector = cfg, camera or TopD436Camera(cfg), detector
         self.lead_time_s, self.alpha, self.velocity_alpha = lead_time_s, alpha, velocity_alpha
         self.frame_callback, self.video_path = frame_callback, Path(video_path) if video_path else None
+        self.wrist_video_path=Path(wrist_video_path) if wrist_video_path else None
+        self._top_writer=None; self._wrist_writer=None
         self._lock = threading.Lock(); self._stop = threading.Event(); self._thread = None
         self._snapshot = {'detected': False, 'lost_frames': 0, 'target_changed': False,
                           'detection_source':'none', 'top_raw_xy':None, 'wrist_raw_xy':None, 'top_wrist_diff_mm':None}
@@ -32,6 +81,7 @@ class DynamicCableTracker:
         if use_wrist_fusion and (not cfg.wrist_calibration_reviewed or cfg.T_flange_wrist is None): raise ValueError('reviewed wrist calibration required')
         self.use_wrist_fusion=use_wrist_fusion; self.wrist_camera=wrist_camera; self.wrist_frame_callback=wrist_frame_callback
         self._wrist_frame=None; self._wrist_thread=None; self._robot_pose=None; self.wrist_error=None
+        self._wrist_overlay=None; self._wrist_overlay_timestamp=-1
         try:
             params=inspect.signature(detector).parameters
             self._supports_hint=('hint_xy' in params and params['hint_xy'].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,inspect.Parameter.KEYWORD_ONLY) or
@@ -211,12 +261,84 @@ class DynamicCableTracker:
             while not self._stop.is_set():
                 frame=self.wrist_camera.read()
                 if frame is not None:
-                    with self._lock: self._wrist_frame=frame
+                    with self._lock:
+                        self._wrist_frame=frame
+                        overlay=self._wrist_overlay
+                    if self.wrist_video_path:
+                        if self._wrist_writer is None: self._wrist_writer=_AsyncVideoWriter(self.wrist_video_path)
+                        image=self._render_wrist_recording(frame,overlay)
+                        self._wrist_writer.write(image,frame.host_mono_ns/1e9)
         except Exception as exc: self.wrist_error=f'{type(exc).__name__}: {exc}'
-        finally: self.wrist_camera.close()
+        finally:
+            try:
+                if self._wrist_writer is not None: self._wrist_writer.close()
+            except Exception as exc: self.wrist_error=f'{type(exc).__name__}: {exc}'
+            self.wrist_camera.close()
+
+    def _cache_wrist_overlay(self, display, stamp):
+        overlay=None if display is None else {'mask':np.asarray(display['mask'],dtype=np.uint8).copy(),
+            'pixel_xy':tuple(int(v) for v in display['pixel_xy']),'timestamp_ns':int(stamp)}
+        with self._lock:
+            if stamp>=self._wrist_overlay_timestamp:
+                self._wrist_overlay=overlay
+                self._wrist_overlay_timestamp=stamp
+
+    @staticmethod
+    def _render_wrist_recording(frame,overlay):
+        image=frame.bgr.copy()
+        if (overlay is not None and 0<=frame.host_mono_ns-overlay['timestamp_ns']<=150_000_000
+                and overlay['mask'].shape==image.shape[:2]):
+            contours,_=cv2.findContours(overlay['mask'],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(image,contours,-1,(0,225,255),2)
+            cv2.drawMarker(image,overlay['pixel_xy'],(0,0,255),cv2.MARKER_CROSS,14,2)
+        return image
+
+    def _detect_green_views(self, frame, hint):
+        """Extract each available view once; never inspect background pixels."""
+        views=[]; displays={}; wrist_frame=None; transform=None
+        sources=[('top',frame,self.cfg.T_base_cam,12000,1)]
+        if self.use_wrist_fusion:
+            with self._lock: wrist_frame=self._wrist_frame
+            now_ns=time.perf_counter_ns()
+            if wrist_frame is not None and 0<=now_ns-wrist_frame.host_mono_ns<=150_000_000:
+                transform,_=self._wrist_transform(wrist_frame.host_mono_ns,now_ns)
+                if transform is not None: sources.append(('wrist',wrist_frame,transform,220000,2))
+            else:
+                wrist_frame=None
+        for name,source,pose,limit,stride in sources:
+            try:
+                points,mask,center=extract_green_table_points(source.bgr,source.depth_mm,source.intrinsics,pose,
+                    self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,max_points=limit,stride=stride)
+                if len(points)<math.ceil(30/(stride*stride)): continue
+                views.append({'name':name,'pts':points,'center':center,'mask':mask})
+                if stride>1:
+                    mask=cv2.resize(mask[::stride,::stride],None,fx=stride,fy=stride,interpolation=cv2.INTER_NEAREST)[:source.bgr.shape[0],:source.bgr.shape[1]]
+                moments=cv2.moments(mask,binaryImage=True)
+                if moments['m00']:
+                    pixel=(int(moments['m10']/moments['m00']),int(moments['m01']/moments['m00']))
+                    displays[name]={'mask':mask,'pixel_xy':pixel}
+            except PerceptionError:
+                continue
+        if wrist_frame is not None:
+            self._cache_wrist_overlay(displays.get('wrist'),wrist_frame.host_mono_ns)
+        if wrist_frame is not None and self.wrist_frame_callback is not None:
+            image=wrist_frame.bgr.copy(); display=displays.get('wrist')
+            if display is not None:
+                contours,_=cv2.findContours(display['mask'],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(image,contours,-1,(0,225,255),2)
+                cv2.drawMarker(image,display['pixel_xy'],(0,0,255),cv2.MARKER_CROSS,14,2)
+            ok,jpeg=cv2.imencode('.jpg',image)
+            if ok: self.wrist_frame_callback(jpeg.tobytes())
+        try:
+            result=detect_cable_from_views(views,self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,hint_xy=hint)
+            display=displays.get('top')
+            result['pixel_xy']=list(display['pixel_xy']) if display else [-1,-1]
+        except PerceptionError:
+            result=None
+        return result,displays.get('top')
 
     def _run(self):
-        writer=None; previous=None
+        previous=None
         try:
             self.camera.start()
             # Discard brief RealSense AE/AWB warmup frames when running real hardware.
@@ -229,56 +351,60 @@ class DynamicCableTracker:
                 if frame is None:
                     self.update(None,time.perf_counter()); self._stop.wait(.005); continue
                 t=frame.host_mono_ns/1e9
-                try:
-                    hint=self._tracking_hint(t)
-                    kwargs={'hint_xy':hint} if self._supports_hint and hint is not None else {}
-                    result=self.detector(frame.bgr, frame.depth_mm, frame.intrinsics, self.cfg.T_base_cam,
-                        self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
-                    if result['segmentation'] != 'green' or result['point_count'] > 12000: result=None
-                except PerceptionError: result=None
-                top_result=result
-                if self.use_wrist_fusion:
-                    with self._lock: wrist_frame=self._wrist_frame
-                    wrist_result=None; tcp=None; transform=None; now_ns=time.perf_counter_ns()
-                    if wrist_frame is not None and 0<=now_ns-wrist_frame.host_mono_ns<=150_000_000:
-                        transform,tcp=self._wrist_transform(wrist_frame.host_mono_ns,now_ns)
-                        if transform is not None:
+                hint=self._tracking_hint(t)
+                if self.detector is detect_cable:
+                    result,top_result=self._detect_green_views(frame,hint)
+                else:
+                    try:
+                        kwargs={'hint_xy':hint} if self._supports_hint and hint is not None else {}
+                        result=self.detector(frame.bgr, frame.depth_mm, frame.intrinsics, self.cfg.T_base_cam,
+                            self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
+                        if result['segmentation'] != 'green' or result['point_count'] > 12000: result=None
+                    except PerceptionError: result=None
+                    top_result=result
+                    if self.use_wrist_fusion:
+                        with self._lock: wrist_frame=self._wrist_frame
+                        wrist_result=None; tcp=None; transform=None; now_ns=time.perf_counter_ns()
+                        if wrist_frame is not None and 0<=now_ns-wrist_frame.host_mono_ns<=150_000_000:
+                            transform,tcp=self._wrist_transform(wrist_frame.host_mono_ns,now_ns)
+                            if transform is not None:
+                                try:
+                                    wrist_result=self.detector(wrist_frame.bgr,wrist_frame.depth_mm,wrist_frame.intrinsics,transform,
+                                        self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
+                                    if wrist_result['segmentation']!='green' or wrist_result['point_count']>220000: wrist_result=None
+                                except PerceptionError: wrist_result=None
+                            self._cache_wrist_overlay(wrist_result,wrist_frame.host_mono_ns)
+                            if self.wrist_frame_callback is not None:
+                                wrist_image=wrist_frame.bgr.copy()
+                                if wrist_result is not None:
+                                    contours,_=cv2.findContours(wrist_result['mask'],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                                    cv2.drawContours(wrist_image,contours,-1,(0,225,255),2)
+                                    cv2.drawMarker(wrist_image,tuple(wrist_result['pixel_xy']),(0,0,255),cv2.MARKER_CROSS,14,2)
+                                ok,wrist_jpeg=cv2.imencode('.jpg',wrist_image)
+                                if ok: self.wrist_frame_callback(wrist_jpeg.tobytes())
+                        if wrist_frame is not None and transform is not None:
+                            views=[]
+                            for name,source,pose,limit in (('top',frame,self.cfg.T_base_cam,12000),('wrist',wrist_frame,transform,220000)):
+                                try:
+                                    stride=2 if name=='wrist' else 1
+                                    kwargs_extract={'max_points':limit}
+                                    if stride>1: kwargs_extract['stride']=stride
+                                    points,mask,center=extract_green_table_points(source.bgr,source.depth_mm,source.intrinsics,pose,
+                                        self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs_extract)
+                                    if len(points)>=math.ceil(30/(stride*stride)): views.append({'name':name,'pts':points,'center':center,'mask':mask})
+                                except PerceptionError: pass
                             try:
-                                wrist_result=self.detector(wrist_frame.bgr,wrist_frame.depth_mm,wrist_frame.intrinsics,transform,
-                                    self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,**kwargs)
-                                if wrist_result['segmentation']!='green' or wrist_result['point_count']>220000: wrist_result=None
-                            except PerceptionError: wrist_result=None
-                        if self.wrist_frame_callback is not None:
-                            wrist_image=wrist_frame.bgr.copy()
-                            if wrist_result is not None:
-                                contours,_=cv2.findContours(wrist_result['mask'],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-                                cv2.drawContours(wrist_image,contours,-1,(0,225,255),2)
-                                cv2.drawMarker(wrist_image,tuple(wrist_result['pixel_xy']),(0,0,255),cv2.MARKER_CROSS,14,2)
-                            ok,wrist_jpeg=cv2.imencode('.jpg',wrist_image)
-                            if ok: self.wrist_frame_callback(wrist_jpeg.tobytes())
-                    if wrist_frame is not None and transform is not None:
-                        views=[]
-                        for name,source,pose,limit in (('top',frame,self.cfg.T_base_cam,12000),('wrist',wrist_frame,transform,220000)):
-                            try:
-                                points,mask,center=extract_green_table_points(source.bgr,source.depth_mm,source.intrinsics,pose,
-                                    self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,max_points=limit)
-                                if len(points)>=30: views.append({'name':name,'pts':points,'center':center,'mask':mask})
-                            except PerceptionError: pass
-                        try:
-                            result=detect_cable_from_views(views,self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,hint_xy=hint)
-                            display=top_result or wrist_result
-                            result['pixel_xy']=display['pixel_xy'] if display is not None else [0,0]
-                            result['mask']=display['mask'] if display is not None else np.zeros(frame.bgr.shape[:2],np.uint8)
-                        except PerceptionError: result=None
+                                result=detect_cable_from_views(views,self.cfg.workspace_min_m,self.cfg.workspace_max_m,self.cfg.table_z_m,hint_xy=hint)
+                                display=top_result or wrist_result
+                                result['pixel_xy']=display['pixel_xy'] if display is not None else [0,0]
+                                result['mask']=display['mask'] if display is not None else np.zeros(frame.bgr.shape[:2],np.uint8)
+                            except PerceptionError: result=None
                 fps=1/(t-previous) if previous is not None and t>previous else 0.; previous=t
                 snap={**self.update(result,t), 'fps':round(fps,1), 'phase':self.phase, **self.control_status}
                 image=self._render(frame,top_result,snap,fps)
                 if self.video_path:
-                    if writer is None:
-                        self.video_path.parent.mkdir(parents=True,exist_ok=True)
-                        writer=cv2.VideoWriter(str(self.video_path),cv2.VideoWriter_fourcc(*'mp4v'),30.,(image.shape[1],image.shape[0]))
-                        if not writer.isOpened(): raise RuntimeError('video writer failed')
-                    writer.write(image)
+                    if self._top_writer is None: self._top_writer=_AsyncVideoWriter(self.video_path)
+                    self._top_writer.write(image,t)
                 ok, jpeg=cv2.imencode('.jpg',image)
                 if ok:
                     data=jpeg.tobytes()
@@ -290,7 +416,9 @@ class DynamicCableTracker:
             self.error=f'{type(exc).__name__}: {exc}'
             self.update(None,time.perf_counter())
         finally:
-            if writer is not None: writer.release()
+            try:
+                if self._top_writer is not None: self._top_writer.close()
+            except Exception as exc: self.error=f'{type(exc).__name__}: {exc}'
             self.camera.close()
 
     def stop(self):
@@ -301,3 +429,11 @@ class DynamicCableTracker:
         if self._wrist_thread is not None:
             self._wrist_thread.join(timeout=3.)
             if self._wrist_thread.is_alive(): raise RuntimeError('wrist camera thread did not stop')
+        if self.error and 'video writer' in self.error: raise RuntimeError(self.error)
+        if self.wrist_error and 'video writer' in self.wrist_error: raise RuntimeError(self.wrist_error)
+
+    def video_stats(self):
+        top=self._top_writer.stats() if self._top_writer else None
+        wrist=self._wrist_writer.stats() if self._wrist_writer else None
+        return {f'{name}_video_{key}':value for name,stats in (('top',top),('wrist',wrist))
+                if stats for key,value in stats.items()}

@@ -1,13 +1,19 @@
 """Offline RGB-D cable candidate extraction; outputs require human review."""
 import cv2
 import numpy as np
+from collections import OrderedDict
+import threading
 
 
 class PerceptionError(ValueError):
     pass
 
 
-def _camera_rays(xs, ys, intrinsics):
+_ray_cache=OrderedDict()
+_ray_cache_lock=threading.Lock()
+
+
+def _camera_rays_formula(xs, ys, intrinsics):
     """Vectorized RealSense deprojection at unit optical-axis depth."""
     model = str(intrinsics.get('model', 'none')).split('.')[-1]
     if model not in ('none', 'inverse_brown_conrady', 'brown_conrady'):
@@ -32,15 +38,39 @@ def _camera_rays(xs, ys, intrinsics):
     return np.column_stack((x, y, np.ones_like(x)))
 
 
-def extract_green_table_points(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., max_points=None):
+def _camera_rays(xs, ys, intrinsics):
+    xs=np.asarray(xs); ys=np.asarray(ys)
+    width=intrinsics.get('width'); height=intrinsics.get('height')
+    if (type(width) is not int or type(height) is not int or width<=0 or height<=0 or
+        xs.shape!=ys.shape or xs.ndim!=1 or xs.dtype.kind not in 'iu' or ys.dtype.kind not in 'iu' or
+        (xs.size and (xs.min()<0 or ys.min()<0 or xs.max()>=width or ys.max()>=height))):
+        return _camera_rays_formula(xs,ys,intrinsics)
+    key=(width,height,float(intrinsics['fx']),float(intrinsics['fy']),float(intrinsics['cx']),
+         float(intrinsics['cy']),tuple(intrinsics.get('coeffs',[0]*5)),str(intrinsics.get('model','none')))
+    with _ray_cache_lock:
+        lut=_ray_cache.get(key)
+        if lut is None:
+            yy,xx=np.indices((height,width))
+            lut=_camera_rays_formula(xx.ravel(),yy.ravel(),intrinsics).astype(np.float32).reshape(height,width,3)
+            lut.setflags(write=False); _ray_cache[key]=lut
+            if len(_ray_cache)>8: _ray_cache.popitem(last=False)
+        else: _ray_cache.move_to_end(key)
+    return np.take(lut.reshape(-1,3),ys*width+xs,axis=0)
+
+
+def extract_green_table_points(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., max_points=None, stride=1):
     """Return base-frame table intersections, cleaned image mask, and view center."""
     bgr=np.asarray(bgr); depth=np.asarray(depth_mm); transform=np.asarray(T_base_cam,dtype=float)
     lo=np.asarray(workspace_min,dtype=float); hi=np.asarray(workspace_max,dtype=float)
     if bgr.ndim!=3 or bgr.shape[2]!=3 or depth.shape!=bgr.shape[:2] or transform.shape!=(4,4) or not np.isfinite(transform).all() or lo.shape!=(3,) or hi.shape!=(3,) or not np.isfinite(lo).all() or not np.isfinite(hi).all():
         raise PerceptionError('invalid RGB-D input')
-    mask=cv2.inRange(cv2.cvtColor(bgr,cv2.COLOR_BGR2HSV),np.array([38,110,50],np.uint8),np.array([88,255,255],np.uint8))>0
-    mask &= np.isfinite(depth) & (depth>0)
-    ys,xs=np.nonzero(mask)
+    if type(stride) is not int or stride<1: raise PerceptionError('invalid stride')
+    sampled=bgr[::stride,::stride]; sampled_depth=depth[::stride,::stride]
+    mask=cv2.inRange(cv2.cvtColor(sampled,cv2.COLOR_BGR2HSV),np.array([38,110,50],np.uint8),np.array([88,255,255],np.uint8))>0
+    mask &= np.isfinite(sampled_depth) & (sampled_depth>0)
+    sy,sx=np.nonzero(mask); ys=sy*stride; xs=sx*stride
+    if not len(xs):
+        return np.empty((0,3),dtype=float),np.zeros(depth.shape,np.uint8),None
     rays=_camera_rays(xs,ys,intrinsics) @ transform[:3,:3].T
     measured=rays*(depth[ys,xs,None]/1000.)+transform[:3,3]
     with np.errstate(divide='ignore',invalid='ignore'):
@@ -48,11 +78,12 @@ def extract_green_table_points(bgr, depth_mm, intrinsics, T_base_cam, workspace_
         points=rays*distance[:,None]+transform[:3,3]
     valid=(np.isfinite(points).all(axis=1) & (distance>0) & (measured[:,2]>=table_z-.035) & (measured[:,2]<=table_z+.055) &
            (points[:,0]>=lo[0]) & (points[:,0]<=hi[0]) & (points[:,1]>=lo[1]) & (points[:,1]<=hi[1]))
-    binary=np.zeros(depth.shape,np.uint8); binary[ys[valid],xs[valid]]=255
-    binary=cv2.morphologyEx(binary,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
-    selected=valid & (binary[ys,xs]!=0)
+    small=np.zeros(sampled_depth.shape,np.uint8); small[sy[valid],sx[valid]]=255
+    small=cv2.morphologyEx(small,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+    selected=valid & (small[sy,sx]!=0)
+    binary=np.zeros(depth.shape,np.uint8); binary[::stride,::stride]=small
     pts=points[selected]
-    if max_points is not None and len(pts)>max_points: raise PerceptionError('green point count exceeds view limit')
+    if max_points is not None and len(pts)>max_points/(stride*stride): raise PerceptionError('green point count exceeds view limit')
     center=np.median(pts[:,:2],axis=0).tolist() if len(pts) else None
     return pts,binary,center
 
@@ -97,7 +128,7 @@ def detect_cable_from_views(views, workspace_min, workspace_max, table_z=0., hin
     return result
 
 
-def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., hint_xy=None):
+def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace_max, table_z=0., hint_xy=None, allow_foreground_fallback=True):
     bgr = np.asarray(bgr); depth_mm = np.asarray(depth_mm)
     T = np.asarray(T_base_cam, dtype=float)
     lo = np.asarray(workspace_min, dtype=float); hi = np.asarray(workspace_max, dtype=float)
@@ -111,8 +142,10 @@ def detect_cable(bgr, depth_mm, intrinsics, T_base_cam, workspace_min, workspace
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     green = cv2.inRange(hsv, np.array([38, 110, 50], np.uint8), np.array([88, 255, 255], np.uint8)) > 0
     # A fallback is deliberately conservative: depth and workspace still have to agree.
-    foreground = (hsv[:, :, 2] > 55) & (hsv[:, :, 1] > 20)
-    for label, mask in (('green', green), ('foreground', foreground)):
+    masks=[('green',green)]
+    if allow_foreground_fallback:
+        masks.append(('foreground',(hsv[:, :, 2] > 55) & (hsv[:, :, 1] > 20)))
+    for label, mask in masks:
         mask &= np.isfinite(depth_mm) & (depth_mm > 0)
         ys, xs = np.nonzero(mask)
         if len(xs) < 30: continue

@@ -15,6 +15,18 @@ class CameraFrame:
     degraded_mode: bool
     depth_device_ts_ms: float | None = None
 
+def _lock_constant_fps(rs, device):
+    opt = getattr(getattr(rs, 'option', None), 'auto_exposure_priority', None)
+    if opt is None or not hasattr(device, 'query_sensors'):
+        return
+    for sensor in device.query_sensors():
+        try:
+            if sensor.supports(opt):
+                sensor.set_option(opt, 0.0)
+        except Exception:
+            pass
+
+
 class TopD436Camera:
     def __init__(self,cfg,allow_usb2_fallback=False): self.cfg=cfg; self.allow=allow_usb2_fallback; self.pipeline=None
     def start(self):
@@ -25,7 +37,7 @@ class TopD436Camera:
         if self.degraded and not self.allow: raise RuntimeError('USB 2 fallback not allowed')
         fps=15 if self.degraded else self.cfg.top_fps
         p=rs.pipeline(); c=rs.config(); c.enable_device(self.cfg.top_serial); c.enable_stream(rs.stream.color,640,480,rs.format.bgr8,fps); c.enable_stream(rs.stream.depth,640,480,rs.format.z16,fps)
-        profile=p.start(c); self.pipeline=p; self.align=rs.align(rs.stream.color); self.scale=profile.get_device().first_depth_sensor().get_depth_scale()*1000
+        profile=p.start(c); self.pipeline=p; self.align=rs.align(rs.stream.color); _lock_constant_fps(rs,profile.get_device()); self.scale=profile.get_device().first_depth_sensor().get_depth_scale()*1000
         i=profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics(); self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.ppx,cy=i.ppy,coeffs=list(i.coeffs),model=str(i.model),width=i.width,height=i.height)
     def read(self):
         fs=self.align.process(self.pipeline.wait_for_frames(1500)); mono=time.perf_counter_ns(); wall=time.time_ns(); c=fs.get_color_frame(); d=fs.get_depth_frame()
@@ -76,6 +88,7 @@ class WristD405Camera(TopD436Camera):
         c.enable_stream(rs.stream.color,640,480,rs.format.bgr8,fps)
         c.enable_stream(rs.stream.depth,640,480,rs.format.z16,fps)
         profile=p.start(c); self.pipeline=p; self.align=rs.align(rs.stream.color)
+        _lock_constant_fps(rs,profile.get_device())
         self.scale=profile.get_device().first_depth_sensor().get_depth_scale()*1000
         i=profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
         self.intrinsics=dict(fx=i.fx,fy=i.fy,cx=i.ppx,cy=i.ppy,coeffs=list(i.coeffs),model=str(i.model),width=i.width,height=i.height)
