@@ -87,16 +87,28 @@ def _is_h264(video):
         capture.release()
 
 
-def _browser_video(folder):
-    source=_run_video(folder,'top_rgb.mp4'); web=_run_video(folder,'top_rgb_web.mp4')
+def _browser_video(folder,view='top'):
+    if view not in ('top','wrist'): raise ValueError('invalid video view')
+    source=_run_video(folder,view+'_rgb.mp4'); web=_run_video(folder,view+'_rgb_web.mp4')
     if not source.is_file(): raise FileNotFoundError('video not found')
     if web.is_file(): return web
-    if _is_h264(source): return source
+    try:
+        data=json.loads(_run_video(folder,'result.json').read_text(encoding='utf-8'))
+        actual=float(data.get(view+'_video_actual_fps') or 0.)
+    except (OSError,ValueError,TypeError,AttributeError): actual=0.
+    if not math.isfinite(actual) or not .1<=actual<=240.: actual=0.
+    import cv2
+    capture=cv2.VideoCapture(str(source))
+    try: nominal=float(capture.get(cv2.CAP_PROP_FPS))
+    finally: capture.release()
+    correct=actual>0 and math.isfinite(nominal) and nominal>0 and abs(nominal-actual)>2.
+    if _is_h264(source) and not correct: return source
     ffmpeg=_ffmpeg_path()
     if not ffmpeg: raise RuntimeError('未找到 ffmpeg，无法转换录像；请安装 ffmpeg 或 imageio-ffmpeg。')
-    temp=folder/('top_rgb_web.'+uuid.uuid4().hex+'.tmp.mp4')
+    temp=folder/(view+'_rgb_web.'+uuid.uuid4().hex+'.tmp.mp4')
     try:
-        result=subprocess.run([ffmpeg,'-nostdin','-y','-i',str(source),'-an','-c:v','libx264',
+        filters=['-vf',f'setpts={nominal/actual:.12g}*PTS'] if correct else []
+        result=subprocess.run([ffmpeg,'-nostdin','-y','-i',str(source),'-an',*filters,'-c:v','libx264',
             '-pix_fmt','yuv420p','-bf','0','-g','30','-fps_mode','passthrough','-movflags','+faststart',str(temp)],
             capture_output=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if result.returncode or not temp.is_file() or not temp.stat().st_size:
@@ -134,7 +146,10 @@ def _list_runs(root, *, include_missing=False):
                 'max_tracking_error_rad':data.get('max_tracking_error_rad'),
                 'closed_gripper_width_m':data.get('closed_gripper_width_m'),
                 'final_gripper_width_m':data.get('final_gripper_width_m'),
-                'has_video':has_video,'artifact_dir':str(folder),'size_mb':round(size/(1024*1024),3)}))
+                'has_video':has_video,'has_wrist_video':_run_video(folder,'wrist_rgb.mp4').is_file(),
+                'top_video_first_mono_s':data.get('top_video_first_mono_s'),
+                'wrist_video_first_mono_s':data.get('wrist_video_first_mono_s'),
+                'artifact_dir':str(folder),'size_mb':round(size/(1024*1024),3)}))
         except (OSError,ValueError): continue
     entries.sort(key=lambda e:(e[0],e[1]),reverse=True)
     return [entry[2] for entry in entries]
@@ -511,6 +526,8 @@ class Console:
                     source=_run_video(folder,name)
                     if not source.is_file(): raise RuntimeError(f'{run_id} 缺少 {name}，无法完整导出')
                     sources.append(source)
+                wrist=_run_video(folder,'wrist_rgb.mp4')
+                if wrist.is_file(): sources.append(wrist)
                 files.append((run_id,sources)); summary.append({**indexed[run_id],**_metadata({},catalog.get(run_id))})
             exports=_system_dir(root,'_exports',create=True)
             name='curated_'+time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:8]+'.zip'
@@ -531,7 +548,8 @@ class Console:
             folder = self.output_root / ('dyn_' + stamp)
             result = track_preview(self.cfg, folder, duration_s=payload.get('duration_s',15.),
                                    stop_event=self.stop_event, frame_callback=self.dynamic_frame,lead_time_s=payload.get('lead_time_s',.05),
-                                   use_wrist_fusion=payload.get('use_wrist_fusion',False), wrist_frame_callback=self.wrist_frame)
+                                   use_wrist_fusion=payload.get('use_wrist_fusion',False), wrist_frame_callback=self.wrist_frame,
+                                   **({'wrist_video_path':folder/'wrist_rgb.mp4'} if payload.get('use_wrist_fusion',False) else {}))
             return {**result, 'artifact_dir': str(folder)}
         if action in {'track-only', 'dynamic-grasp'}:
             from ..dynamic_grasp import DynamicGraspConfig, run_dynamic_grasp
@@ -542,7 +560,8 @@ class Console:
                     use_wrist_fusion=payload.get('use_wrist_fusion',False),
                     **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload}),
                 claim_idle_ethernet=True, confirm_fn=self.operator_confirmation,
-                stop_event=self.stop_event, frame_callback=self.dynamic_frame, wrist_frame_callback=self.wrist_frame)
+                stop_event=self.stop_event, frame_callback=self.dynamic_frame, wrist_frame_callback=self.wrist_frame,
+                **({'wrist_video_path':folder/'wrist_rgb.mp4'} if payload.get('use_wrist_fusion',False) else {}))
         if action == 'preview':
             folder = self.output_root / ('day2_console_' + stamp)
             try:
@@ -623,6 +642,9 @@ class Console:
         folder.mkdir(parents=True)
         writer = cv2.VideoWriter(str(folder/'top_rgb.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), 10., (640,360))
         if not writer.isOpened(): raise RuntimeError('mock video writer failed')
+        wrist_writer=cv2.VideoWriter(str(folder/'wrist_rgb.mp4'),cv2.VideoWriter_fourcc(*'mp4v'),10.,(640,360)) if payload.get('use_wrist_fusion',False) else None
+        if wrist_writer is not None and not wrist_writer.isOpened():
+            writer.release(); raise RuntimeError('mock wrist video writer failed')
         end=time.monotonic()+payload.get('duration_s',15.); start=time.monotonic(); n=0
         phases=['TRACK','DESCEND','CLOSE','LIFT'] if action=='dynamic-grasp' else ['TRACK']
         result={'status':'completed','mock':True,'artifact_dir':str(folder)}
@@ -651,6 +673,8 @@ class Console:
                     if ok: self.dynamic_frame(jpeg.tobytes(),snap)
                     if self.wrist_fusion_active:
                         wrist=image.copy()
+                        cv2.drawMarker(wrist,(320,180),(0,0,255),cv2.MARKER_CROSS,14,2)
+                        if wrist_writer is not None: wrist_writer.write(wrist)
                         ok,wrist_jpeg=cv2.imencode('.jpg',wrist)
                         if ok: self.wrist_frame(wrist_jpeg.tobytes())
                     n+=1; self.stop_event.wait(.1)
@@ -660,7 +684,14 @@ class Console:
             result.update(status='error',error=str(exc)); raise
         finally:
             writer.release()
+            if wrist_writer is not None: wrist_writer.release()
             (folder/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+
+
+def _json_default(value):
+    if hasattr(value, 'item') and callable(value.item):
+        return value.item()
+    raise TypeError(f'Object of type {value.__class__.__name__} is not JSON serializable')
 
 
 def make_server(console, port=8789, host='127.0.0.1'):
@@ -668,7 +699,7 @@ def make_server(console, port=8789, host='127.0.0.1'):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
         def respond(self, status, body, content_type='application/json; charset=utf-8'):
-            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode('utf-8')
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=_json_default).encode('utf-8')
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(data)))
@@ -680,13 +711,13 @@ def make_server(console, port=8789, host='127.0.0.1'):
             except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError): pass
         def host_ok(self):
             return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
-        def video(self, run_id, scope):
+        def video(self, run_id, scope, view):
             try:
                 if scope not in ('active','trash'): raise ValueError('invalid scope')
                 with console.catalog_lock, console.video_lock:
                     root=console.output_root if scope=='active' else _system_dir(console.output_root,'_trash')
                     folder=_run_dir(root,unquote(run_id))
-                    video=_browser_video(folder)
+                    video=_browser_video(folder,view)
                     stream=video.open('rb')
                 with stream:
                     size=os.fstat(stream.fileno()).st_size
@@ -739,7 +770,7 @@ def make_server(console, port=8789, host='127.0.0.1'):
                 except ValueError as exc: return self.respond(400,{'error':str(exc)})
                 except (OSError,RuntimeError) as exc: return self.respond(503,{'error':str(exc)})
             if path.startswith('/api/runs/') and path.endswith('/video'):
-                return self.video(path[len('/api/runs/'):-len('/video')],query.get('scope',['active'])[0])
+                return self.video(path[len('/api/runs/'):-len('/video')],query.get('scope',['active'])[0],query.get('view',['top'])[0])
             if path.startswith('/api/exports/'):
                 name=unquote(path[len('/api/exports/'):])
                 if not _EXPORT_NAME.fullmatch(name): return self.respond(400,{'error':'invalid export name'})

@@ -70,6 +70,46 @@ def test_workbench_exposes_modes_resizers_and_global_safety(console_server):
     assert "localStorage.setItem" in page and 'padding:10px 12px 28px' in page
 
 
+def test_session_history_and_friendly_error_ui(console_server):
+    _,base=console_server
+    page=requests.get(base+'/',timeout=3).text
+    for item in ('复制编号','回放','复制排错信息','展开技术详情','formatFriendlyError',
+                 'errorClose','errorRun','historyRun','user-select:text',"execCommand('copy')"):
+        assert item in page
+
+
+def test_friendly_error_parser_and_inline_javascript(tmp_path):
+    import shutil
+    import subprocess
+    node=shutil.which('node')
+    if not node: pytest.skip('Node.js unavailable')
+    html=(Path(__file__).resolve().parents[2]/'src/panda_cable_grasp/real_nero/console/static/index.html').read_text(encoding='utf-8')
+    script=html.split('<script>',1)[1].split('</script>',1)[0].replace('__TOKEN_JSON__','"test-token"')
+    js=tmp_path/'console.js'; js.write_text(script,encoding='utf-8')
+    subprocess.run([node,'--check',str(js)],check=True,capture_output=True,text=True)
+    parser=script[script.index('function formatFriendlyError('):script.index('async function copyText(')]
+    checks=r'''
+const assert=require('assert');
+const cases=[
+ ['estop latched','软急停已锁存'], ['软急停','软急停已锁存'],
+ ['fresh stationary joint feedback required: max_joint_delta=0.012','机械臂未完全静止或反馈未刷新'],
+ ['physical joint limit violated: joint=7, q_rad=1.72','关节接近或超出配置限位'],
+ ['joint margin: joint=2, q_rad=-0.4','关节接近或超出配置限位'],
+ ['trajectory FK outside workspace','目标或轨迹超出工作区范围'],
+ ['track-only below hover height','悬停追踪高度过低触发保护'],
+ ['dynamic grasp tracking timed out','追踪超时（未在时限内满足下抓条件）'],
+ ['CAN control required','机械臂未处于可接管模式'], ['Ethernet handoff','机械臂未处于可接管模式'],
+ ['D436 not found','相机连接或取流异常'], ['D405 not found','相机连接或取流异常'],
+ ['unknown issue','任务执行异常']];
+for (const [error,title] of cases) assert.strictEqual(formatFriendlyError(error,'',{}).title,title);
+assert.match(formatFriendlyError(cases[2][0],'',{}).detail,/0\.012/);
+assert.match(formatFriendlyError(cases[3][0],'',{}).detail,/7.*1\.72/);
+assert.strictEqual(formatFriendlyError('unknown issue','trace',{}).raw,'unknown issue\n\ntrace');
+'''
+    parser_file=tmp_path/'parser.js'; parser_file.write_text(parser+checks,encoding='utf-8')
+    subprocess.run([node,str(parser_file)],check=True,capture_output=True,text=True)
+
+
 def test_mock_dual_camera_preview_is_read_only_and_stops(console_server,monkeypatch):
     from panda_cable_grasp.real_nero import cameras,robot
     console,base=console_server
@@ -113,7 +153,9 @@ def test_mock_dynamic_wrist_fusion(console_server,monkeypatch,action):
     assert requests.get(base+'/api/wrist-image',timeout=3).status_code==200
     assert requests.get(base+'/api/dynamic-image',timeout=3).status_code==200
     assert post(console,base,'stop-dynamic').status_code==200
-    wait_for(console,lambda s:s['task'] is None)
+    state=wait_for(console,lambda s:s['task'] is None)
+    folder=Path(state['history'][-1]['artifact_dir'])
+    assert (folder/'wrist_rgb.mp4').is_file()
 
 
 def test_dual_preview_real_path_uses_injected_rig_and_closes(console_server,monkeypatch):
@@ -168,6 +210,46 @@ def test_history_runs_and_range_requests(console_server, tmp_path):
     for name in ('..%2fsecret','%2e%2e%5csecret','dyn_.._escape','%2fetc'):
         assert requests.get(base+'/api/runs/'+name+'/video',timeout=3).status_code in (400,403,404)
     assert requests.get(url,headers={'Host':'evil.example'},timeout=3).status_code==403
+
+
+def test_wrist_video_catalog_range_and_export(console_server,tmp_path):
+    import zipfile
+    console,base=console_server; console.output_root=tmp_path
+    folder=make_recording(tmp_path,'dyn_dual')
+    (folder/'wrist_rgb.mp4').write_bytes(b'wrist original')
+    (folder/'wrist_rgb_web.mp4').write_bytes(b'0123456789')
+    runs=requests.get(base+'/api/runs',timeout=3).json()['runs']
+    assert runs[0]['has_wrist_video'] is True
+    url=base+'/api/runs/dyn_dual/video?view=wrist'
+    response=requests.get(url,headers={'Range':'bytes=2-5'},timeout=3)
+    assert response.status_code==206 and response.headers['Content-Range']=='bytes 2-5/10' and response.content==b'2345'
+    assert requests.get(base+'/api/runs/dyn_dual/video?view=other',timeout=3).status_code==400
+    result=post(console,base,'runs/export',{'run_ids':['dyn_dual']}).json()
+    archive_bytes=requests.get(base+result['download_url'],timeout=3).content
+    import io
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        assert archive.read('dyn_dual/wrist_rgb.mp4')==b'wrist original'
+        assert 'dyn_dual/wrist_rgb_web.mp4' not in archive.namelist()
+
+
+def test_wrist_transcode_corrects_recorded_frame_rate(console_server,tmp_path):
+    import cv2
+    import numpy as np
+    console,base=console_server; console.output_root=tmp_path
+    folder=tmp_path/'dyn_timing'; folder.mkdir()
+    source=folder/'wrist_rgb.mp4'
+    writer=cv2.VideoWriter(str(source),cv2.VideoWriter_fourcc(*'mp4v'),30.,(64,48))
+    assert writer.isOpened()
+    for i in range(30): writer.write(np.full((48,64,3),i,np.uint8))
+    writer.release(); original=source.read_bytes()
+    (folder/'result.json').write_text(json.dumps({'wrist_video_actual_fps':15.}),encoding='utf-8')
+    response=requests.get(base+'/api/runs/dyn_timing/video?view=wrist',timeout=30)
+    assert response.status_code==200 and source.read_bytes()==original
+    probe=shutil.which('ffprobe')
+    if probe:
+        cmd=[probe,'-v','error','-show_entries','format=duration','-of','json',str(folder/'wrist_rgb_web.mp4')]
+        duration=float(json.loads(subprocess.check_output(cmd))['format']['duration'])
+        assert duration==pytest.approx(2.,abs=.15)
 
 
 def test_browser_video_transcodes_without_touching_original(console_server,tmp_path):

@@ -359,6 +359,19 @@ input[type="number"]:focus { outline: none; border-color: var(--accent); }
   word-break: break-word;
 }
 .error-banner:empty { display: none; }
+.error-card { margin:0 0 10px; padding:14px 16px; border:1px solid #f0a6a0; border-left:4px solid #d94a38; border-radius:12px; background:#fff4ef; color:#762b22; box-shadow:0 4px 16px rgba(100,35,20,.08); }
+.error-card[hidden] { display:none; }
+.error-card-head { display:flex; align-items:start; justify-content:space-between; gap:12px; }
+.error-card h2 { margin:0; font-size:16px; }
+.error-card p { margin:7px 0; line-height:1.45; }
+.error-card .error-advice { color:#864b17; }
+.error-card-actions, .history-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.error-card button, .history-actions button { padding:4px 9px; font-size:12px; }
+.error-card pre { max-height:220px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.history-run { overflow-wrap:anywhere; font-family:monospace; }
+.history-error { color:inherit; cursor:pointer; text-decoration:underline; text-align:left; }
+.copy-toast { color:#087a4f; font-size:12px; }
+pre, code, .error-card, .error-card *, .replay-summary, #historyPane, #historyPane *, #rawPane, #rawPane *, #logPane, #logPane *, #staticSummary, #previewBanner { user-select:text; -webkit-user-select:text; }
 
 /* Robot Mini KV Grid */
 .kv-grid {
@@ -645,6 +658,10 @@ td {
 .replay-head h2 { margin:0; overflow-wrap:anywhere; }
 .replay-summary { color:var(--muted); margin:10px 0; font-size:13px; }
 .replay-video { width:100%; max-height:65vh; background:#111; border-radius:8px; }
+.replay-views { display:flex; gap:10px; align-items:start; }
+.replay-view { flex:1; min-width:0; }
+.replay-view[hidden], .replay-switch[hidden] { display:none; }
+.replay-switch { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
 .replay-speeds { display:flex; gap:8px; align-items:center; margin-top:10px; }
 .replay-speeds button { padding:5px 12px; }
 .replay-note { color:var(--muted); font-size:12px; margin:8px 0; }
@@ -744,7 +761,13 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
       <button data-mode="library" title="录像库"><span class="mode-icon">🎬</span><span class="mode-label">录像库</span></button>
     </nav>
     <aside class="sidebar" id="sidebar">
-      <div id="error" class="error-banner"></div>
+      <section id="error" class="error-card" role="alert" hidden>
+        <div class="error-card-head"><h2 id="errorTitle"></h2><button id="errorClose" type="button" aria-label="关闭错误提示">✕</button></div>
+        <p id="errorDetail"></p><p class="error-advice">💡 操作建议：<span id="errorSuggestion"></span></p>
+        <p id="errorRun" class="history-run" hidden></p>
+        <div class="error-card-actions"><button id="copyError" type="button">复制排错信息</button><button id="toggleErrorDetails" type="button" aria-expanded="false">展开技术详情</button><span id="errorCopyStatus" class="copy-toast" role="status"></span></div>
+        <pre id="errorRaw" hidden></pre>
+      </section>
       <details class="card context-card" data-context="cameras" open><summary><span>只读相机预览</span><span class="chev">▶</span></summary>
         <div class="card-body"><button id="dualPreview" class="btn-primary">双摄实时画面（顶视+腕部）</button><button id="monitor" class="btn-ghost">只读查状态</button><div id="dualFeedback" class="tab-meta">不控制机械臂，不录制腕部视频</div></div>
       </details>
@@ -896,7 +919,7 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
             <table>
               <thead>
                 <tr>
-                  <th>时间 / 编号</th>
+                  <th>时间 / run_id</th>
                   <th>动作</th>
                   <th>结果</th>
                   <th>闭合 (mm)</th>
@@ -937,7 +960,8 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
 <section class="confirmbox replaybox" id="replayBox" role="dialog" aria-modal="true" aria-labelledby="replayTitle" hidden>
   <div class="replay-head"><h2 id="replayTitle">录像回放</h2><button id="closeReplay" type="button">关闭</button></div>
   <div id="replaySummary" class="replay-summary"></div>
-  <video id="replayVideo" class="replay-video" controls preload="metadata"></video>
+  <div id="replaySwitch" class="replay-switch" hidden><button type="button" data-view="both">双画面并排</button><button type="button" data-view="top">仅顶视</button><button type="button" data-view="wrist">仅腕部</button></div>
+  <div class="replay-views"><div id="replayTopView" class="replay-view"><span>顶视</span><video id="replayVideo" class="replay-video" controls preload="metadata"></video></div><div id="replayWristView" class="replay-view" hidden><span>腕部</span><video id="replayWristVideo" class="replay-video" preload="metadata"></video></div></div>
   <div class="replay-speeds"><span>播放速度</span><button data-rate="0.25">0.25x</button><button data-rate="0.5">0.5x</button><button data-rate="1">1x</button><button data-rate="2">2x</button></div>
   <div class="replay-organize"><button id="replayPrev">⬅️ 上一条</button><button id="replayNext">下一条 ➡️</button><button id="replayStar">☆ 保留</button><input id="replayCategory" list="categoryOptions" placeholder="分类或输入新分类"><input id="replayTags" placeholder="标签，逗号分隔"><textarea id="replayNote" placeholder="备注"></textarea><button id="replaySave">保存整理</button><button id="replayTrash">🗑️ 移入回收站并看下一条</button><button id="replayRestore" hidden>恢复</button><button id="replayPurge" hidden>彻底删除</button></div>
   <div id="replayMessage" class="replay-note">历史录像；工作区投影及逐帧标记未提供。</div>
@@ -950,6 +974,25 @@ let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', last
 let replayRequest = 0;
 let catalogRuns=[], visibleRuns=[], selectedRuns=new Set(), currentRun=null, catalogScope='active';
 let catalogRequest=0;
+let sessionRuns=[], historyKey='', seenHistory=new Set(), traceById=new Map(), activeError=null;
+
+async function refreshSessionRuns() {
+  try {
+    const response=await fetch('/api/runs?scope=active',{cache:'no-store'});
+    if (!response.ok) return;
+    sessionRuns=(await response.json()).runs || [];
+    if (status.history) {
+      renderHistory(status);
+      if (activeError?.meta.history_id && !activeError.meta.run_id) {
+        const row=status.history.find(r=>r.id===activeError.meta.history_id);
+        if (row && historyRun(row).id) {
+          activeError.meta.run_id=historyRun(row).id;
+          $('errorRun').textContent=`run_id：${activeError.meta.run_id}`; $('errorRun').hidden=false;
+        }
+      }
+    }
+  } catch (_) { /* Session history still works when the catalog is unavailable. */ }
+}
 
 async function refreshRuns() {
   try {
@@ -999,7 +1042,7 @@ function renderRuns() {
       const hue=[...run.category].reduce((n,c)=>(n*31+c.codePointAt(0))%360,0); badge.style.background=`hsl(${hue} 80% 92%)`; badge.style.color=`hsl(${hue} 60% 28%)`; details.appendChild(badge);
       const description=document.createElement('div'); description.textContent=[run.tags.join(' · '),run.note].filter(Boolean).join(' / '); details.appendChild(description); tr.appendChild(details);
       const cell=document.createElement('td');
-      if (run.has_video) { const button=document.createElement('button'); button.textContent='播放视频'; button.onclick=()=>openReplay(run); cell.appendChild(button); }
+      if (run.has_video) { const button=document.createElement('button'); button.textContent=run.has_wrist_video?'播放双视角':'播放视频'; button.onclick=()=>openReplay(run); cell.appendChild(button); }
       const action=document.createElement('button'); action.textContent=catalogScope==='trash'?'恢复':'移入回收站';
       action.onclick=()=>mutateRuns(catalogScope==='trash'?'restore':'trash',[run.run_id]); cell.appendChild(action);
       tr.appendChild(cell); tbody.appendChild(tr);
@@ -1032,12 +1075,38 @@ $('batchExport').onclick=async()=>{
   } catch(e) { showError(e); }
 };
 function closeReplay() {
-  replayRequest++; const video=$('replayVideo'); video.pause(); video.removeAttribute('src'); video.load();
+  replayRequest++; for(const id of ['replayVideo','replayWristVideo']) { const video=$(id); video.pause(); video.removeAttribute('src'); video.load(); }
   $('replayBox').hidden=true; $('replayBackdrop').hidden=true; currentRun=null;
 }
+let replayView='both', replaySyncing=false, replayOffset=0;
+function selectReplayView(view) {
+  replayView=view; $('replayTopView').hidden=view==='wrist'; $('replayWristView').hidden=view==='top' || !currentRun?.has_wrist_video;
+  $('replayVideo').controls=view!=='wrist'; $('replayWristVideo').controls=view==='wrist';
+}
+function syncReplay(source, target) {
+  if (replaySyncing || !currentRun?.has_wrist_video || !target.src) return;
+  replaySyncing=true;
+  const delta=source.id==='replayVideo' ? replayOffset : -replayOffset;
+  const wanted=Math.max(0,Math.min(Number.isFinite(target.duration)?target.duration:Infinity,source.currentTime+delta));
+  if (Math.abs(target.currentTime-wanted)>.08) target.currentTime=wanted;
+  target.playbackRate=source.playbackRate;
+  if (source.paused || source.currentTime+delta<0 || (Number.isFinite(target.duration) && wanted>=target.duration)) target.pause();
+  else if (target.paused) target.play().catch(()=>{});
+  replaySyncing=false;
+}
+for (const [source,target] of [[$('replayVideo'),$('replayWristVideo')],[$('replayWristVideo'),$('replayVideo')]]) {
+  for(const event of ['play','pause','seeking','seeked','timeupdate','ratechange']) source.addEventListener(event,()=>{
+    if ((replayView==='wrist') !== (source.id==='replayWristVideo')) return;
+    syncReplay(source,target);
+  });
+}
+document.querySelectorAll('[data-view]').forEach(button=>button.onclick=()=>selectReplayView(button.dataset.view));
 async function openReplay(run) {
   currentRun=run;
-  const request=++replayRequest; const video=$('replayVideo'); video.pause(); video.removeAttribute('src'); video.load();
+  const request=++replayRequest; const video=$('replayVideo'), wrist=$('replayWristVideo');
+  for(const item of [video,wrist]) { item.pause(); item.removeAttribute('src'); item.load(); }
+  replayOffset=Number.isFinite(run.top_video_first_mono_s) && Number.isFinite(run.wrist_video_first_mono_s) ? run.top_video_first_mono_s-run.wrist_video_first_mono_s : 0;
+  $('replaySwitch').hidden=!run.has_wrist_video; selectReplayView(run.has_wrist_video?'both':'top');
   $('replayTitle').textContent=run.run_id;
   const mm=v=>Number.isFinite(v) ? (v*1000).toFixed(2)+' mm' : '—';
   $('replaySummary').textContent=`${run.action} · ${run.status} · 闭合 ${mm(run.closed_gripper_width_m)} · 最终 ${mm(run.final_gripper_width_m)} · 最大跟踪误差 ${Number.isFinite(run.max_tracking_error_rad) ? run.max_tracking_error_rad.toFixed(4)+' rad' : '—'}`;
@@ -1055,13 +1124,19 @@ async function openReplay(run) {
     if (!response.ok) { const body=await response.json(); throw Error(body.error || '录像加载失败'); }
     if (request!==replayRequest) return;
     video.src=url; video.playbackRate=1; video.load();
+    if (run.has_wrist_video) {
+      const wristUrl=url+'&view=wrist'; const wristResponse=await fetch(wristUrl,{headers:{Range:'bytes=0-0'},cache:'no-store'});
+      if (!wristResponse.ok) throw Error('腕部录像加载失败');
+      if (request!==replayRequest) return;
+      wrist.src=wristUrl; wrist.playbackRate=1; wrist.load();
+    }
     $('replayMessage').textContent='历史录像；工作区投影及逐帧标记未提供。';
   } catch(e) { if(request===replayRequest) $('replayMessage').textContent=e.message; }
 }
 $('refreshRuns').onclick=refreshRuns;
 $('closeReplay').onclick=closeReplay;
 $('replayBackdrop').onclick=closeReplay;
-document.querySelectorAll('[data-rate]').forEach(button=>button.onclick=()=>{ $('replayVideo').playbackRate=Number(button.dataset.rate); });
+document.querySelectorAll('[data-rate]').forEach(button=>button.onclick=()=>{ for(const id of ['replayVideo','replayWristVideo']) $(id).playbackRate=Number(button.dataset.rate); });
 $('replayPrev').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>0) openReplay(visibleRuns[i-1]); };
 $('replayNext').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>=0 && i+1<visibleRuns.length) openReplay(visibleRuns[i+1]); };
 $('replaySave').onclick=async()=>{ try { const id=currentRun.run_id; await post('runs/'+encodeURIComponent(id)+'/meta?scope='+catalogScope,{category:$('replayCategory').value.trim(),tags:$('replayTags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean),note:$('replayNote').value}); await refreshRuns(); currentRun=catalogRuns.find(r=>r.run_id===id) || currentRun; $('replayMessage').textContent='整理信息已保存'; } catch(e){ $('replayMessage').textContent=e.message; } };
@@ -1074,6 +1149,7 @@ $('replayTrash').onclick=()=>replayRemove('trash');
 $('replayRestore').onclick=()=>replayRemove('restore');
 $('replayPurge').onclick=()=>replayRemove('purge');
 refreshRuns();
+refreshSessionRuns();
 
 // Move the existing catalog into a full-size workspace; its player and handlers stay intact.
 $('libraryStage').appendChild($('runsPane'));
@@ -1200,7 +1276,56 @@ async function post(path, body = {}) {
   if (!r.ok) throw Error(data.error || r.status);
   return data;
 }
-function showError(e) { $('error').textContent = e ? (e.message || String(e)) : ''; }
+function formatFriendlyError(rawError, rawTraceback, meta={}) {
+  const message=String(rawError || '').trim();
+  const raw=[message,String(rawTraceback || '').trim()].filter(Boolean).join('\n\n');
+  const text=raw.toLowerCase();
+  let title='任务执行异常', detail=message.split('\n')[0].slice(0,300) || '未提供错误摘要', suggestion='请展开技术详情或复制排错信息。';
+  if (/estop latched|软急停/.test(text)) {
+    title='软急停已锁存'; detail='软急停处于锁存状态，任务无法继续。'; suggestion='确认现场安全后点击右上角「解除软急停」';
+  } else if (text.includes('fresh stationary joint feedback required')) {
+    const delta=raw.match(/max_joint_delta\s*[=:]\s*([-+\d.eE]+)/i);
+    title='机械臂未完全静止或反馈未刷新'; detail=delta ? `最大关节变化：${delta[1]} rad。` : '未获得满足要求的静止关节反馈。'; suggestion='等待机械臂停稳 1~2 秒后重试';
+  } else if (/physical joint limit violated|joint margin/.test(text)) {
+    const joint=raw.match(/joint\s*[=:]?\s*(\d+)/i), angle=raw.match(/q_rad\s*[=:]\s*([-+\d.eE]+)/i);
+    title='关节接近或超出配置限位'; detail=[joint ? `关节 ${joint[1]}` : '关节位置异常',angle ? `角度 ${angle[1]} rad` : ''].filter(Boolean).join('，')+'。'; suggestion='先点动或复位离开限位边缘后重试';
+  } else if (text.includes('track-only below hover height')) {
+    title='悬停追踪高度过低触发保护'; detail='当前机械臂高度低于悬停追踪要求。'; suggestion='点击「一键归位」后重新启动';
+  } else if (text.includes('dynamic grasp tracking timed out')) {
+    title='追踪超时（未在时限内满足下抓条件）'; detail='任务在时限内未满足下抓条件。'; suggestion='确认目标进入绿色环带或适当延长任务时长';
+  } else if (/trajectory fk outside workspace|outside workspace/.test(text)) {
+    title='目标或轨迹超出工作区范围'; detail='规划目标或轨迹触及工作区限制。'; suggestion='将目标移回黑垫绿色环带内';
+  } else if (/can control required|ethernet handoff/.test(text)) {
+    title='机械臂未处于可接管模式'; detail='当前控制模式不满足接管要求。'; suggestion='在 NERO 网页端切换为 NORMAL + WEB 模式';
+  } else if (/d436 not found|d405 not found|camera/.test(text)) {
+    title='相机连接或取流异常'; detail='相机连接或画面采集失败。'; suggestion='检查 USB 3.2 接线并确认没有其他程序占用相机';
+  }
+  return {title,detail,suggestion,raw};
+}
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) { try { await navigator.clipboard.writeText(text); return; } catch (_) {} }
+  const input=document.createElement('textarea'); input.value=text; input.setAttribute('readonly','');
+  input.style.cssText='position:fixed;left:-9999px;top:0'; document.body.appendChild(input); input.select();
+  try { if (!document.execCommand('copy')) throw Error('复制失败'); } finally { input.remove(); }
+}
+function showError(e, traceback='', meta={}) {
+  if (!e) { $('error').hidden=true; activeError=null; return; }
+  const friendly=formatFriendlyError(e.message || String(e),traceback,meta);
+  activeError={...friendly,meta};
+  $('errorTitle').textContent=friendly.title; $('errorDetail').textContent=friendly.detail;
+  $('errorSuggestion').textContent=friendly.suggestion; $('errorRaw').textContent=friendly.raw || '没有可用的技术详情';
+  $('errorRun').textContent=meta.run_id ? `run_id：${meta.run_id}` : ''; $('errorRun').hidden=!meta.run_id;
+  $('errorRaw').hidden=true; $('toggleErrorDetails').setAttribute('aria-expanded','false');
+  $('toggleErrorDetails').textContent='展开技术详情'; $('errorCopyStatus').textContent=''; $('error').hidden=false;
+}
+$('errorClose').onclick=()=>showError('');
+$('toggleErrorDetails').onclick=()=>{ const open=$('errorRaw').hidden; $('errorRaw').hidden=!open; $('toggleErrorDetails').setAttribute('aria-expanded',String(open)); $('toggleErrorDetails').textContent=open?'收起技术详情':'展开技术详情'; };
+$('copyError').onclick=async()=>{
+  if (!activeError) return;
+  const {title,detail,suggestion,raw,meta}=activeError;
+  const text=`时间：${meta.time || new Date().toLocaleString()}\n动作：${meta.action || '未知'}\nrun_id：${meta.run_id || '不可用'}\n中文摘要：${title} · ${detail}\n操作建议：${suggestion}\n原始错误与堆栈：\n${raw || '不可用'}`;
+  try { await copyText(text); $('errorCopyStatus').textContent='已复制'; } catch (_) { $('errorCopyStatus').textContent='复制失败，请手动选择技术详情'; }
+};
 
 // Mouse-only confirmation modal
 let modalResolve = null;
@@ -1238,7 +1363,6 @@ $('modalBackdrop').onclick = () => finishConfirm(false);
 
 async function start(action, extra = {}) {
   try {
-    showError('');
     let body = { ...extra };
     if (['hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'].includes(action)) {
       const summary = ['track-only', 'dynamic-grasp'].includes(action)
@@ -1252,8 +1376,9 @@ async function start(action, extra = {}) {
     if (['track-preview', 'track-only', 'dynamic-grasp'].includes(action)) setView('dynamic');
     if (action === 'preview') setView('static');
     await post(action, body);
+    showError('');
   } catch (e) {
-    showError(e);
+    showError(e,'',{action,time:new Date().toLocaleString()});
   }
 }
 
@@ -1356,6 +1481,65 @@ function renderRobotKv(m) {
   `;
 }
 
+function historyRun(row) {
+  const path=String(row.artifact_dir || '').replace(/[\\/]+$/,'');
+  const id=path ? path.split(/[\\/]/).pop() : '';
+  const run=id ? sessionRuns.find(r=>r.run_id===id) : sessionRuns.find(r=>r.run_id==='dyn_'+row.id);
+  return {id:id || run?.run_id || '',run};
+}
+function historyTrace(row, logs) {
+  const marker=`[${row.id}]`, start=String(logs || '').indexOf(marker);
+  if (start<0) return traceById.get(row.id) || '';
+  const tail=logs.slice(start+marker.length);
+  const next=tail.search(/\[\d{8}_\d{6}_[a-f0-9]{8}\] [^\n]*开始/);
+  const segment=next<0 ? tail : tail.slice(0,next);
+  const index=segment.indexOf('Traceback (most recent call last):');
+  if (index>=0) traceById.set(row.id,segment.slice(index).trim());
+  return traceById.get(row.id) || '';
+}
+function showHistoryError(row, logs) {
+  const {id}=historyRun(row);
+  showError(row.error || '任务执行异常',historyTrace(row,logs),{time:row.time,action:row.action,run_id:id,history_id:row.id});
+}
+function renderHistory(s) {
+  const key=JSON.stringify([s.history,sessionRuns.map(r=>[r.run_id,r.has_video])]);
+  if (key===historyKey) return;
+  historyKey=key;
+  const tbody=$('history'); tbody.replaceChildren();
+  for (const row of s.history.slice().reverse()) {
+    const tr=document.createElement('tr'), {id,run}=historyRun(row);
+    const first=document.createElement('td'), time=document.createElement('div'); time.textContent=row.time; first.appendChild(time);
+    if (id) {
+      const number=document.createElement('div'); number.className='history-run'; number.textContent=id; first.appendChild(number);
+      const actions=document.createElement('div'); actions.className='history-actions';
+      const copy=document.createElement('button'), toast=document.createElement('span');
+      copy.type='button'; copy.textContent='复制编号'; toast.className='copy-toast'; toast.setAttribute('role','status');
+      copy.onclick=async()=>{ try { await copyText(id); toast.textContent='已复制'; setTimeout(()=>{ toast.textContent=''; },2000); } catch (_) { toast.textContent='复制失败'; } };
+      actions.append(copy,toast);
+      if (run?.has_video) {
+        const replay=document.createElement('button'); replay.type='button'; replay.textContent='回放';
+        replay.onclick=async()=>{ if (catalogScope!=='active') { $('runsView').value='all'; await refreshRuns(); } await openReplay(run); };
+        actions.appendChild(replay);
+      }
+      first.appendChild(actions);
+    } else { const missing=document.createElement('div'); missing.textContent='编号不可用'; first.appendChild(missing); }
+    tr.appendChild(first);
+    const action=document.createElement('td'); action.textContent=row.action; tr.appendChild(action);
+    const result=document.createElement('td'); result.className=row.result==='completed'?'st-ok':row.result==='stopped'?'st-stop':'st-err';
+    if (row.result==='error' || row.error) {
+      const friendly=formatFriendlyError(row.error,historyTrace(row,s.logs),row);
+      const button=document.createElement('button'); button.type='button'; button.className='history-error'; button.textContent=friendly.title;
+      button.title=[friendly.detail,friendly.suggestion].join(' '); button.onclick=()=>showHistoryError(row,status.logs); result.appendChild(button);
+    } else result.textContent=row.result;
+    tr.appendChild(result);
+    for (const value of [row.closed_width_mm != null ? Number(row.closed_width_mm).toFixed(2) : '—',
+      row.max_tracking_error_rad != null ? Number(row.max_tracking_error_rad).toFixed(4) : '—',
+      row.top_wrist_diff_mm?.count ? `${Number(row.top_wrist_diff_mm.median).toFixed(1)} / ${Number(row.top_wrist_diff_mm.p90).toFixed(1)}` : '—', row.artifact_dir || '—']) {
+      const td=document.createElement('td'); td.textContent=value; tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
 function render(s) {
   if (!fusionInitialized) { $('wristFusion').checked = !!s.wrist_calibration_reviewed; fusionInitialized = true; }
   $('wristFusion').disabled = !!s.task || !s.wrist_calibration_reviewed;
@@ -1371,8 +1555,9 @@ function render(s) {
   $('headYaw').textContent=Number.isFinite(ds.yaw_err_deg) ? `${ds.yaw_err_deg.toFixed(1)}°` : '--';
   $('reset').hidden=!s.estop_latched;
   $('staticSummary').textContent=s.preview ? (s.preview.executable ? '预检通过，可执行规划' : `预检未通过：${(s.preview.planning_error || []).join('；')}`) : '等待预检';
-  if (lastTask && !s.task) refreshRuns();
+  if (lastTask && !s.task) { refreshRuns(); refreshSessionRuns(); }
   if (s.task && s.task !== lastTask) {
+    showError('');
     if (['track-preview', 'track-only', 'dynamic-grasp', 'dual-camera-preview'].includes(s.task)) setView('dynamic');
     else if (s.task === 'preview') setView('static');
   }
@@ -1426,28 +1611,13 @@ function render(s) {
     if ($('logAuto').checked || atBottom) log.scrollTop = log.scrollHeight;
   }
 
-  const tbody = $('history');
-  tbody.replaceChildren();
-  for (const row of s.history.slice().reverse()) {
-    const tr = document.createElement('tr');
-    const resText = row.result + (row.error ? ' · ' + row.error : '');
-    const resCls = row.result === 'completed' ? 'st-ok' : row.result === 'stopped' ? 'st-stop' : 'st-err';
-    const cells = [
-      row.time + ' / ' + row.id.slice(-8),
-      row.action,
-      resText,
-      row.closed_width_mm != null ? Number(row.closed_width_mm).toFixed(2) : '—',
-      row.max_tracking_error_rad != null ? Number(row.max_tracking_error_rad).toFixed(4) : '—',
-      row.top_wrist_diff_mm?.count ? `${Number(row.top_wrist_diff_mm.median).toFixed(1)} / ${Number(row.top_wrist_diff_mm.p90).toFixed(1)}` : '—',
-      row.artifact_dir || '—'
-    ];
-    cells.forEach((v, idx) => {
-      const td = document.createElement('td');
-      td.textContent = v;
-      if (idx === 2) td.className = resCls;
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
+  renderHistory(s);
+  for (const row of s.history) {
+    if (row.result==='error' || row.error) {
+      historyTrace(row,s.logs);
+      if (!seenHistory.has(row.id)) showHistoryError(row,s.logs);
+    }
+    seenHistory.add(row.id);
   }
   const grasps = s.history.filter(x => x.action === 'grasp' || x.action === 'dynamic-grasp');
   $('counts').textContent = grasps.length
