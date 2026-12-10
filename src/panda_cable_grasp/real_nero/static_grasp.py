@@ -495,11 +495,29 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
             if not np.isfinite(fk_z) or not np.isfinite(tcp_z) or fk_z < .10 or tcp_z < .10:
                 raise SafetyError(f'lift clearance not reached: fk_z={fk_z:.6g}, tcp_z={tcp_z:.6g}')
 
+        def refreshed_segment(plan, index, state):
+            goal = plan[index][0]
+            vertical = len(plan) > 1 and index == 0
+            try:
+                samples = _ready_trajectory(cfg, kinematics, state.q_rad, goal=goal, vertical=vertical)
+            except SafetyError as exc:
+                if not vertical or str(exc) not in (
+                    'ready lift path is not vertical and ascending',
+                    'ready trajectory descends from low start',
+                ):
+                    raise
+                plan = _ready_plan(cfg, kinematics, state.q_rad)
+                index = 0
+                goal = plan[index][0]
+                samples = _ready_trajectory(cfg, kinematics, state.q_rad, goal=goal,
+                                            vertical=len(plan) > 1)
+            return plan, index, goal, samples
+
         # Near the mat, lift before opening; otherwise release before the lift.
         if open_gripper and kinematics.fk(current.q_rad)[0][2] < .03:
             first_plan=(initial_plan if max(abs(a-b) for a,b in zip(current.q_rad,initial.q_rad)) < .005
                         else _ready_plan(cfg,kinematics,current.q_rad))
-            first_goal,first_samples=first_plan[0]
+            first_plan,_,first_goal,first_samples=refreshed_segment(first_plan,0,current)
             current,err=execute(first_goal,first_samples,current)
             max_error=max(max_error,err)
             verify_lift_clearance(current)
@@ -524,12 +542,13 @@ def go_ready(cfg, *, open_gripper=False, claim_idle_ethernet=False, confirm_fn=N
             if max(abs(a-b) for a,b in zip(current.q_rad,release_reference)) > .04+1e-9:
                 raise SafetyError('pose drift after setup or gripper operation')
         plan=[] if np.allclose(current.q_rad,cfg.ready_pose_q_rad,atol=1e-9,rtol=0.) else (initial_plan if max(abs(a-b) for a,b in zip(current.q_rad,initial.q_rad)) < .005 else _ready_plan(cfg,kinematics,current.q_rad))
-        for index,(goal,samples) in enumerate(plan):
-            if index:
-                samples=_ready_trajectory(cfg,kinematics,current.q_rad)
+        index=0
+        while index < len(plan):
+            plan,index,goal,samples=refreshed_segment(plan,index,current)
             current,err=execute(goal,samples,current)
             max_error=max(max_error,err)
             if index==0 and len(plan)>1: verify_lift_clearance(current)
+            index+=1
         final = read_initial(backend)
         result.update(status='completed', max_tracking_error_rad=max_error,
                       final_tcp_xyz_m=final.tcp_pose_m_rad[:3], tx_frames=backend.tx_frames)

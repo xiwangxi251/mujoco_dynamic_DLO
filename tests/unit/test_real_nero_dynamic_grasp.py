@@ -620,7 +620,89 @@ def test_recover_tracks_only_after_safe_height():
     assert lost['target_xyz'][:2]==pytest.approx(planner.locked_xy)
 
 
-@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','ik_margin_drift','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry','soft_stop','estop','release_jitter','release_excess','brake_low','brake_recover','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback'])
+def test_track_waits_for_height_and_detection():
+    from panda_cable_grasp.real_nero.dynamic_grasp import DynamicGraspPlanner
+    planner=DynamicGraspPlanner(load_config())
+    obs={'detected':True,'in_annulus':True,'pred_xy':[-.31,.22],'grasp_yaw':0.,'vel_xy':[0.,0.]}
+    high=planner.step(obs,[-.31,.22,.24],0.,0.)
+    assert high['phase']=='TRACK' and not high['window_ready'] and high['target_xyz'][2]==pytest.approx(.09)
+    missing=planner.step({'detected':False},[-.31,.22,.24],0.,.02)
+    assert missing['phase']=='TRACK' and missing['target_xyz']==pytest.approx([-.31,.22,.24])
+    low=planner.step(obs,[-.31,.22,.13],0.,.04)
+    assert low['phase']=='DESCEND' and low['window_ready']
+
+
+@pytest.mark.parametrize('outside_xy',[False,True])
+def test_ready_start_tracks_with_real_bounded_solver(monkeypatch,tmp_path,outside_xy):
+    import threading
+    from scipy.spatial.transform import Rotation
+    from panda_cable_grasp.real_nero import dynamic_grasp as dg, static_grasp as sg
+    from panda_cable_grasp.real_nero.ik import NeroKinematics
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    if outside_xy:
+        hi=list(cfg.workspace_max_m); hi[0]=-.24
+        cfg=dataclasses.replace(cfg,workspace_max_m=hi,tcp_max=hi)
+    kin=NeroKinematics(cfg); start=np.asarray(cfg.ready_pose_q_rad,dtype=float)
+    start_xyz,start_rot=kin.fk(start)
+    assert start_xyz[2]==pytest.approx(.245,abs=.001)
+    if outside_xy: assert start_xyz[0]>cfg.workspace_max_m[0]
+    yaw=float(np.arctan2(start_rot[1,2],start_rot[0,2]))
+    clock=SimpleNamespace(now=10.)
+    monkeypatch.setattr(dg,'time',SimpleNamespace(monotonic=lambda:clock.now,perf_counter=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),time_ns=lambda:int(clock.now*1e9),
+        sleep=lambda dt:setattr(clock,'now',clock.now+max(0.,dt))))
+    monkeypatch.setattr(sg,'time',dg.time)
+    monkeypatch.setattr(kin,'solve',lambda *a,**k:pytest.fail('global IK must not run'))
+    calls=[]; bounded=dg.solve_bounded_full6
+    def counted(*args,**kwargs): calls.append(1); return bounded(*args,**kwargs)
+    monkeypatch.setattr(dg,'solve_bounded_full6',counted)
+    class Backend:
+        def __init__(self,cfg,read_only):
+            self.cfg=cfg; self.read_only=read_only; self.q=start.copy(); self.width=cfg.open_width_m
+            self.tx_frames=0; self._prepared=False
+        def connect(self): pass
+        def close(self): pass
+        def set_governor(self,gov): self.gov=gov
+        def state(self):
+            xyz,rot=kin.fk(self.q)
+            return dataclasses.replace(MockNeroBackend().state(),q_rad=self.q.tolist(),
+                tcp_pose_m_rad=[*xyz,*Rotation.from_matrix(rot).as_euler('xyz')],gripper_width_m=self.width,
+                arm_status='NORMAL',ctrl_mode='CAN_CTRL',motion_status=0)
+        def _checked_state(self,**kwargs): return self.state()
+        def prepare_streaming(self,q,**kwargs):
+            state=kwargs['before_seed_motion'](); self._prepared=True; return state
+        def set_gripper(self,width,force): self.width=.02 if width==0 else width
+        def send_move_js_trajectory_point(self,q,**kwargs):
+            self.q=np.asarray(q); self.tx_frames+=1; self.gov.check(self.state(),kind='trajectory',read_only=False)
+            return self.state()
+        def try_measured_hold(self): pass
+    class Tracker:
+        frame_count=1; error=None
+        def __init__(self,cfg,camera,lead_time_s,frame_callback,video_path):
+            self.video_path=video_path; self.phase=''; self.control_status={}
+        def start(self): self.video_path.write_bytes(b'mock video'); self.started=clock.now
+        def stop(self): pass
+        def snapshot(self):
+            return {'timestamp_s':clock.now,'detected':clock.now-self.started>=.50,'in_annulus':True,'pred_xy':[-.31,.22],
+                    'raw_target_xyz':[-.31,.22,.006],'vel_xy':[0.,0.],'grasp_yaw':yaw}
+    out=tmp_path/'run'
+    result=dg.run_dynamic_grasp(cfg,out,duration_s=20.,confirm_fn=lambda _:True,
+        stop_event=threading.Event(),backend_factory=Backend,kinematics_factory=lambda _:kin,
+        tracker_factory=Tracker,camera_factory=lambda _:object())
+    rows=[json.loads(line) for line in (out/'trajectory.jsonl').read_text().splitlines()]
+    assert calls and result['status']=='completed' and rows[0]['phase']=='TRACK'
+    missing=[r for r in rows if not r['detected'] and r['phase']=='TRACK']
+    assert missing and all(np.allclose(r['cmd_q_rad'],start) for r in missing)
+    assert {'TRACK','DESCEND','CLOSE','LIFT'} <= {r['phase'] for r in rows}
+    assert np.linalg.norm(np.asarray(rows[-1]['meas_tcp'][:2])-[-.31,.22]) < np.linalg.norm(start_xyz[:2]-[-.31,.22])
+    assert min(r['meas_tcp'][2] for r in rows)>=cfg.table_min_z_m
+    q=np.asarray([start]+[r['cmd_q_rad'] for r in rows]); v=np.diff(q,axis=0)/.02
+    assert np.max(np.abs(v))<=dg.DynamicGraspConfig().max_vel_rad_s+1e-7
+    assert np.max(np.abs(np.diff(v,axis=0)))/.02<=dg.DynamicGraspConfig().max_accel_rad_s2+1e-6
+
+
+@pytest.mark.parametrize('scenario', ['complete','sticky_a2','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry','soft_stop','estop','release_jitter','release_excess','brake_low','brake_recover','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback','reuse_solution','already_open','target_moved'])
 def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     import cv2
     import threading
@@ -643,20 +725,11 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         lower=np.full(7,-2.); upper=np.full(7,2.)
         def __init__(self,cfg): self.cfg=cfg
         def fk(self,q): return np.array(q[:3]),rot
-        def solve(self,q,target,yaw):
-            if scenario in ('approach_edge','approach_edge_fallback'):
-                events.append(('ik_target',list(target)))
-                if scenario=='approach_edge_fallback' and not np.allclose(target[:2],[-.31,.22]):
-                    raise ValueError('edge IK unreachable')
-            goal=np.array(q,dtype=float); goal[:3]=target
-            if scenario=='ik_margin_drift' and backends and not backends[-1].read_only and backends[-1].connected:
-                backends[-1].q[3]=2.001
-            return {'q_rad':goal.tolist()}
+        def solve(self,*args): pytest.fail('global IK must not run')
     class Backend:
         def __init__(self,cfg,read_only):
             self.cfg=cfg; self.read_only=read_only; self.tx_frames=0; self._prepared=False; self.connected=False
-            self.q=[-.31,.22,.1,0.,0.,0.,0.]; self.width=.07; self.counter=0
-            if scenario=='ik_margin_drift': self.q[3]=1.999
+            self.q=[-.31,.22,.1,0.,0.,0.,0.]; self.width=cfg.open_width_m if scenario=='already_open' else .01; self.counter=0
             backends.append(self)
             if scenario=='brake_near_limit': self.q[3]=1.78
         def connect(self): self.connected=True; events.append(('connect',self.read_only))
@@ -670,6 +743,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def prepare_streaming(self,q,**kw):
             assert kw['allow_sticky_motion_status'] is True
             checked=kw['before_seed_motion']()
+            events.append(('prepared',clock.now))
             self._prepared=True; return checked
         def set_gripper(self,width,force):
             self.close_count=getattr(self,'close_count',0)+(width==0)
@@ -678,12 +752,13 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             if width != 0 and scenario in ('release_jitter','release_excess'):
                 self.q[0] += .02 if scenario=='release_jitter' else .03
         def send_move_js_trajectory_point(self,q,**kwargs):
+            if self.counter==0: events.append(('first_send',clock.now))
             dyn=dg.DynamicGraspConfig()
             assert kwargs['max_vel'] == pytest.approx(dyn.max_vel_rad_s*1.25)
             assert kwargs['max_accel'] == pytest.approx(dyn.max_accel_rad_s2*1.35)
             self.q=list(q); self.counter+=1; self.tx_frames+=1
             if scenario=='brake_xy_edge': self.gov.workspace(self.state().tcp_pose_m_rad)
-            if scenario in ('soft_stop','release_jitter','sticky_a2','approach_edge','approach_edge_fallback') and self.counter==10: stop.set()
+            if scenario in ('soft_stop','release_jitter','sticky_a2','approach_edge','approach_edge_fallback','reuse_solution','already_open','target_moved') and self.counter==10: stop.set()
             if scenario=='brake_low' and self.q[2]<=.0641: stop.set()
             if scenario=='brake_recover' and 'recovering_low' in events and self.q[2]>.058: stop.set()
             if scenario=='brake_near_limit' and self.counter==30: stop.set()
@@ -706,6 +781,10 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         def snapshot(self):
             if scenario=='lift_camera_failure' and self.phase=='LIFT': pytest.fail('lift must not read camera')
             target_x = -.30 if scenario=='soft_stop' else -.31
+            if scenario=='reuse_solution' and backends and backends[-1].connected and not backends[-1].read_only:
+                target_x=-.29
+            if scenario in ('target_moved','ik_margin_drift') and backends and backends[-1].connected and not backends[-1].read_only:
+                target_x=-.27
             if scenario in ('approach_edge','approach_edge_fallback'): target_x=cfg.workspace_min_m[0]-.03
             if scenario=='follow_close': target_x=-.31+.01*(clock.now-10.)
             if scenario=='late_trigger' and self.phase=='TRACK' and self.tracking_start is None: self.tracking_start=clock.now
@@ -742,7 +821,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
                 return q+v*dt,True
             if q[2]<.055 and 'recovering_low' not in events: events.append('recovering_low')
         if scenario=='brake_near_limit':
-            v=np.array(previous_velocity); v[3]=min(v[3]+max_accel*dt,.4)
+            v=np.array(previous_velocity); v[3]=min(v[3]+max_accel*dt,.4,dg._stopping_speed(2.-q[3],max_accel,dt))
             return q+v*dt,True
         # Braking-aware mock controller to exercise the execution and logs.
         desired=np.zeros(7); desired[:3]=np.sign(delta)*np.minimum(max_vel,np.sqrt(2*max_accel*np.abs(delta)))
@@ -773,15 +852,26 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
     kwargs=dict(track_only=scenario not in ('complete','sticky_a3','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry'),duration_s=15. if scenario=='late_trigger' else 20.,stop_event=stop,confirm_fn=lambda _:True,
         backend_factory=Backend,tracker_factory=Tracker,kinematics_factory=Kin,camera_factory=lambda _:object())
     if scenario=='follow_close': kwargs['dyn_cfg']=DynamicGraspConfig(hover_z_m=.065)
-    if scenario in ('estop','release_excess','ik_margin_drift'):
-        message='estop' if scenario=='estop' else 'approach start after IK: joint margin: joint=4' if scenario=='ik_margin_drift' else 'arm moved'
+    if scenario in ('estop','release_excess'):
+        message='estop' if scenario=='estop' else 'arm moved'
         with pytest.raises(SafetyError,match=message): dg.run_dynamic_grasp(cfg,out,**kwargs)
         assert (tmp_path/'estop').exists() and 'hold' in events
     else:
         result=dg.run_dynamic_grasp(cfg,out,**kwargs)
-        assert result['status']==('stopped' if scenario in ('soft_stop','release_jitter','sticky_a2','brake_low','brake_recover','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback') else 'completed')
+        assert result['status']==('stopped' if scenario in ('soft_stop','release_jitter','sticky_a2','brake_low','brake_recover','brake_near_limit','brake_xy_edge','approach_edge','approach_edge_fallback','reuse_solution','already_open','target_moved') else 'completed')
         assert not (tmp_path/'estop').exists()
+    if scenario in ('reuse_solution','already_open','target_moved'):
+        assert not any(isinstance(e,tuple) and e[0]=='ik' for e in events)
+        start=next(e[1] for e in events if isinstance(e,tuple) and e[0]=='prepared')
+        sent=next(e[1] for e in events if isinstance(e,tuple) and e[0]=='first_send')
+        if scenario=='already_open':
+            assert ('gripper',cfg.open_width_m) not in events
+            assert sent-start < .15
+        else:
+            assert ('gripper',cfg.open_width_m) in events and sent-start >= .55
     rows=[json.loads(line) for line in (out/'trajectory.jsonl').read_text().splitlines()]
+    assert not any(r['phase']=='APPROACH_HOVER' for r in rows)
+    if rows: assert rows[0]['phase']=='TRACK'
     fields={'t_wall_ns','phase','detected','raw_target_xyz','pred_target_xyz','target_changed','cable_vel_xy',
             'grasp_yaw','window_ready','cmd_q_rad','meas_q_rad','meas_tcp','gripper_width_m',
             't_mono_ns','target_xyz','target_source','target_yaw','pre_close','previous_phase',
@@ -806,7 +896,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
             assert metrics['raw_xy_err_m']==pytest.approx(np.linalg.norm(tcp[:2]-raw[:2]))
             assert metrics['dist_3d_m']==pytest.approx(np.linalg.norm(tcp-raw))
     if scenario in ('complete','late_trigger','lift_jitter','lift_camera_failure','empty_then_success','lift_slip_retry','follow_close','descent_brake_close','descent_brake_half','descent_brake_retry'):
-        assert {'APPROACH_HOVER','DESCEND','CLOSE','LIFT'} <= {r['phase'] for r in rows}
+        assert {'TRACK','DESCEND','CLOSE','LIFT'} <= {r['phase'] for r in rows}
         assert any(r['phase']=='TRACK' or r['previous_phase']=='TRACK' for r in rows)
         assert ('gripper',0.) in events
         if scenario=='descent_brake_close':
@@ -866,15 +956,10 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
         velocities=np.diff(np.asarray([r['cmd_q_rad'] for r in rows]),axis=0)/.02
         assert np.max(np.abs(np.diff(velocities,axis=0)))/.02<=dg.DynamicGraspConfig().max_accel_rad_s2+1e-7
     if scenario in ('approach_edge','approach_edge_fallback'):
-        expected=dg._project_xy_to_workspace(cfg,[cfg.workspace_min_m[0]-.03,.22])
-        targets=[e[1] for e in events if isinstance(e,tuple) and e[0]=='ik_target']
-        assert targets[0][:2]==pytest.approx(expected)
-        if scenario=='approach_edge_fallback': assert any(np.allclose(t[:2],[-.31,.22]) for t in targets)
         assert not any(r['phase']=='DESCEND' for r in rows)
         assert all(r['pred_target_xyz'][0]==pytest.approx(cfg.workspace_min_m[0]-.03) for r in rows if r['detected'])
-        approach_rows=[r for r in rows if r['phase']=='APPROACH_HOVER' and not r['braking']]
-        desired=expected if scenario=='approach_edge' else [-.31,.22]
-        assert approach_rows and all(r['target_xyz'][:2]==pytest.approx(desired) and r['target_source']=='planner' for r in approach_rows)
+        assert rows[0]['phase']=='TRACK' and all(r['target_source']=='planner' for r in rows if not r['braking'])
+
 
 
 def test_real_kinematics_moving_target_converges(tmp_path):
@@ -962,14 +1047,63 @@ def test_real_full6_short_yaw_and_wrist_margin(tmp_path):
     assert np.median(times)<3.
 
 
-def test_real_approach_selects_greatest_joint_margin():
+def test_approach_tries_two_symmetric_yaws_and_selects_lower_cost():
+    from panda_cable_grasp.real_nero.dynamic_grasp import _best_approach_candidate
+    calls=[]
+    class Kin:
+        lower=np.full(7,-1.); upper=np.full(7,1.)
+        def solve(self,seed,hover,yaw):
+            calls.append(yaw)
+            return {'q_rad':np.full(7,.8 if len(calls)==1 else .2)}
+    solution,yaw=_best_approach_candidate(Kin(),np.zeros(7),np.zeros(3),.4)
+    assert calls==pytest.approx([.4,.4+np.pi])
+    assert yaw==pytest.approx(.4+np.pi)
+    assert solution['q_rad']==pytest.approx(np.full(7,.2))
+
+
+def test_approach_prefers_nearby_ready_pose_to_high_margin_wrist_flip():
+    from panda_cable_grasp.real_nero.dynamic_grasp import _best_approach_candidate
+    seed=np.asarray(load_config().ready_pose_q_rad,dtype=float)
+    near=seed.copy(); near[0]+=.01
+    flipped=seed.copy(); flipped[0]+=.04; flipped[4]-=2.
+    class Kin:
+        lower=seed-3.; upper=seed+3.
+        lower[0]=seed[0]-.10
+        def solve(self,q,hover,yaw):
+            return {'q_rad':near if yaw==0. else flipped}
+    kin=Kin()
+    assert np.min(np.minimum(flipped-kin.lower,kin.upper-flipped)) == pytest.approx(.14)
+    assert np.min(np.minimum(near-kin.lower,kin.upper-near)) == pytest.approx(.11)
+    solution,yaw=_best_approach_candidate(kin,seed,[-.3,.2,.09],0.)
+    assert abs(flipped[4]-seed[4])>np.deg2rad(100.)
+    assert np.array_equal(solution['q_rad'],near) and yaw==0.
+
+
+def test_solve_returns_on_first_seed_within_accepted_tolerance():
+    import time
+    from panda_cable_grasp.real_nero.ik import NeroKinematics
+    kin=NeroKinematics()
+    yaw=2.8
+    q=np.asarray(kin.solve(kin.cfg.ready_pose_q_rad,[-.30,.20,.10],yaw)['q_rad'])
+    point,_=kin.fk(q)
+    target=point+np.array([.003,0.,0.])
+    trace=[]
+    start=time.perf_counter()
+    result=kin.solve(q,target,yaw,trace_fn=trace.append)
+    elapsed=time.perf_counter()-start
+    assert len(trace)==1 and trace[0]['seed_index']==0
+    assert result['q_rad']==pytest.approx(q) and result['position_error_m']==pytest.approx(.003)
+    assert result['orientation_error_deg']<=5. and elapsed<1.
+
+
+def test_real_approach_has_safe_joint_margin():
     import math
     from panda_cable_grasp.real_nero.ik import NeroKinematics
     from panda_cable_grasp.real_nero.dynamic_grasp import _best_approach_candidate
     kin=NeroKinematics(); hover=np.array([-.3,.2,.09])
     solution,yaw=_best_approach_candidate(kin,kin.cfg.ready_pose_q_rad,hover,0.)
     q=np.asarray(solution['q_rad']); margin=np.minimum(q-kin.lower,kin.upper-q)
-    assert yaw==pytest.approx(-math.pi) and min(margin)>.1
+    assert any(yaw==pytest.approx(x) for x in (0.,math.pi)) and min(margin)>=0.
 
 
 def test_full6_failure_decelerates_without_discarding_safe_motion(monkeypatch):
@@ -1010,7 +1144,7 @@ def test_dynamic_rejects_moving_or_stale_preview(monkeypatch,tmp_path,track_only
     assert calls==[('connect',True),('close',True)] and not (tmp_path/'stop').exists()
 
 
-def test_pre_motion_approach_failure_does_not_latch(monkeypatch,tmp_path):
+def test_camera_start_failure_does_not_latch(monkeypatch,tmp_path):
     from panda_cable_grasp.real_nero import dynamic_grasp as dg
     from panda_cable_grasp.real_nero.robot import MockNeroBackend
     from panda_cable_grasp.real_nero.safety import SafetyError
@@ -1029,12 +1163,12 @@ def test_pre_motion_approach_failure_does_not_latch(monkeypatch,tmp_path):
         def set_governor(self,gov): pass
         def try_measured_hold(self): events.append('hold')
     class Tracker:
-        frame_count=1;error=None
+        frame_count=0;error='camera failure'
         def __init__(self,*args,**kwargs): pass
         def start(self): pass
         def stop(self): events.append('tracker_stop')
         def snapshot(self): return {'timestamp_s':time.perf_counter(),'detected':False}
-    with pytest.raises(SafetyError,match='initial approach IK failed'):
+    with pytest.raises(RuntimeError,match='camera tracker failed'):
         dg.run_dynamic_grasp(cfg,tmp_path/'run',confirm_fn=lambda _:True,backend_factory=Backend,
             tracker_factory=Tracker,kinematics_factory=Kin,camera_factory=lambda _:object())
     assert ('connect',True) in events and ('connect',False) not in events
@@ -1226,6 +1360,27 @@ def test_incremental_near_target_uses_linear_speed_envelope(monkeypatch,distance
     assert 0 < actual[0] <= 6.*distance
     assert actual[1]/actual[0]==pytest.approx(.5,rel=.001)
     assert np.max(np.abs(actual-velocity))/.02<=6.+1e-7
+
+
+@pytest.mark.parametrize('max_vel,expected',[(.5,.30),(2.,.72),(2.5,.90)])
+def test_incremental_linear_velocity_cap_scales_with_joint_speed(monkeypatch,max_vel,expected):
+    import mujoco
+    from panda_cable_grasp.real_nero import dynamic_grasp as dg
+    cfg=dataclasses.replace(load_config(),workspace_min_m=[-1.,-1.,.001],workspace_max_m=[1.,1.,.45],
+                            tcp_min=[-1.,-1.,.001],tcp_max=[1.,1.,.45])
+    x=np.array([0.,0.,1.]); z=np.array([1.,0.,0.]); rot=np.column_stack((x,np.cross(z,x),z))
+    class Kin:
+        lower=np.full(7,-2.); upper=np.full(7,2.); model=SimpleNamespace(nv=7); data=object(); body=0; dofs=list(range(7))
+        def __init__(self): self.cfg=cfg
+        def fk(self,q): return np.array([q[0],q[1],.1+q[2]]),rot
+    monkeypatch.setattr(mujoco,'mj_jac',lambda model,data,jp,jr,point,body:jp.__setitem__((slice(None),slice(0,3)),np.eye(3)))
+    requested=[]
+    def capture(jac,linear,angular,q,*args):
+        requested.append(linear/np.array([1.5,1.5,2.5]))
+        return None,q.copy(),None
+    monkeypatch.setattr(dg,'solve_bounded_full6',capture)
+    dg.solve_incremental(Kin(),np.zeros(7),[.5,0.,.1],0.,max_vel=max_vel,max_accel=6.)
+    assert np.linalg.norm(requested[0])==pytest.approx(expected)
 
 
 def test_incremental_stationary_approach_converges_without_command_overshoot(monkeypatch):

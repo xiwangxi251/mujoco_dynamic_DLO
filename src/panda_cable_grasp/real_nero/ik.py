@@ -100,6 +100,10 @@ class NeroKinematics:
                         np.all(p >= self.cfg.workspace_min_m) and np.all(p <= self.cfg.workspace_max_m) and
                         p[2] >= self.cfg.table_min_z_m)
                 if safe and pos_norm <= .005 and rot_norm <= np.deg2rad(5.):
+                    if seed_index == 0:
+                        return {'q_rad': q.tolist(), 'position_error_m': pos_norm,
+                                'orientation_error_deg': float(np.rad2deg(rot_norm)),
+                                'tcp_xyz_m': p.tolist()}
                     score = pos_norm + .3 * rot_norm
                     if score < fallback_score:
                         fallback_score = score

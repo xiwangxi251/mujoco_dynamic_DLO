@@ -168,7 +168,9 @@ def test_go_ready_segment_postcheck_uses_same_tolerance(monkeypatch,tmp_path,err
     start=list(cfg.ready_pose_q_rad); start[0]+=.08
     state=dataclasses.replace(MockNeroBackend().state(),q_rad=start,motion_status=0)
     class Kin:
-        def __init__(self,cfg): pass
+        def __init__(self,cfg):
+            self.lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+            self.upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
         def fk(self,q): return np.array([-.3,.2,.2]),np.eye(3)
     class Backend:
         def __init__(self,cfg,read_only): self.q=start.copy(); self._prepared=False; self._trajectory_motion_started=False; self.tx_frames=0
@@ -191,3 +193,51 @@ def test_go_ready_segment_postcheck_uses_same_tolerance(monkeypatch,tmp_path,err
     else:
         with pytest.raises(SafetyError,match='ready segment did not reach target'):
             sg.go_ready(cfg,confirm_fn=lambda _:True)
+
+
+def test_go_ready_reinterpolates_after_small_release_drift(monkeypatch,tmp_path):
+    from panda_cable_grasp.real_nero import static_grasp as sg
+    from panda_cable_grasp.real_nero.robot import MockNeroBackend
+    cfg=dataclasses.replace(load_config(),estop_file=str(tmp_path/'stop'))
+    start=list(cfg.ready_pose_q_rad); start[0]+=.08
+    drifted=start.copy(); drifted[0]-=.002
+    state=dataclasses.replace(MockNeroBackend().state(),q_rad=start,motion_status=0)
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(sg,'time',SimpleNamespace(monotonic=lambda:clock.now,
+        perf_counter_ns=lambda:int(clock.now*1e9),sleep=lambda dt:setattr(clock,'now',clock.now+dt)))
+    class Kin:
+        def __init__(self,cfg):
+            self.lower=np.asarray(cfg.joint_min_rad)+cfg.joint_margin_rad
+            self.upper=np.asarray(cfg.joint_max_rad)-cfg.joint_margin_rad
+        def fk(self,q): return np.array([-.3,.2,.2]),np.eye(3)
+    class Backend:
+        def __init__(self,cfg,read_only):
+            self.q=start.copy(); self._prepared=False; self._trajectory_motion_started=False; self.tx_frames=0
+        def connect(self): pass
+        def close(self): pass
+        def set_governor(self,gov): self._governor=gov
+        def _checked_state(self,**kwargs): return dataclasses.replace(state,q_rad=self.q.copy())
+        def prepare_streaming(self,q,**kwargs): self._prepared=True; return self._checked_state()
+        def set_gripper(self,*args): self.q=drifted.copy()
+    monkeypatch.setattr('panda_cable_grasp.real_nero.ik.NeroKinematics',Kin)
+    monkeypatch.setattr(sg,'RealNeroBackend',Backend)
+    monkeypatch.setattr(sg,'read_initial',lambda backend:backend._checked_state())
+    monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
+    original_plan=sg._ready_plan
+    calls=[]
+    def plan(cfg,kin,q):
+        calls.append(list(q))
+        return original_plan(cfg,kin,q)
+    monkeypatch.setattr(sg,'_ready_plan',plan)
+    def stream(backend,latch,start_q,goal_q,**kwargs):
+        samples=kwargs['samples']
+        assert np.array_equal(samples[0],drifted)
+        previous=start_q
+        for target in samples:
+            backend._governor.trajectory_target(target,previous)
+            previous=target
+        backend.q=list(goal_q)
+        return 0.
+    monkeypatch.setattr(sg,'_stream_segment',stream)
+    assert sg.go_ready(cfg,open_gripper=True,confirm_fn=lambda _:True)['status']=='completed'
+    assert len(calls)==1

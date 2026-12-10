@@ -8,8 +8,8 @@ from panda_cable_grasp.real_nero.ik import NeroKinematics, KinematicsError, plan
 def test_topdown_ik(target):
     k = NeroKinematics()
     result = k.solve(k.cfg.ready_pose_q_rad, target, 2.8)
-    assert result['position_error_m'] < .002
-    assert result['orientation_error_deg'] < 2
+    assert result['position_error_m'] <= .005
+    assert result['orientation_error_deg'] <= 5
     assert np.all(np.asarray(result['q_rad']) >= k.lower)
     assert np.all(np.asarray(result['q_rad']) <= k.upper)
 
@@ -693,7 +693,8 @@ def test_go_ready_without_gripper_uses_latest_stationary_seed(monkeypatch,tmp_pa
     monkeypatch.setattr(sg,'RealNeroBackend',Backend)
     monkeypatch.setattr(sg,'read_initial',lambda backend:current if backend._prepared else initial)
     monkeypatch.setattr(sg,'_stationary_pair',lambda reader:reader())
-    monkeypatch.setattr(sg,'_ready_trajectory',lambda cfg,kin,start:np.asarray([start,cfg.ready_pose_q_rad]))
+    monkeypatch.setattr(sg,'_ready_trajectory',lambda cfg,kin,start,*,goal=None,vertical=False:
+                        np.asarray([start,cfg.ready_pose_q_rad if goal is None else goal]))
     def stream(backend,latch,start,goal,**kwargs):
         sent.append(list(start)); backend.goal=list(goal); return 0.
     monkeypatch.setattr(sg,'_stream_segment',stream)
