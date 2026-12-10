@@ -61,7 +61,7 @@ class _AsyncVideoWriter:
 
 
 class DynamicCableTracker:
-    def __init__(self, cfg, *, camera=None, lead_time_s=.05, detector=detect_cable,
+    def __init__(self, cfg, *, camera=None, lead_time_s=.14, detector=detect_cable,
                  frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35,
                  wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None, wrist_video_path=None):
         if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
@@ -178,7 +178,7 @@ class DynamicCableTracker:
             self._yaw = yaw
             offset = self._vel*self.lead_time_s
             norm = np.linalg.norm(offset)
-            if norm > .10: offset *= .10/norm
+            if norm > .06: offset *= .06/norm
             pred = self._filt+offset
             lo, hi = np.asarray(self.cfg.workspace_min_m), np.asarray(self.cfg.workspace_max_m)
             radius = np.linalg.norm(self._filt)

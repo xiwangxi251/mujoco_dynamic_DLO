@@ -57,7 +57,7 @@ class DynamicGraspConfig:
     speed_percent: int | None = None
     max_vel_rad_s: float = .80
     max_accel_rad_s2: float | None = None
-    tracking_tol_rad: float = .25
+    tracking_tol_rad: float | None = None
     hover_z_m: float = .09
     lift_z_m: float = .15
     # Retained for configuration compatibility; mid_immediate uses fixed gates.
@@ -65,7 +65,7 @@ class DynamicGraspConfig:
     yaw_tol_rad: float = .26
     max_grasp_speed_m_s: float = .25
     stable_ticks: int = 3
-    lead_time_s: float = .05
+    lead_time_s: float = .14
     timeout_s: float = 25.
     use_wrist_fusion: bool = False
 
@@ -78,9 +78,11 @@ class DynamicGraspConfig:
             object.__setattr__(self,'speed_percent',min(100,max(35,int(round(v/2.2*100)))))
         if self.max_accel_rad_s2 is None:
             object.__setattr__(self,'max_accel_rad_s2',min(6.,max(1.5,v*3.)))
+        if self.tracking_tol_rad is None:
+            object.__setattr__(self,'tracking_tol_rad',round(min(.55,max(.25,.18*v+.08)),4))
         if type(self.speed_percent) is not int or not 10 <= self.speed_percent <= 100:
             raise ValueError('speed_percent outside 10..100')
-        limits = {'max_vel_rad_s': 2.50, 'max_accel_rad_s2': 6.00, 'tracking_tol_rad': .45,
+        limits = {'max_vel_rad_s': 2.50, 'max_accel_rad_s2': 6.00, 'tracking_tol_rad': .60,
                   'hover_z_m': .45, 'lift_z_m': .45, 'xy_tol_m': .1, 'yaw_tol_rad': math.pi,
                   'max_grasp_speed_m_s': .3, 'timeout_s': 120.}
         for key, upper in limits.items():
@@ -129,7 +131,7 @@ class DynamicGraspPlanner:
         if self.phase_started is None: self.phase_started=float(now)
         if stop:
             self.phase = 'STOPPED'
-            return {'phase':self.phase,'previous_phase':previous_phase,'target_xyz':pos.tolist(),'target_yaw':actual_yaw,'gripper':None,'window_ready':False,'pre_close':self.pre_close}
+            return {'phase':self.phase,'previous_phase':previous_phase,'target_xyz':pos.tolist(),'target_yaw':actual_yaw,'target_vel_xy':[0.,0.],'raw_xy_err_m':None,'gripper':None,'window_ready':False,'pre_close':self.pre_close}
         cfg = self.cfg
         detected = bool(observation.get('detected'))
         extrapolated = bool(observation.get('occlusion_extrapolated'))
@@ -150,6 +152,7 @@ class DynamicGraspPlanner:
         measured=np.asarray(pred if measured is None else measured,dtype=float)
         if detected and (measured.shape!=(2,) or not np.isfinite(measured).all()): raise ValueError('invalid observed target')
         measured_in_workspace=bool(np.all(measured>=lo) and np.all(measured<=hi) and .28<=np.linalg.norm(measured)<=.56)
+        raw_xy_err=float(np.linalg.norm(pos[:2]-measured))
         extrapolation_safe = not extrapolated or (detected and raw_in_workspace)
         vel=np.asarray(observation.get('vel_xy',[0.,0.]) if detected and not locked else [0.,0.],dtype=float)
         if vel.shape!=(2,) or not np.isfinite(vel).all(): raise ValueError('invalid target velocity')
@@ -160,10 +163,10 @@ class DynamicGraspPlanner:
         target=pos.copy(); gripper=None; window=False; target_yaw=actual_yaw
         if self.phase == 'TRACK':
             if detected:
-                target[:2]=_project_xy_to_workspace(self.site_cfg,pos[:2]+.85*(projected-pos[:2])+vel*dt)
+                target[:2]=_project_xy_to_workspace(self.site_cfg,projected+vel*dt)
                 target[2]=cfg.hover_z_m
             if detected and projected_err < .08: target_yaw=yaw
-            window=bool(detected and not extrapolated and bool(observation.get('in_annulus')) and raw_in_workspace and xy_err<=.035 and yaw_err<=.40 and pos[2]<=cfg.hover_z_m+.04)
+            window=bool(detected and not extrapolated and bool(observation.get('in_annulus')) and raw_in_workspace and measured_in_workspace and min(xy_err,raw_xy_err)<=.035 and yaw_err<=.40 and pos[2]<=cfg.hover_z_m+.04)
             if window and not self.track_only and allow_descent:
                 self.phase='DESCEND'; self.phase_started=float(now)
         elif self.phase == 'DESCEND':
@@ -228,8 +231,14 @@ class DynamicGraspPlanner:
                 else: self.phase='FAILED'
         elif self.phase not in ('DONE','FAILED'): raise ValueError('invalid planner phase')
         if self.phase in ('CLOSE','LIFT','RECOVER') and self.locked_yaw is not None: target_yaw=self.locked_yaw
-        return {'phase':self.phase,'previous_phase':previous_phase,'target_xyz':target.tolist(),'target_yaw':target_yaw,'gripper':gripper,
-                'window_ready':window,'xy_err_m':xy_err,'yaw_err_rad':yaw_err,'pre_close':self.pre_close,'retries':self.retries,'slip_count':self.slip_count,
+        feedforward=np.zeros(2)
+        if (self.phase in ('TRACK','DESCEND','CLOSE') and detected and not extrapolated and
+                np.linalg.norm(projected-pred)<1e-4 and
+                np.linalg.norm(_project_xy_to_workspace(self.site_cfg,projected+vel*dt)-projected-vel*dt)<1e-4):
+            feedforward=vel*min(1.,.35/max(float(np.linalg.norm(vel)),1e-12))
+            if self.phase=='CLOSE': feedforward*=.90
+        return {'phase':self.phase,'previous_phase':previous_phase,'target_xyz':target.tolist(),'target_yaw':target_yaw,'target_vel_xy':feedforward.tolist(),'gripper':gripper,
+                'window_ready':window,'xy_err_m':xy_err,'raw_xy_err_m':raw_xy_err,'yaw_err_rad':yaw_err,'pre_close':self.pre_close,'retries':self.retries,'slip_count':self.slip_count,
                 'extrapolation_safe':extrapolation_safe}
 
 
@@ -322,14 +331,15 @@ def _valid_dynamic_target(cfg, target):
 
 
 def solve_incremental(kinematics, q_seed, target_xyz, grasp_yaw, *, previous_velocity=None,
-                      dt=.02, max_vel=.40, max_accel=1., max_iters=15, track_only=False, phase='TRACK'):
+                      dt=.02, max_vel=.40, max_accel=1., max_iters=15, track_only=False, phase='TRACK', target_vel_xy=None):
     """Bounded local-carrot DLS step; invalid or unsafe steps fail closed."""
     import mujoco
     q=np.asarray(q_seed,dtype=float); target=np.asarray(target_xyz,dtype=float)
     velocity=np.zeros(7) if previous_velocity is None else np.asarray(previous_velocity,dtype=float)
+    ff_xy=np.zeros(2) if target_vel_xy is None else np.asarray(target_vel_xy,dtype=float)
     if (q.shape!=(7,) or target.shape!=(3,) or velocity.shape!=(7,) or not np.isfinite(q).all() or
             not np.isfinite(target).all() or not np.isfinite(velocity).all() or not math.isfinite(grasp_yaw) or
-            not 0<dt<=.1 or not 0<max_vel<=2.50 or not 0<max_accel<=6.00 or
+            ff_xy.shape!=(2,) or not np.isfinite(ff_xy).all() or not 0<dt<=.1 or not 0<max_vel<=2.50 or not 0<max_accel<=6.00 or
             type(max_iters) is not int or not 1<=max_iters<=15 or type(track_only) is not bool):
         raise ValueError('invalid incremental IK inputs')
     cfg=kinematics.cfg
@@ -346,7 +356,8 @@ def solve_incremental(kinematics, q_seed, target_xyz, grasp_yaw, *, previous_vel
     if not np.isfinite(rot).all(): return q.copy(),False
     initial_dp=target-point
     local_dp=initial_dp.copy()
-    if phase!='DESCEND' and track_only and point[2]<.058 and target[2]>point[2]+1e-6:
+    pure_lift=phase!='DESCEND' and track_only and point[2]<.058 and target[2]>point[2]+1e-6
+    if pure_lift:
         local_dp[:2]=0.
     weights=np.array([2.,2.,1.]) if phase=='DESCEND' else np.array([1.5,1.5,2.5]) if phase=='TRACK' else np.array([1.5,1.5,1.5])
     protective=phase!='DESCEND' and (phase=='TRACK' or track_only) and (np.min(np.minimum(q-kinematics.lower,kinematics.upper-q))<.02 or point[2]<.070)
@@ -362,7 +373,9 @@ def solve_incremental(kinematics, q_seed, target_xyz, grasp_yaw, *, previous_vel
     yaw_gain=3.*min(1.,.06/max(float(np.linalg.norm(initial_dp[:2])),.06))
     angular=3.*tilt+np.array([0.,0.,yaw_gain*yaw_err])
     angular*=min(1.,1.2/max(float(np.linalg.norm(angular)),1e-12))
-    linear=6.*local_dp
+    linear=8.*local_dp
+    if not pure_lift:
+        linear[:2]+=ff_xy*min(1.,.35/max(float(np.linalg.norm(ff_xy)),1e-12))
     max_linear=min(.90,max(.30,.36*max_vel))
     linear*=min(1.,max_linear/max(float(np.linalg.norm(linear)),1e-12))
     # Intersect continuous and discrete stopping envelopes with acceleration,
@@ -443,7 +456,7 @@ def _best_approach_candidate(kin,seed,hover,yaw):
     return solution,chosen_yaw
 
 
-def track_preview(cfg, out_dir, duration_s=10., stop_event=None, frame_callback=None, *, lead_time_s=.05, tracker_factory=DynamicCableTracker,
+def track_preview(cfg, out_dir, duration_s=10., stop_event=None, frame_callback=None, *, lead_time_s=.14, tracker_factory=DynamicCableTracker,
                   use_wrist_fusion=False, wrist_frame_callback=None, backend_factory=RealNeroBackend, wrist_camera_factory=None, wrist_video_path=None):
     if not math.isfinite(duration_s) or not 0<duration_s<=120: raise ValueError('invalid duration')
     if type(use_wrist_fusion) is not bool: raise ValueError('invalid wrist fusion flag')
@@ -643,7 +656,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         state = backend.send_move_js_trajectory_point(q.tolist(), max_vel=dyn.max_vel_rad_s * 1.25,
             max_accel=dyn.max_accel_rad_s2 * 1.35, tracking_tol=dyn.tracking_tol_rad)
         feed_pose(state)
-        next_tick = time.monotonic() + .02
+        next_tick = now + .02
         error = max(abs(a-b) for a,b in zip(state.q_rad,q))
         result['max_tracking_error_rad'] = max(result['max_tracking_error_rad'],error)
         errors=result['phase_max_tracking_error_rad']; errors[label]=max(errors.get(label,0.),error)
@@ -660,6 +673,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
             'cable_vel_xy':obs.get('vel_xy'), 'grasp_yaw':obs.get('grasp_yaw'), 'window_ready':bool(window),
             'previous_phase':(decision or {}).get('previous_phase',label),
             'target_xyz':logged_target, 'target_source':'planner' if decision else 'fk_of_joint_command', 'target_yaw':(decision or {}).get('target_yaw'),
+            'target_vel_xy':(decision or {}).get('target_vel_xy'), 'raw_xy_err_m':(decision or {}).get('raw_xy_err_m'),
             'pre_close':bool((decision or {}).get('pre_close',False)), 'gripper_command':(decision or {}).get('gripper'),
             'retry_count':(decision or {}).get('retries',planner.retries if planner else 0),
             'slip_count':(decision or {}).get('slip_count',planner.slip_count if planner else 0), 'actual_grasped_point':None, 'braking':braking,
@@ -681,7 +695,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
         detected=bool(obs.get('detected'))
         trajectory.write(json.dumps({'t_wall_ns':time.time_ns(), 't_mono_ns':time.perf_counter_ns(), 'phase':command['phase'],
             'previous_phase':command['previous_phase'], 'target_xyz':command['target_xyz'], 'target_source':'planner',
-            'target_yaw':command['target_yaw'], 'pre_close':command['pre_close'],
+            'target_yaw':command['target_yaw'], 'target_vel_xy':command.get('target_vel_xy'), 'raw_xy_err_m':command.get('raw_xy_err_m'), 'pre_close':command['pre_close'],
             'retry_count':command['retries'], 'slip_count':command['slip_count'], 'gripper_command':command['gripper'], 'braking':False,
             'detected':detected, 'occlusion_extrapolated':bool(obs.get('occlusion_extrapolated',False)), 'raw_target_xyz':obs.get('raw_target_xyz') if detected else None, 'detection_source':obs.get('detection_source','none'), 'top_raw_xy':obs.get('top_raw_xy'), 'wrist_raw_xy':obs.get('wrist_raw_xy'),
             'top_wrist_diff_mm':obs.get('top_wrist_diff_mm'), 'pred_target_xyz':[*obs['pred_xy'],cfg.table_z_m+.006] if detected and obs.get('pred_xy') is not None else None,
@@ -843,7 +857,7 @@ def run_dynamic_grasp(cfg, out_dir, *, track_only=False, duration_s=20., dyn_cfg
                     else:
                         goal_yaw=command['target_yaw']
                         target,valid=solve_incremental(kin,q_cmd,command['target_xyz'],goal_yaw,
-                            previous_velocity=velocity,dt=.02,max_vel=dyn.max_vel_rad_s,max_accel=dyn.max_accel_rad_s2,track_only=track_only,phase=phase)
+                            previous_velocity=velocity,dt=.02,max_vel=dyn.max_vel_rad_s,max_accel=dyn.max_accel_rad_s2,track_only=track_only,phase=phase,target_vel_xy=command.get('target_vel_xy'))
                         if not valid:
                             brake(obs,phase); target=q_cmd.copy()
                             if phase == 'DESCEND' and command['extrapolation_safe'] and xyz[2] <= .022:

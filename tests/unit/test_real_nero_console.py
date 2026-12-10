@@ -504,7 +504,7 @@ def test_mouse_confirm_and_failed_preview_visible(console_server, monkeypatch):
     html=requests.get(base+'/',timeout=3).text
     assert 'confirmAccept' in html and 'safeCheck' in html and 'prompt(' not in html
     assert 'id="dynVelocity" type="range" min="0.15" max="2.50" step="0.05" value="0.80"' in html
-    assert 'id="dynLead" type="range" min="0.00" max="0.60" step="0.05" value="0.05"' in html
+    assert 'id="dynLead" type="range" min="0.00" max="0.60" step="0.01" value="0.14"' in html
     assert 'dynAccelValue' in html and 'dynSpeedValue' in html and '高速档：请远离工作区并备好实体急停' in html
     def failed(cfg, folder):
         folder.mkdir(parents=True)
