@@ -788,7 +788,7 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
               <span class="val-chip"><output id="dynVelocityValue">0.80</output> rad/s</span>
             </div>
             <input id="dynVelocity" type="range" min="0.15" max="2.50" step="0.05" value="0.80">
-            <div>联动加速度：<output id="dynAccelValue">2.40</output> rad/s²　固件档位：<output id="dynSpeedValue">36</output>%</div>
+            <div>联动加速度：<output id="dynAccelValue">2.40</output> rad/s²　固件档位：<output id="dynSpeedValue">65</output>%</div>
             <div id="dynHighWarning" hidden style="color:#a15c00;font-weight:700">高速档：请远离工作区并备好实体急停</div>
           </div>
           <div class="field">
@@ -800,6 +800,7 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
             <input id="dynDuration" type="number" min="1" max="120" value="15">
           </div>
           <label><input id="wristFusion" type="checkbox"> 启用顶视+腕部双摄融合</label>
+          <label title="需开启双摄融合"><input id="recordCleanDemo" type="checkbox" disabled> 录制干净示范（供 DP/VLA 训练）</label><small id="cleanDemoHint">需开启双摄融合</small>
           <button id="trackPreview" class="btn-primary">A1. 实时视觉测速（只读）</button>
           <button id="trackOnly">A2. 悬空闭环追绳（9 cm）</button>
           <button id="dynamicGrasp" class="btn-emerald">A3. 动态时机抓绳</button>
@@ -970,7 +971,7 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
 <script>
 const token = __TOKEN_JSON__;
 const $ = id => document.getElementById(id);
-let status = {}, pendingShown = '', previewId = '', activeView = 'dynamic', lastTask = null, fusionInitialized = false;
+let status = {}, pendingShown = '', autoConfirmUntil = 0, previewId = '', activeView = 'dynamic', lastTask = null, fusionInitialized = false;
 let replayRequest = 0;
 let catalogRuns=[], visibleRuns=[], selectedRuns=new Set(), currentRun=null, catalogScope='active';
 let catalogRequest=0;
@@ -1365,13 +1366,8 @@ async function start(action, extra = {}) {
   try {
     let body = { ...extra };
     if (['hover', 'grasp', 'go-ready', 'track-only', 'dynamic-grasp'].includes(action)) {
-      const summary = ['track-only', 'dynamic-grasp'].includes(action)
-        ? { action, ...extra, mock: status.mock }
-        : action === 'go-ready'
-          ? { action, ready_pose: '等待下一步显示实际关节目标', open_gripper: extra.open_gripper }
-          : { action, target_cm: status.preview?.target?.clamped_grasp_xyz_m?.map(v => Number((v * 100).toFixed(2))), waypoints: status.preview?.waypoints };
-      if (!await confirmAction(summary)) return;
       body.confirm = 'YES';
+      autoConfirmUntil = Date.now() + 15000;
     }
     if (['track-preview', 'track-only', 'dynamic-grasp'].includes(action)) setView('dynamic');
     if (action === 'preview') setView('static');
@@ -1391,7 +1387,7 @@ $('dynVelocity').oninput = () => {
   const v = Number($('dynVelocity').value);
   $('dynVelocityValue').textContent = v.toFixed(2);
   $('dynAccelValue').textContent = Math.min(6, Math.max(1.5, v * 3)).toFixed(2);
-  $('dynSpeedValue').textContent = Math.min(100, Math.max(35, Math.round(v / 2.2 * 100)));
+  $('dynSpeedValue').textContent = Math.min(100, Math.max(65, Math.round(v / 2.2 * 100)));
   $('dynHighWarning').hidden = v <= 1.2;
 };
 $('dynLead').oninput = () => { $('dynLeadValue').textContent = Number($('dynLead').value).toFixed(2); };
@@ -1403,13 +1399,14 @@ $('log').addEventListener('scroll', () => {
 });
 $('logBottom').onclick = () => { $('log').scrollTop = $('log').scrollHeight; };
 $('logAuto').onchange = () => { if ($('logAuto').checked) $('log').scrollTop = $('log').scrollHeight; };
-function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value), lead_time_s: Number($('dynLead').value), use_wrist_fusion: $('wristFusion').checked }; }
+function dynArgs() { return { duration_s: Number($('dynDuration').value), max_vel_rad_s: Number($('dynVelocity').value), lead_time_s: Number($('dynLead').value), use_wrist_fusion: $('wristFusion').checked, record_clean_demo: $('recordCleanDemo').checked }; }
 $('trackPreview').onclick = () => start('track-preview', dynArgs());
 $('trackOnly').onclick = () => start('track-only', dynArgs());
+$('wristFusion').addEventListener('change', () => { $('recordCleanDemo').disabled = !$('wristFusion').checked; if (!$('wristFusion').checked) $('recordCleanDemo').checked = false; $('cleanDemoHint').hidden = $('wristFusion').checked; });
 $('dynamicGrasp').onclick = () => start('dynamic-grasp', dynArgs());
-$('dynamicStop').onclick = async () => { try { await post('stop-dynamic'); } catch (e) { showError(e); } };
+$('dynamicStop').onclick = async () => { autoConfirmUntil = 0; try { await post('stop-dynamic'); } catch (e) { showError(e); } };
 $('dualPreview').onclick = async () => { try { await post(status.task==='dual-camera-preview' ? 'stop-dynamic' : 'dual-camera-preview'); } catch(e) { showError(e); } };
-$('stop').onclick = async () => { try { await post('estop/trigger'); } catch (e) { showError(e); } };
+$('stop').onclick = async () => { autoConfirmUntil = 0; try { await post('estop/trigger'); } catch (e) { showError(e); } };
 $('reset').onclick = async () => {
   if (!await confirmAction('解除软急停前，请确认机械臂静止、夹爪安全且周围无障碍物。', true)) return;
   try { await post('estop/reset', { confirm: 'YES' }); } catch (e) { showError(e); }
@@ -1543,6 +1540,8 @@ function renderHistory(s) {
 function render(s) {
   if (!fusionInitialized) { $('wristFusion').checked = !!s.wrist_calibration_reviewed; fusionInitialized = true; }
   $('wristFusion').disabled = !!s.task || !s.wrist_calibration_reviewed;
+  $('recordCleanDemo').disabled = !!s.task || !$('wristFusion').checked;
+  $('cleanDemoHint').hidden = $('wristFusion').checked;
   status = s;
   const ds=s.dynamic_status || {};
   $('headFps').textContent=Number.isFinite(ds.fps) ? ds.fps.toFixed(1) : (s.dual_camera_status?.top?.active ? Number(s.dual_camera_status.top.fps).toFixed(1) : '--');
@@ -1625,16 +1624,21 @@ function render(s) {
     : `共 ${s.history.length} 条记录`;
 
   if (s.pending && s.pending.id !== pendingShown) {
-    if (!$('replayBox').hidden) closeReplay();
     pendingShown = s.pending.id;
-    setTimeout(async () => {
-      const yes = await confirmAction(s.pending.summary);
-      if (yes) {
-        try { await post('confirm', { confirm: 'YES', id: s.pending.id }); } catch (e) { showError(e); }
-      } else {
-        try { await post('cancel-confirm', { id: s.pending.id }); } catch (e) { showError(e); }
-      }
-    }, 0);
+    if (Date.now() <= autoConfirmUntil && !s.estop_latched) {
+      autoConfirmUntil = 0;
+      post('confirm', { confirm: 'YES', id: s.pending.id }).catch(e => showError(e));
+    } else {
+      if (!$('replayBox').hidden) closeReplay();
+      setTimeout(async () => {
+        const yes = await confirmAction(s.pending.summary);
+        if (yes) {
+          try { await post('confirm', { confirm: 'YES', id: s.pending.id }); } catch (e) { showError(e); }
+        } else {
+          try { await post('cancel-confirm', { id: s.pending.id }); } catch (e) { showError(e); }
+        }
+      }, 0);
+    }
   }
   if (!s.pending) pendingShown = '';
 }

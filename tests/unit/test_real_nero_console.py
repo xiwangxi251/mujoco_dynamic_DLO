@@ -569,3 +569,36 @@ def test_preview_routes_lead_time_without_hardware(console_server,monkeypatch):
     assert post(console,base,'track-preview',{'lead_time_s':0.}).status_code==202
     wait_for(console,lambda s:s['task'] is None)
     assert calls[0]['lead_time_s']==0.
+
+
+def test_mock_clean_demo_request_and_artifacts(console_server,monkeypatch):
+    from panda_cable_grasp.real_nero import cameras,robot
+    console,base=console_server
+    def forbidden(*args,**kwargs): pytest.fail('mock must not construct hardware')
+    monkeypatch.setattr(cameras,'TopD436Camera',forbidden)
+    monkeypatch.setattr(cameras,'create_wrist_camera',forbidden)
+    monkeypatch.setattr(robot,'RealNeroBackend',forbidden)
+    assert post(console,base,'dynamic-grasp',{'confirm':'YES','record_clean_demo':True}).status_code == 400
+    assert post(console,base,'dynamic-grasp',{'confirm':'YES','duration_s':.35,'use_wrist_fusion':True,'record_clean_demo':True}).status_code == 202
+    state=wait_for(console,lambda s:s['pending'] is not None)
+    assert post(console,base,'confirm',{'confirm':'YES','id':state['pending']['id']}).status_code == 200
+    state=wait_for(console,lambda s:s['task'] is None)
+    folder=Path(state['history'][-1]['artifact_dir'])
+    result=json.loads((folder/'result.json').read_text())
+    for camera in ('top','wrist'):
+        assert (folder/f'raw_{camera}_rgb.mp4').is_file()
+        times=json.loads((folder/f'raw_{camera}_frame_mono_ns.json').read_text())
+        assert len(times)==result[f'raw_{camera}_video_frames'] > 0
+
+
+def test_clean_demo_real_action_forwards_flag_without_hardware(console_server,monkeypatch):
+    from panda_cable_grasp.real_nero import dynamic_grasp
+    console,_=console_server
+    seen={}
+    def fake(cfg,out,**kwargs):
+        seen.update(kwargs)
+        return {'status':'completed'}
+    monkeypatch.setattr(dynamic_grasp,'run_dynamic_grasp',fake)
+    console._real_action('dynamic-grasp',{'use_wrist_fusion':True,'record_clean_demo':True},'synthetic')
+    assert seen['record_clean_demo'] is True
+    assert seen['dyn_cfg'].use_wrist_fusion is True

@@ -325,6 +325,8 @@ class Console:
                 raise ValueError('open_gripper 必须为布尔值')
             if action in DYNAMIC:
                 if type(payload.get('use_wrist_fusion',False)) is not bool: raise ValueError('invalid wrist fusion flag')
+                if type(payload.get('record_clean_demo',False)) is not bool: raise ValueError('invalid clean recording flag')
+                if payload.get('record_clean_demo',False) and not payload.get('use_wrist_fusion',False): raise ValueError('clean recording requires wrist fusion')
                 if payload.get('use_wrist_fusion',False) and (not self.cfg.wrist_calibration_reviewed or self.cfg.T_flange_wrist is None): raise ValueError('reviewed wrist calibration required')
                 duration = payload.get('duration_s', 15.)
                 velocity = payload.get('max_vel_rad_s', .80)
@@ -559,7 +561,7 @@ class Console:
                 dyn_cfg=DynamicGraspConfig(max_vel_rad_s=payload.get('max_vel_rad_s',.80),lead_time_s=payload.get('lead_time_s',.14),
                     use_wrist_fusion=payload.get('use_wrist_fusion',False),
                     **{key:payload[key] for key in ('speed_percent','max_accel_rad_s2') if key in payload}),
-                claim_idle_ethernet=True, confirm_fn=self.operator_confirmation,
+                claim_idle_ethernet=True, confirm_fn=self.operator_confirmation, record_clean_demo=payload.get('record_clean_demo',False),
                 stop_event=self.stop_event, frame_callback=self.dynamic_frame, wrist_frame_callback=self.wrist_frame,
                 **({'wrist_video_path':folder/'wrist_rgb.mp4'} if payload.get('use_wrist_fusion',False) else {}))
         if action == 'preview':
@@ -645,6 +647,10 @@ class Console:
         wrist_writer=cv2.VideoWriter(str(folder/'wrist_rgb.mp4'),cv2.VideoWriter_fourcc(*'mp4v'),10.,(640,360)) if payload.get('use_wrist_fusion',False) else None
         if wrist_writer is not None and not wrist_writer.isOpened():
             writer.release(); raise RuntimeError('mock wrist video writer failed')
+        clean=payload.get('record_clean_demo',False)
+        raw_writers=[cv2.VideoWriter(str(folder/f'raw_{name}_rgb.mp4'),cv2.VideoWriter_fourcc(*'mp4v'),10.,(640,360)) for name in ('top','wrist')] if clean else []
+        if any(not w.isOpened() for w in raw_writers): raise RuntimeError('mock raw video writer failed')
+        raw_times=[]
         end=time.monotonic()+payload.get('duration_s',15.); start=time.monotonic(); n=0
         phases=['TRACK','DESCEND','CLOSE','LIFT'] if action=='dynamic-grasp' else ['TRACK']
         result={'status':'completed','mock':True,'artifact_dir':str(folder)}
@@ -664,11 +670,17 @@ class Console:
                           'cable_vel_xy':[v,0.], 'speed_m_s':abs(v), 'grasp_yaw':0.,
                           'tcp_xyz':tcp,'raw_xy_err_m':math.hypot(tcp[0]-raw[0],tcp[1]-raw[1]),
                           'dist_3d_m':math.dist(tcp,raw),'yaw_err_deg':0.,
-                          'window_ready':False,'cmd_q_rad':None,'meas_q_rad':None,'meas_tcp':None,
+                          'window_ready':False,'cmd_q_rad':list(self.cfg.ready_pose_q_rad),'meas_q_rad':list(self.cfg.ready_pose_q_rad),'meas_tcp':None,
+                          't_mono_ns':time.perf_counter_ns(), **{f'raw_{camera}_frame_idx':n if clean else None for camera in ('top','wrist')},
+                          **{f'raw_{camera}_frame_mono_ns':None for camera in ('top','wrist')},
                           'gripper_width_m':None,'t_wall_ns':time.time_ns(),'mock':True}
-                    f.write(json.dumps(snap)+'\n'); f.flush()
                     image=np.zeros((360,640,3),np.uint8); center=(int(320+(x+.31)*3000),180)
                     cv2.line(image,(center[0]-60,180),(center[0]+60,180),(0,220,0),12)
+                    if clean:
+                        stamp_ns=time.perf_counter_ns(); raw_times.append(stamp_ns)
+                        for raw_writer in raw_writers: raw_writer.write(image)
+                        snap.update(raw_top_frame_mono_ns=stamp_ns,raw_wrist_frame_mono_ns=stamp_ns,t_mono_ns=time.perf_counter_ns())
+                    f.write(json.dumps(snap)+'\n'); f.flush()
                     writer.write(image); ok,jpeg=cv2.imencode('.jpg',image)
                     if ok: self.dynamic_frame(jpeg.tobytes(),snap)
                     if self.wrist_fusion_active:
@@ -685,6 +697,12 @@ class Console:
         finally:
             writer.release()
             if wrist_writer is not None: wrist_writer.release()
+            for raw_writer in raw_writers: raw_writer.release()
+            if clean:
+                for camera in ('top','wrist'):
+                    (folder/f'raw_{camera}_frame_mono_ns.json').write_text(json.dumps(raw_times),encoding='utf-8')
+                    result[f'raw_{camera}_video_frames']=len(raw_times)
+                    result[f'raw_{camera}_video_actual_fps']=(len(raw_times)-1)*1e9/(raw_times[-1]-raw_times[0]) if len(raw_times)>1 else None
             (folder/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
 
 

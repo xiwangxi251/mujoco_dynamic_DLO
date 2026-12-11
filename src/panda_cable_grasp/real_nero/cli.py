@@ -166,7 +166,12 @@ def main():
     ready=sub.add_parser('go-ready'); ready.add_argument('--open-gripper',action='store_true'); ready.add_argument('--claim-idle-ethernet',action='store_true')
     track=sub.add_parser('track-preview'); track.add_argument('--out',required=True); track.add_argument('--duration',type=float,default=10.)
     dynamic=sub.add_parser('run-dynamic-grasp'); dynamic.add_argument('--out',required=True); dynamic.add_argument('--track-only',action='store_true'); dynamic.add_argument('--duration',type=float,default=20.)
-    args=parser.parse_args(); cfg=load_config()
+    export=sub.add_parser('export-dp-dataset'); export.add_argument('run_dirs',nargs='+'); export.add_argument('--out',required=True); export.add_argument('--target-hz',type=float,default=25.)
+    args=parser.parse_args()
+    if args.cmd=='export-dp-dataset':
+        from .demo_export import export_real_demos_to_dp
+        return print(json.dumps(export_real_demos_to_dp(args.run_dirs,args.out,target_hz=args.target_hz),ensure_ascii=False))
+    cfg=load_config()
     if getattr(args,'seconds',1)<=0: parser.error('seconds must be positive')
     if args.cmd=='preview-grasp':
         from .static_grasp import preview_grasp
