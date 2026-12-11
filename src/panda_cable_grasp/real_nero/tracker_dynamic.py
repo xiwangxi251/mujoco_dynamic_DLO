@@ -1,5 +1,6 @@
 """Threaded RGB-D tracking with bounded prediction, independently testable offline."""
 import math
+import json
 import inspect
 import threading
 import time
@@ -16,9 +17,10 @@ from .static_grasp import _project_base_point
 
 class _AsyncVideoWriter:
     """Bounded, ordered recording with backpressure and explicit failures."""
-    def __init__(self,path):
+    def __init__(self,path, *, timestamps_path=None):
         self.path=Path(path); self.queue=queue.Queue(maxsize=120); self.error=None
         self.count=0; self.first=None; self.last=None
+        self.timestamps_path=timestamps_path; self.timestamps=[]
         self.thread=threading.Thread(target=self._run,daemon=True); self.thread.start()
 
     def _run(self):
@@ -36,6 +38,7 @@ class _AsyncVideoWriter:
                 self.count+=1
                 if self.first is None: self.first=stamp
                 self.last=stamp
+                if self.timestamps_path is not None: self.timestamps.append(int(stamp))
         except Exception as exc: self.error=exc
         finally:
             if writer is not None: writer.release()
@@ -50,20 +53,28 @@ class _AsyncVideoWriter:
             except queue.Full: continue
 
     def write(self,frame,stamp): self._put((frame.copy(),float(stamp)))
+    def write_raw(self, frame, stamp):
+        if self.error: raise RuntimeError(f'video writer failed: {self.error}') from self.error
+        try: self.queue.put_nowait((frame.copy(), int(stamp)))
+        except queue.Full: pass  # Drop rather than stall the camera/control path.
+
     def close(self):
         self._put(None); self.thread.join(timeout=30.)
         if self.thread.is_alive(): raise RuntimeError('video writer did not finish')
         if self.error: raise RuntimeError(f'video writer failed: {self.error}') from self.error
+        if self.timestamps_path is not None:
+            Path(self.timestamps_path).write_text(json.dumps(self.timestamps), encoding='utf-8')
     def stats(self):
-        duration=self.last-self.first if self.count>1 else 0.
+        duration=(self.last-self.first)/(1e9 if self.timestamps_path is not None else 1.) if self.count>1 else 0.
         return {'frames':self.count,'duration_s':duration,'actual_fps':(self.count-1)/duration if duration>0 else None,
-                'first_mono_s':self.first}
+                'first_mono_s':self.first/1e9 if self.first is not None and self.timestamps_path is not None else self.first}
 
 
 class DynamicCableTracker:
     def __init__(self, cfg, *, camera=None, lead_time_s=.14, detector=detect_cable,
                  frame_callback=None, video_path=None, alpha=.65, velocity_alpha=.35,
-                 wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None, wrist_video_path=None):
+                 wrist_camera=None, use_wrist_fusion=False, wrist_frame_callback=None, wrist_video_path=None,
+                 raw_top_video_path=None, raw_wrist_video_path=None):
         if isinstance(lead_time_s,bool) or not isinstance(lead_time_s,(int,float)) or not math.isfinite(lead_time_s) or not 0 <= lead_time_s <= .60 or not 0 < alpha <= 1 or not 0 < velocity_alpha <= 1:
             raise ValueError('invalid filter parameters')
         self.cfg, self.camera, self.detector = cfg, camera or TopD436Camera(cfg), detector
@@ -71,6 +82,9 @@ class DynamicCableTracker:
         self.frame_callback, self.video_path = frame_callback, Path(video_path) if video_path else None
         self.wrist_video_path=Path(wrist_video_path) if wrist_video_path else None
         self._top_writer=None; self._wrist_writer=None
+        self.raw_top_video_path=Path(raw_top_video_path) if raw_top_video_path else None
+        self.raw_wrist_video_path=Path(raw_wrist_video_path) if raw_wrist_video_path else None
+        self._raw_top_writer=None; self._raw_wrist_writer=None
         self._lock = threading.Lock(); self._stop = threading.Event(); self._thread = None
         self._snapshot = {'detected': False, 'lost_frames': 0, 'target_changed': False,
                           'detection_source':'none', 'top_raw_xy':None, 'wrist_raw_xy':None, 'top_wrist_diff_mm':None}
@@ -194,7 +208,13 @@ class DynamicCableTracker:
             return dict(self._snapshot)
 
     def snapshot(self):
-        with self._lock: return dict(self._snapshot)
+        with self._lock: snap=dict(self._snapshot)
+        for name in ('top','wrist'):
+            writer=getattr(self, f'_raw_{name}_writer')
+            stamps=writer.timestamps if writer is not None else []
+            snap[f'raw_{name}_frame_idx']=len(stamps)-1 if stamps else None
+            snap[f'raw_{name}_frame_mono_ns']=stamps[-1] if stamps else None
+        return snap
 
     def latest_jpeg(self):
         with self._lock: return self._jpeg
@@ -261,6 +281,9 @@ class DynamicCableTracker:
             while not self._stop.is_set():
                 frame=self.wrist_camera.read()
                 if frame is not None:
+                    if self.raw_wrist_video_path:
+                        if self._raw_wrist_writer is None: self._raw_wrist_writer=_AsyncVideoWriter(self.raw_wrist_video_path, timestamps_path=self.raw_wrist_video_path.parent/'raw_wrist_frame_mono_ns.json')
+                        self._raw_wrist_writer.write_raw(frame.bgr, frame.host_mono_ns)
                     with self._lock:
                         self._wrist_frame=frame
                         overlay=self._wrist_overlay
@@ -272,6 +295,7 @@ class DynamicCableTracker:
         finally:
             try:
                 if self._wrist_writer is not None: self._wrist_writer.close()
+                if self._raw_wrist_writer is not None: self._raw_wrist_writer.close()
             except Exception as exc: self.wrist_error=f'{type(exc).__name__}: {exc}'
             self.wrist_camera.close()
 
@@ -350,6 +374,9 @@ class DynamicCableTracker:
                 frame=self.camera.read()
                 if frame is None:
                     self.update(None,time.perf_counter()); self._stop.wait(.005); continue
+                if self.raw_top_video_path:
+                    if self._raw_top_writer is None: self._raw_top_writer=_AsyncVideoWriter(self.raw_top_video_path, timestamps_path=self.raw_top_video_path.parent/'raw_top_frame_mono_ns.json')
+                    self._raw_top_writer.write_raw(frame.bgr, frame.host_mono_ns)
                 t=frame.host_mono_ns/1e9
                 hint=self._tracking_hint(t)
                 if self.detector is detect_cable:
@@ -418,6 +445,7 @@ class DynamicCableTracker:
         finally:
             try:
                 if self._top_writer is not None: self._top_writer.close()
+                if self._raw_top_writer is not None: self._raw_top_writer.close()
             except Exception as exc: self.error=f'{type(exc).__name__}: {exc}'
             self.camera.close()
 
@@ -435,5 +463,5 @@ class DynamicCableTracker:
     def video_stats(self):
         top=self._top_writer.stats() if self._top_writer else None
         wrist=self._wrist_writer.stats() if self._wrist_writer else None
-        return {f'{name}_video_{key}':value for name,stats in (('top',top),('wrist',wrist))
+        return {f'{name}_video_{key}':value for name,stats in (('top',top),('wrist',wrist),('raw_top',self._raw_top_writer.stats() if self._raw_top_writer else None),('raw_wrist',self._raw_wrist_writer.stats() if self._raw_wrist_writer else None))
                 if stats for key,value in stats.items()}

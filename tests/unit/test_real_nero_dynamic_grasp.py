@@ -127,7 +127,7 @@ def test_dynamic_config_hard_limits():
     assert cfg.lead_time_s==.14 and cfg.hover_z_m==.09
     assert DynamicGraspConfig(lead_time_s=0).lead_time_s==0
     assert DynamicGraspConfig(lead_time_s=.6).lead_time_s==.6
-    assert cfg.max_vel_rad_s==.80 and cfg.max_accel_rad_s2==pytest.approx(2.4) and cfg.effective_speed_percent==36
+    assert cfg.max_vel_rad_s==.80 and cfg.max_accel_rad_s2==pytest.approx(2.4) and cfg.effective_speed_percent==65
     assert DynamicGraspConfig(max_vel_rad_s=2.5).effective_speed_percent==100
     assert DynamicGraspConfig(max_vel_rad_s=2.5).tracking_tol_rad==pytest.approx(.53)
     assert DynamicGraspConfig(max_vel_rad_s=1.5,speed_percent=22,max_accel_rad_s2=2.).effective_speed_percent==22
@@ -869,7 +869,7 @@ def test_injected_full_dynamic_execution(monkeypatch, tmp_path, scenario):
                 'speed_m_s':0.,'grasp_yaw':(1.5 if int(clock.now*50)%2 else -1.5) if jitter else 0.,'in_annulus':scenario not in ('approach_edge','approach_edge_fallback')}
         def stop(self):
             self.writer.release(); events.append(('metrics',dict(self.control_status))); events.append('tracker_stop')
-    def incremental(kin,q,target,yaw,previous_velocity,dt,max_vel,max_accel,track_only=False,phase='TRACK',target_vel_xy=None):
+    def incremental(kin,q,target,yaw,previous_velocity,dt,max_vel,max_accel,track_only=False,phase='TRACK',target_vel_xy=None,measured_q=None,max_lead_rad=None):
         if scenario=='lift_jitter' and target[2]>=.14: events.append(('lift_yaw',yaw))
         q=np.array(q); delta=np.array(target)-q[:3]
         if scenario=='brake_xy_edge':
