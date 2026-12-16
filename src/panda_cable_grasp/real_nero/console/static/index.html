@@ -1009,7 +1009,7 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
   <div id="replaySwitch" class="replay-switch" hidden><button type="button" data-view="both">双画面并排</button><button type="button" data-view="top">仅顶视</button><button type="button" data-view="wrist">仅腕部</button></div>
   <div class="replay-views"><div id="replayTopView" class="replay-view"><span>顶视</span><video id="replayVideo" class="replay-video" controls preload="metadata"></video></div><div id="replayWristView" class="replay-view" hidden><span>腕部</span><video id="replayWristVideo" class="replay-video" preload="metadata"></video></div></div>
   <div class="replay-speeds"><span>播放速度</span><button data-rate="0.25">0.25x</button><button data-rate="0.5">0.5x</button><button data-rate="1">1x</button><button data-rate="2">2x</button></div>
-  <div class="replay-organize"><button id="replayPrev">⬅️ 上一条</button><button id="replayNext">下一条 ➡️</button><button id="replayStar">☆ 保留</button><input id="replayCategory" list="categoryOptions" placeholder="分类或输入新分类"><input id="replayTags" placeholder="标签，逗号分隔"><textarea id="replayNote" placeholder="备注"></textarea><button id="replaySave">保存整理</button><button id="replayTrash">🗑️ 移入回收站并看下一条</button><button id="replayRestore" hidden>恢复</button><button id="replayPurge" hidden>彻底删除</button></div>
+  <div class="replay-organize"><button id="replayPrev">⬅️ 上一条</button><button id="replayNext">下一条 ➡️</button><button id="replayReveal" type="button">📂 在资源管理器中打开</button><button id="replayStar">☆ 保留</button><input id="replayCategory" list="categoryOptions" placeholder="分类或输入新分类"><input id="replayTags" placeholder="标签，逗号分隔"><textarea id="replayNote" placeholder="备注"></textarea><button id="replaySave">保存整理</button><button id="replayTrash">🗑️ 移入回收站并看下一条</button><button id="replayRestore" hidden>恢复</button><button id="replayPurge" hidden>彻底删除</button></div>
   <div id="replayMessage" class="replay-note">历史录像；工作区投影及逐帧标记未提供。</div>
 </section>
 
@@ -1089,10 +1089,17 @@ function renderRuns() {
       const description=document.createElement('div'); description.textContent=[run.tags.join(' · '),run.note].filter(Boolean).join(' / '); details.appendChild(description); tr.appendChild(details);
       const cell=document.createElement('td');
       if (run.has_video) { const button=document.createElement('button'); button.textContent=run.has_wrist_video?'播放双视角':'播放视频'; button.onclick=()=>openReplay(run); cell.appendChild(button); }
+      const reveal=document.createElement('button'); reveal.type='button'; reveal.textContent='打开目录';
+      reveal.onclick=()=>revealRun(run.run_id,catalogScope,'top'); cell.appendChild(reveal);
       const action=document.createElement('button'); action.textContent=catalogScope==='trash'?'恢复':'移入回收站';
       action.onclick=()=>mutateRuns(catalogScope==='trash'?'restore':'trash',[run.run_id]); cell.appendChild(action);
       tr.appendChild(cell); tbody.appendChild(tr);
     }
+}
+async function revealRun(runId, scope='active', view='top') {
+  try {
+    return await post('runs/'+encodeURIComponent(runId)+'/reveal?scope='+encodeURIComponent(scope),{view});
+  } catch(e) { showError(e); return null; }
 }
 async function mutateRuns(action, ids, meta) {
   try {
@@ -1185,6 +1192,14 @@ $('replayBackdrop').onclick=closeReplay;
 document.querySelectorAll('[data-rate]').forEach(button=>button.onclick=()=>{ for(const id of ['replayVideo','replayWristVideo']) $(id).playbackRate=Number(button.dataset.rate); });
 $('replayPrev').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>0) openReplay(visibleRuns[i-1]); };
 $('replayNext').onclick=()=>{ const i=visibleRuns.findIndex(r=>r.run_id===currentRun?.run_id); if(i>=0 && i+1<visibleRuns.length) openReplay(visibleRuns[i+1]); };
+$('replayReveal').onclick=async()=>{
+  if(!currentRun) return;
+  const view=replayView==='wrist' && currentRun.has_wrist_video ? 'wrist' : 'top';
+  try {
+    const res=await post('runs/'+encodeURIComponent(currentRun.run_id)+'/reveal?scope='+encodeURIComponent(catalogScope),{view});
+    $('replayMessage').textContent='已在资源管理器中打开：'+res.path;
+  } catch(e) { $('replayMessage').textContent=e.message; }
+};
 $('replaySave').onclick=async()=>{ try { const id=currentRun.run_id; await post('runs/'+encodeURIComponent(id)+'/meta?scope='+catalogScope,{category:$('replayCategory').value.trim(),tags:$('replayTags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean),note:$('replayNote').value}); await refreshRuns(); currentRun=catalogRuns.find(r=>r.run_id===id) || currentRun; $('replayMessage').textContent='整理信息已保存'; } catch(e){ $('replayMessage').textContent=e.message; } };
 $('replayStar').onclick=async()=>{ try { const id=currentRun.run_id, starred=!currentRun.starred; await post('runs/'+encodeURIComponent(id)+'/meta?scope='+catalogScope,{starred}); await refreshRuns(); currentRun=catalogRuns.find(r=>r.run_id===id) || {...currentRun,starred}; $('replayStar').textContent=currentRun.starred?'⭐ 已保留':'☆ 保留'; } catch(e){ $('replayMessage').textContent=e.message; } };
 async function replayRemove(action) {
@@ -1593,6 +1608,9 @@ function renderHistory(s) {
         replay.onclick=async()=>{ if (catalogScope!=='active') { $('runsView').value='all'; await refreshRuns(); } await openReplay(run); };
         actions.appendChild(replay);
       }
+      const reveal=document.createElement('button'); reveal.type='button'; reveal.textContent='打开目录';
+      reveal.onclick=()=>revealRun(id,'active','top');
+      actions.appendChild(reveal);
       first.appendChild(actions);
     } else { const missing=document.createElement('div'); missing.textContent='编号不可用'; first.appendChild(missing); }
     tr.appendChild(first);

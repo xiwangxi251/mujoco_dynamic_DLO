@@ -33,6 +33,17 @@ _DEFAULT_META = {'category':'未分类','tags':[],'starred':False,'note':''}
 _CATEGORIES = ['未分类','精选/论文','成功抓取','失败分析','调试废片']
 
 
+def _reveal_path(path, *, select_file=False):
+    target = os.path.normpath(str(path))
+    if os.name == 'nt':
+        cmd = ['explorer.exe', f'/select,{target}'] if select_file else ['explorer.exe', target]
+    elif sys.platform == 'darwin':
+        cmd = ['open', '-R', target] if select_file else ['open', target]
+    else:
+        cmd = ['xdg-open', os.path.dirname(target) if select_file else target]
+    subprocess.Popen(cmd)
+
+
 def _reject_link(path):
     if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0) & 0x400):
         raise ValueError('symbolic links or junctions are not allowed')
@@ -772,6 +783,20 @@ class Console:
             finally: temp.unlink(missing_ok=True)
         return {'ok':True,'download_url':'/api/exports/'+name,'filename':name}
 
+    def reveal_run(self, run_id, *, scope='active', view='top'):
+        if scope not in ('active','trash'): raise ValueError('invalid scope')
+        if view not in ('top','wrist'): raise ValueError('invalid view')
+        with self.catalog_lock:
+            root=self.output_root if scope=='active' else _system_dir(self.output_root,'_trash')
+            folder=_run_dir(root,run_id)
+            if not folder.is_dir(): raise FileNotFoundError(f'录像目录不存在：{run_id}')
+            preferred=_run_video(folder,'wrist_rgb.mp4' if view=='wrist' else 'top_rgb.mp4')
+            fallback=_run_video(folder,'top_rgb.mp4')
+            target=preferred if preferred.is_file() else (fallback if fallback.is_file() else folder)
+            select_file=target.is_file()
+        _reveal_path(target,select_file=select_file)
+        return {'ok':True,'path':str(target)}
+
     def _real_action(self, action, payload, stamp):
         from ..static_grasp import preview_grasp, run_static_grasp, go_ready
         if action == 'track-preview':
@@ -1059,6 +1084,13 @@ def make_server(console, port=8789, host='127.0.0.1'):
                     return self.respond(200,console.catalog_batch(body.get('action'),body.get('run_ids'),body.get('meta'),add_tags=True,scope=body.get('scope','active')))
                 if path == '/api/runs/export':
                     return self.respond(200,console.export_runs(body.get('run_ids')))
+                match=re.fullmatch(r'/api/runs/([^/]+)/reveal',path)
+                if match:
+                    run_id=unquote(match[1])
+                    qs=parse_qs(parsed.query,keep_blank_values=True)
+                    scope=qs.get('scope',['active'])[0]
+                    view=body.get('view',qs.get('view',['top'])[0])
+                    return self.respond(200,console.reveal_run(run_id,scope=scope,view=view))
                 match=re.fullmatch(r'/api/runs/([^/]+)/(meta|trash|restore|purge)',path)
                 if match:
                     run_id=unquote(match[1]); action=match[2]

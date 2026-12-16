@@ -675,3 +675,31 @@ def test_console_concurrent_arms_estop_and_auto_release(console_server):
     stopped = wait_for(console, lambda s: not s['driver']['active'] and s['task'] is None)
     assert stopped['estop_latched'] is True
     assert console.stop_event.is_set() and console.driver_stop_event.is_set()
+
+
+def test_console_reveal_run_in_explorer(console_server, monkeypatch):
+    from panda_cable_grasp.real_nero.console import server as srv
+    console, base = console_server
+    run_dir = console.output_root / 'dyn_20261216_142500_abcd1234'
+    run_dir.mkdir(parents=True)
+    top_mp4 = run_dir / 'top_rgb.mp4'
+    wrist_mp4 = run_dir / 'wrist_rgb.mp4'
+    top_mp4.write_bytes(b'ftyp')
+    wrist_mp4.write_bytes(b'ftyp')
+
+    opened = []
+    monkeypatch.setattr(srv, '_reveal_path', lambda path, select_file=False: opened.append((Path(path), select_file)))
+
+    html = requests.get(base + '/', timeout=3).text
+    assert 'id="replayReveal"' in html and '在资源管理器中打开' in html
+
+    r1 = post(console, base, f'runs/{run_dir.name}/reveal?scope=active', {'view': 'top'})
+    assert r1.status_code == 200 and Path(r1.json()['path']) == top_mp4
+    r2 = post(console, base, f'runs/{run_dir.name}/reveal?scope=active', {'view': 'wrist'})
+    assert r2.status_code == 200 and Path(r2.json()['path']) == wrist_mp4
+    assert opened == [(top_mp4, True), (wrist_mp4, True)]
+
+    # Reject invalid run_id / missing folder / bad scope.
+    assert post(console, base, 'runs/..%2Fescape/reveal?scope=active', {}).status_code == 400
+    assert post(console, base, 'runs/dyn_missing/reveal?scope=active', {}).status_code == 404
+    assert post(console, base, f'runs/{run_dir.name}/reveal?scope=bad', {}).status_code == 400
