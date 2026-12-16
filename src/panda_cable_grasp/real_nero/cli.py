@@ -166,6 +166,7 @@ def main():
     ready=sub.add_parser('go-ready'); ready.add_argument('--open-gripper',action='store_true'); ready.add_argument('--claim-idle-ethernet',action='store_true')
     track=sub.add_parser('track-preview'); track.add_argument('--out',required=True); track.add_argument('--duration',type=float,default=10.)
     dynamic=sub.add_parser('run-dynamic-grasp'); dynamic.add_argument('--out',required=True); dynamic.add_argument('--track-only',action='store_true'); dynamic.add_argument('--duration',type=float,default=20.)
+    wave=sub.add_parser('driver-wave'); wave.add_argument('--serial',default=None); wave.add_argument('--mode',choices=('j1','j1_j4','push_sweep','multi_freq'),default='j1'); wave.add_argument('--amp-deg',type=float,default=15.0); wave.add_argument('--j4-amp-deg',type=float,default=8.0); wave.add_argument('--freq',type=float,default=0.35); wave.add_argument('--duration',type=float,default=20.0); wave.add_argument('--min-z',type=float,default=0.05); wave.add_argument('--close-gripper',action='store_true'); wave.add_argument('--release-on-exit',action='store_true'); wave.add_argument('--out',default=None); wave.add_argument('--mock',action='store_true')
     export=sub.add_parser('export-dp-dataset'); export.add_argument('run_dirs',nargs='+'); export.add_argument('--out',required=True); export.add_argument('--target-hz',type=float,default=25.)
     args=parser.parse_args()
     if args.cmd=='export-dp-dataset':
@@ -188,6 +189,10 @@ def main():
     if args.cmd=='run-dynamic-grasp':
         from .dynamic_grasp import run_dynamic_grasp
         return run_dynamic_grasp(cfg,args.out,track_only=args.track_only,duration_s=args.duration)
+    if args.cmd=='driver-wave':
+        from .driver_arm import DriverWaveConfig, run_driver_wave
+        wave_cfg=DriverWaveConfig(can_serial=args.serial,mode=args.mode,amp_deg=args.amp_deg,j4_amp_deg=args.j4_amp_deg,freq_hz=args.freq,duration_s=args.duration,min_z_m=args.min_z,close_gripper=args.close_gripper,release_on_exit=args.release_on_exit)
+        return print(json.dumps(run_driver_wave(cfg,args.out,wave_cfg=wave_cfg,mock=args.mock),ensure_ascii=False))
     if args.cmd in ('calib-capture','calib-solve','record-workspace'):
         from . import calib_capture
         if args.cmd=='calib-capture': return calib_capture.capture(args.camera,args.session,cfg,args.board_spec,args.min_corners)

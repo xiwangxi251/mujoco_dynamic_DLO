@@ -246,6 +246,23 @@ class Console:
         self.estop = EstopLatch(self.cfg.estop_file)
         self.estop_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.driver_lock = threading.RLock()
+        self.driver_thread = None
+        self.driver_task = None
+        self.driver_stop_event = threading.Event()
+        self.driver_release_event = threading.Event()
+        self.driver_auto_release = True
+        self.driver_started_at = None
+        self.driver_status = {
+            'task': None,
+            'active': False,
+            'serial': getattr(self.cfg, 'driver_can_serial', None),
+            'mode': None,
+            'auto_release_on_grasp': True,
+            'elapsed_s': 0.0,
+            'error': None,
+            'last_result': None,
+        }
         self.dynamic_jpeg = None
         self.dynamic_status = None
         self.wrist_jpeg = None
@@ -259,6 +276,19 @@ class Console:
                 if line.startswith('Phase '): self.phase = line
 
     def status(self):
+        with self.driver_lock:
+            elapsed = (
+                round(time.monotonic() - self.driver_started_at, 2)
+                if self.driver_task is not None and self.driver_started_at is not None
+                else float(self.driver_status.get('elapsed_s') or 0.0)
+            )
+            driver = {
+                **self.driver_status,
+                'task': self.driver_task,
+                'active': self.driver_task is not None,
+                'auto_release_on_grasp': self.driver_auto_release,
+                'elapsed_s': elapsed,
+            }
         with self.lock:
             return {'task': self.task, 'phase': self.phase, 'estop_latched': self.estop.latched,
                     'preview': self.preview, 'monitor': self.monitor, 'history': list(self.history),
@@ -268,20 +298,23 @@ class Console:
                     'wrist_calibration_reviewed':self.cfg.wrist_calibration_reviewed,
                     'wrist_fusion_active':self.wrist_fusion_active,
                     'wrist_frame_available':self.wrist_jpeg is not None,
+                    'driver': driver,
                     'logs': self.logs, 'pending': dict(self.pending) if self.pending else None,
                     'mock': self.mock}
 
     def trigger(self):
-        # No task lock: interrupt an active worker or outstanding confirmation.
+        # No task lock: interrupt active workers (both arms) or outstanding confirmation.
         with self.estop_lock:
             self.estop.trigger()
+        self.stop_event.set()
+        self.driver_stop_event.set()
         with self.lock:
             if self.pending_event: self.pending_event.set()
         self.log('\n软急停已锁存；物理停止尚需现场确认。\n')
 
     def reset(self):
-        with self.lock:
-            if self.task: raise RuntimeError('任务运行中，禁止解除软急停')
+        with self.lock, self.driver_lock:
+            if self.task or self.driver_task: raise RuntimeError('任务运行中，禁止解除软急停')
             with self.estop_lock:
                 self.estop.reset()
 
@@ -363,6 +396,202 @@ class Console:
         with self.lock:
             self.dynamic_jpeg = jpeg
             self.dynamic_status = status
+            active_task = self.task
+        phase = str((status or {}).get('phase') or '').upper()
+        if active_task == 'dynamic-grasp' and phase in ('CLOSE', 'LIFT'):
+            with self.driver_lock:
+                if self.driver_auto_release and self.driver_task == 'driver-wave' and not self.driver_release_event.is_set():
+                    self.driver_release_event.set()
+                    self.log(f'[driver] 老臂进入 {phase} 阶段，触发驱动臂平滑刹停并自动松爪\n')
+
+    def start_driver(self, payload):
+        from ..driver_arm import DriverWaveConfig
+        if self.estop.latched:
+            raise RuntimeError('软急停已锁存')
+        auto_release = payload.get('auto_release_on_grasp', True)
+        if type(auto_release) is not bool:
+            raise ValueError('auto_release_on_grasp 必须为布尔值')
+        wave_kwargs = {
+            'mode': payload.get('mode', 'push_sweep'),
+            'amp_deg': float(payload.get('amp_deg', 20.0)),
+            'j4_amp_deg': float(payload.get('j4_amp_deg', payload.get('push_deg', 8.0))),
+            'freq_hz': float(payload.get('freq_hz', 0.35)),
+            'duration_s': float(payload.get('duration_s', 30.0)),
+            'min_z_m': float(payload.get('min_z_m', 0.05)),
+            'close_gripper': bool(payload.get('close_gripper', False)),
+            'release_on_exit': bool(payload.get('release_on_exit', False)),
+        }
+        if payload.get('can_serial') is not None:
+            wave_kwargs['can_serial'] = payload['can_serial']
+        wave_cfg = DriverWaveConfig(**wave_kwargs)
+        stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
+        serial = wave_cfg.can_serial or getattr(self.cfg, 'driver_can_serial', None)
+        with self.driver_lock:
+            if self.driver_task is not None:
+                raise RuntimeError('驱动臂已有任务运行中')
+            self.driver_stop_event.clear()
+            self.driver_release_event.clear()
+            self.driver_auto_release = auto_release
+            self.driver_task = 'driver-wave'
+            self.driver_started_at = time.monotonic()
+            self.driver_status = {
+                'task': 'driver-wave',
+                'active': True,
+                'serial': serial,
+                'mode': wave_cfg.mode,
+                'auto_release_on_grasp': auto_release,
+                'elapsed_s': 0.0,
+                'error': None,
+                'last_result': self.driver_status.get('last_result'),
+            }
+            self.driver_thread = threading.Thread(
+                target=self._driver_wave_worker,
+                args=(wave_cfg, stamp),
+                daemon=True,
+            )
+            self.driver_thread.start()
+
+    def stop_driver(self):
+        with self.driver_lock:
+            if self.driver_task != 'driver-wave':
+                raise RuntimeError('没有驱动臂摆动任务运行')
+            self.driver_stop_event.set()
+
+    def driver_gripper(self, payload):
+        if self.estop.latched:
+            raise RuntimeError('软急停已锁存')
+        action = payload.get('action')
+        if action not in ('open', 'close'):
+            raise ValueError('action 必须为 open 或 close')
+        force_n = float(payload.get('force_n', 1.2))
+        if not math.isfinite(force_n) or not 0.5 <= force_n <= 1.5:
+            raise ValueError('force_n 必须在 [0.5, 1.5] 之间')
+        can_serial = payload.get('can_serial')
+        stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
+        serial = can_serial or getattr(self.cfg, 'driver_can_serial', None)
+        with self.driver_lock:
+            if self.driver_task is not None:
+                raise RuntimeError('驱动臂已有任务运行中')
+            self.driver_stop_event.clear()
+            self.driver_task = 'driver-gripper'
+            self.driver_started_at = time.monotonic()
+            self.driver_status = {
+                'task': 'driver-gripper',
+                'active': True,
+                'serial': serial,
+                'mode': action,
+                'auto_release_on_grasp': self.driver_auto_release,
+                'elapsed_s': 0.0,
+                'error': None,
+                'last_result': self.driver_status.get('last_result'),
+            }
+            self.driver_thread = threading.Thread(
+                target=self._driver_gripper_worker,
+                args=(action, force_n, can_serial, stamp),
+                daemon=True,
+            )
+            self.driver_thread.start()
+
+    def _driver_wave_worker(self, wave_cfg, stamp):
+        from ..driver_arm import run_driver_wave
+        from ..robot import MockNeroBackend
+        original_out, original_err = sys.stdout, sys.stderr
+        sys.stdout = _ThreadOutput(threading.get_ident(), original_out, self.log)
+        sys.stderr = _ThreadOutput(threading.get_ident(), original_err, self.log)
+        folder = self.output_root / ('driver_' + stamp)
+        stop_ev = self.driver_stop_event
+        backend_factory = None
+        if self.mock:
+            class _MockConsoleDriverBackend(MockNeroBackend):
+                def send_move_js(self, q_rad):
+                    super().send_move_js(q_rad)
+                    stop_ev.wait(0.01)
+            backend_factory = lambda c, read_only=True: _MockConsoleDriverBackend()
+        try:
+            self.log(f'\n[driver:{stamp}] driver-wave ({wave_cfg.mode}) 开始\n')
+            result = run_driver_wave(
+                self.cfg,
+                folder,
+                wave_cfg=wave_cfg,
+                mock=self.mock,
+                claim_idle_ethernet=True,
+                confirm_fn=lambda _: True,
+                stop_event=self.driver_stop_event,
+                release_event=self.driver_release_event,
+                backend_factory=backend_factory,
+            )
+            with self.driver_lock:
+                elapsed = round(time.monotonic() - self.driver_started_at, 2) if self.driver_started_at else 0.0
+                self.driver_status.update(
+                    active=False,
+                    task=None,
+                    elapsed_s=elapsed,
+                    error=None,
+                    last_result=result,
+                )
+            self.log(f'[driver:{stamp}] 完成 ({result.get("status")})\n')
+        except BaseException as exc:
+            err = f'{type(exc).__name__}: {exc}'
+            with self.driver_lock:
+                elapsed = round(time.monotonic() - self.driver_started_at, 2) if self.driver_started_at else 0.0
+                self.driver_status.update(
+                    active=False,
+                    task=None,
+                    elapsed_s=elapsed,
+                    error=err,
+                )
+            self.log(traceback.format_exc())
+        finally:
+            if sys.stdout is not original_out: sys.stdout = original_out
+            if sys.stderr is not original_err: sys.stderr = original_err
+            with self.driver_lock:
+                self.driver_task = None
+                self.driver_status['active'] = False
+                self.driver_status['task'] = None
+
+    def _driver_gripper_worker(self, action, force_n, can_serial, stamp):
+        from ..driver_arm import set_driver_gripper
+        original_out, original_err = sys.stdout, sys.stderr
+        sys.stdout = _ThreadOutput(threading.get_ident(), original_out, self.log)
+        sys.stderr = _ThreadOutput(threading.get_ident(), original_err, self.log)
+        try:
+            self.log(f'\n[driver:{stamp}] driver-gripper ({action}) 开始\n')
+            result = set_driver_gripper(
+                self.cfg,
+                action,
+                can_serial=can_serial,
+                force_n=force_n,
+                claim_idle_ethernet=True,
+                mock=self.mock,
+            )
+            with self.driver_lock:
+                elapsed = round(time.monotonic() - self.driver_started_at, 2) if self.driver_started_at else 0.0
+                self.driver_status.update(
+                    active=False,
+                    task=None,
+                    elapsed_s=elapsed,
+                    error=None,
+                    last_result=result,
+                )
+            self.log(f'[driver:{stamp}] 夹爪 {action} 完成\n')
+        except BaseException as exc:
+            err = f'{type(exc).__name__}: {exc}'
+            with self.driver_lock:
+                elapsed = round(time.monotonic() - self.driver_started_at, 2) if self.driver_started_at else 0.0
+                self.driver_status.update(
+                    active=False,
+                    task=None,
+                    elapsed_s=elapsed,
+                    error=err,
+                )
+            self.log(traceback.format_exc())
+        finally:
+            if sys.stdout is not original_out: sys.stdout = original_out
+            if sys.stderr is not original_err: sys.stderr = original_err
+            with self.driver_lock:
+                self.driver_task = None
+                self.driver_status['active'] = False
+                self.driver_status['task'] = None
 
     def wrist_frame(self, jpeg):
         with self.lock: self.wrist_jpeg=jpeg
@@ -838,8 +1067,14 @@ def make_server(console, port=8789, host='127.0.0.1'):
                     return self.respond(200,console.catalog_batch('set_meta' if action=='meta' else action,[run_id],meta,scope=scope))
                 if path == '/api/estop/trigger':
                     console.trigger(); return self.respond(200, {'ok':True})
-                if path in {'/api/estop/reset', '/api/confirm'} or path in {'/api/'+x for x in MOTION}:
+                if path == '/api/driver/stop':
+                    console.stop_driver(); return self.respond(200, {'ok':True})
+                if path in {'/api/estop/reset', '/api/confirm', '/api/driver/start', '/api/driver/gripper'} or path in {'/api/'+x for x in MOTION}:
                     if body.get('confirm') != 'YES': return self.respond(400, {'error':'confirm YES required'})
+                if path == '/api/driver/start':
+                    console.start_driver(body); return self.respond(202, {'ok':True})
+                if path == '/api/driver/gripper':
+                    console.driver_gripper(body); return self.respond(202, {'ok':True})
                 if path == '/api/estop/reset': console.reset(); return self.respond(200, {'ok':True})
                 if path == '/api/confirm': console.confirm(body.get('id')); return self.respond(200, {'ok':True})
                 if path == '/api/cancel-confirm': console.cancel_confirmation(body.get('id')); return self.respond(200, {'ok':True})

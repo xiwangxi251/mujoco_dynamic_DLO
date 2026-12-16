@@ -807,6 +807,51 @@ aside.sidebar.collapsed { width:0; padding:0; border:0; }
         </div>
       </details>
 
+      <details class="card context-card" data-context="dynamic" open>
+        <summary><span>🦾 驱动臂（新 NERO）</span><span class="chev">▶</span></summary>
+        <div class="card-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span class="pill" id="driverBadge">空闲</span>
+            <span class="tab-meta" id="driverSerialMeta">序列号 --</span>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>波形模式</span></div>
+            <select id="driverMode">
+              <option value="push_sweep" selected>push_sweep · 推拉屈曲 S 波</option>
+              <option value="multi_freq">multi_freq · 多频不规则甩动</option>
+              <option value="j1">j1 · 左右摆动</option>
+              <option value="j1_j4">j1_j4 · J1+J4 联动</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head"><span>摆幅 amp_deg</span><span class="val-chip"><output id="driverAmpValue">20</output>°</span></div>
+            <input id="driverAmp" type="range" min="5" max="40" step="1" value="20">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>推拉幅 j4_amp_deg</span><span class="val-chip"><output id="driverJ4AmpValue">10</output>°</span></div>
+            <input id="driverJ4Amp" type="range" min="0" max="20" step="1" value="10">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>频率 freq_hz</span><span class="val-chip"><output id="driverFreqValue">0.55</output> Hz</span></div>
+            <input id="driverFreq" type="range" min="0.10" max="1.00" step="0.05" value="0.55">
+          </div>
+          <div class="field">
+            <div class="field-head"><span>时长 duration_s</span><span class="val-chip"><output id="driverDurationValue">30</output> s</span></div>
+            <input id="driverDuration" type="range" min="5" max="120" step="1" value="30">
+          </div>
+          <label><input id="driverAutoRelease" type="checkbox" checked> 老臂合爪时自动松爪</label>
+          <label><input id="driverReleaseOnExit" type="checkbox"> 停止后自动松爪</label>
+          <div class="btn-row">
+            <button id="driverStart" class="btn-primary">▶ 启动摆动</button>
+            <button id="driverStop" class="btn-amber">⏹ 平滑停止</button>
+          </div>
+          <div class="btn-row">
+            <button id="driverGripClose" class="btn-ghost">夹紧绳端</button>
+            <button id="driverGripOpen" class="btn-ghost">松开夹爪</button>
+          </div>
+        </div>
+      </details>
+
       <details class="card context-card" data-context="static" open>
         <summary><span>静态抓绳工作流</span><span class="chev">▶</span></summary>
         <div class="card-body">
@@ -1405,6 +1450,36 @@ $('trackOnly').onclick = () => start('track-only', dynArgs());
 $('wristFusion').addEventListener('change', () => { $('recordCleanDemo').disabled = !$('wristFusion').checked; if (!$('wristFusion').checked) $('recordCleanDemo').checked = false; $('cleanDemoHint').hidden = $('wristFusion').checked; });
 $('dynamicGrasp').onclick = () => start('dynamic-grasp', dynArgs());
 $('dynamicStop').onclick = async () => { autoConfirmUntil = 0; try { await post('stop-dynamic'); } catch (e) { showError(e); } };
+$('driverAmp').oninput = () => { $('driverAmpValue').textContent = $('driverAmp').value; };
+$('driverJ4Amp').oninput = () => { $('driverJ4AmpValue').textContent = $('driverJ4Amp').value; };
+$('driverFreq').oninput = () => { $('driverFreqValue').textContent = Number($('driverFreq').value).toFixed(2); };
+$('driverDuration').oninput = () => { $('driverDurationValue').textContent = $('driverDuration').value; };
+$('driverStart').onclick = async () => {
+  try {
+    await post('driver/start', {
+      mode: $('driverMode').value,
+      amp_deg: Number($('driverAmp').value),
+      j4_amp_deg: Number($('driverJ4Amp').value),
+      freq_hz: Number($('driverFreq').value),
+      duration_s: Number($('driverDuration').value),
+      auto_release_on_grasp: $('driverAutoRelease').checked,
+      release_on_exit: $('driverReleaseOnExit').checked,
+      confirm: 'YES',
+    });
+    showError('');
+  } catch (e) { showError(e, '', { action: 'driver/start', time: new Date().toLocaleString() }); }
+};
+$('driverStop').onclick = async () => {
+  try { await post('driver/stop'); } catch (e) { showError(e, '', { action: 'driver/stop', time: new Date().toLocaleString() }); }
+};
+$('driverGripClose').onclick = async () => {
+  try { await post('driver/gripper', { action: 'close', confirm: 'YES' }); showError(''); }
+  catch (e) { showError(e, '', { action: 'driver/gripper:close', time: new Date().toLocaleString() }); }
+};
+$('driverGripOpen').onclick = async () => {
+  try { await post('driver/gripper', { action: 'open', confirm: 'YES' }); showError(''); }
+  catch (e) { showError(e, '', { action: 'driver/gripper:open', time: new Date().toLocaleString() }); }
+};
 $('dualPreview').onclick = async () => { try { await post(status.task==='dual-camera-preview' ? 'stop-dynamic' : 'dual-camera-preview'); } catch(e) { showError(e); } };
 $('stop').onclick = async () => { autoConfirmUntil = 0; try { await post('estop/trigger'); } catch (e) { showError(e); } };
 $('reset').onclick = async () => {
@@ -1571,7 +1646,31 @@ function render(s) {
   for (const id of ['preview', 'monitor']) $(id).disabled = !!s.task;
   for (const id of ['hover', 'grasp']) $(id).disabled = !!s.task || s.estop_latched || !s.preview?.executable;
   $('ready').disabled = !!s.task || s.estop_latched;
-  $('reset').disabled = !!s.task;
+  $('reset').disabled = !!s.task || !!s.driver?.active;
+  const drv = s.driver || {};
+  const drvActive = !!drv.active;
+  const drvSerialTail = drv.serial ? String(drv.serial).slice(-6) : '--';
+  $('driverSerialMeta').textContent = `序列号 …${drvSerialTail}`;
+  if (drv.error && !drvActive) {
+    $('driverBadge').textContent = '报错';
+    $('driverBadge').className = 'pill danger-pill';
+  } else if (drvActive) {
+    $('driverBadge').textContent = `运行中 · ${drv.mode || drv.task} (${Number(drv.elapsed_s || 0).toFixed(1)}s)`;
+    $('driverBadge').className = 'pill running';
+  } else {
+    $('driverBadge').textContent = '空闲';
+    $('driverBadge').className = 'pill';
+  }
+  $('driverStart').disabled = drvActive || s.estop_latched;
+  $('driverStop').disabled = drv.task !== 'driver-wave';
+  $('driverGripClose').disabled = drvActive || s.estop_latched;
+  $('driverGripOpen').disabled = drvActive || s.estop_latched;
+  if (drv.error && drv.error !== window._lastDriverError) {
+    window._lastDriverError = drv.error;
+    showError(drv.error, s.logs, { action: 'driver-arm', time: new Date().toLocaleString() });
+  } else if (!drv.error) {
+    window._lastDriverError = '';
+  }
   $('trackPreview').disabled = !!s.task;
   $('trackOnly').disabled = !!s.task || s.estop_latched;
   $('dynamicGrasp').disabled = !!s.task || s.estop_latched;
@@ -1599,6 +1698,7 @@ function render(s) {
 
   $('rawJson').textContent = JSON.stringify({
     dynamic_status: s.dynamic_status,
+    driver: s.driver,
     preview: p ? { executable: p.executable, target: p.target, planning_error: p.planning_error } : null,
     monitor: s.monitor
   }, null, 2);

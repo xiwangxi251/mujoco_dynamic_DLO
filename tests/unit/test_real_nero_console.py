@@ -602,3 +602,76 @@ def test_clean_demo_real_action_forwards_flag_without_hardware(console_server,mo
     console._real_action('dynamic-grasp',{'use_wrist_fusion':True,'record_clean_demo':True},'synthetic')
     assert seen['record_clean_demo'] is True
     assert seen['dyn_cfg'].use_wrist_fusion is True
+
+
+def test_console_driver_ui_and_endpoints_mock(console_server):
+    console, base = console_server
+    page = requests.get(base + '/', timeout=3).text
+    for identifier in ('driverMode', 'driverAmp', 'driverJ4Amp', 'driverFreq', 'driverDuration',
+                       'driverAutoRelease', 'driverReleaseOnExit', 'driverStart', 'driverStop',
+                       'driverGripClose', 'driverGripOpen', 'driverBadge'):
+        assert f'id="{identifier}"' in page
+
+    # confirm: 'YES' required on start and gripper.
+    assert post(console, base, 'driver/start', {'mode': 'push_sweep'}).status_code == 400
+    assert post(console, base, 'driver/gripper', {'action': 'close'}).status_code == 400
+
+    # Gripper close / open in mock mode.
+    assert post(console, base, 'driver/gripper', {'action': 'close', 'confirm': 'YES'}).status_code == 202
+    state = wait_for(console, lambda s: not s['driver']['active'] and s['driver']['last_result'] is not None)
+    assert state['driver']['last_result']['action'] == 'close'
+    assert state['driver']['last_result']['gripper_width_m'] == pytest.approx(0.0)
+
+    # Start wave and stop smoothly via /api/driver/stop without latching estop.
+    assert post(console, base, 'driver/start', {
+        'mode': 'multi_freq', 'amp_deg': 16, 'j4_amp_deg': 8,
+        'freq_hz': 0.35, 'duration_s': 10.0, 'confirm': 'YES',
+    }).status_code == 202
+    state = wait_for(console, lambda s: s['driver']['active'] and s['driver']['task'] == 'driver-wave')
+    assert state['driver']['mode'] == 'multi_freq'
+    assert post(console, base, 'driver/stop').status_code == 200
+    state = wait_for(console, lambda s: not s['driver']['active'])
+    assert state['driver']['error'] is None
+    assert state['driver']['last_result']['status'] == 'stopped_early'
+    assert not state['estop_latched']
+
+
+def test_console_concurrent_arms_estop_and_auto_release(console_server):
+    console, base = console_server
+
+    # 1. Concurrent run + auto_release_on_grasp triggered when dynamic-grasp hits CLOSE.
+    assert post(console, base, 'driver/start', {
+        'mode': 'push_sweep', 'amp_deg': 20, 'j4_amp_deg': 8,
+        'freq_hz': 0.35, 'duration_s': 12.0, 'auto_release_on_grasp': True, 'confirm': 'YES',
+    }).status_code == 202
+    wait_for(console, lambda s: s['driver']['active'])
+
+    assert post(console, base, 'dynamic-grasp', {
+        'confirm': 'YES', 'duration_s': 3.5,
+    }).status_code == 202
+    pending = wait_for(console, lambda s: s['pending'] is not None)
+    assert post(console, base, 'confirm', {'confirm': 'YES', 'id': pending['pending']['id']}).status_code == 200
+
+    both = wait_for(console, lambda s: s['task'] == 'dynamic-grasp' and s['driver']['active'])
+    assert both['task'] == 'dynamic-grasp' and both['driver']['active']
+
+    # Once dynamic-grasp enters CLOSE (~2s elapsed in mock), driver auto-releases and stops early.
+    done = wait_for(console, lambda s: not s['driver']['active'] and s['task'] is None)
+    assert done['driver']['last_result']['released_by_event'] is True
+    assert done['driver']['last_result']['final_state']['gripper_width_m'] == pytest.approx(console.cfg.open_width_m)
+
+    # 2. Global estop simultaneously aborts both driver and main arm.
+    assert post(console, base, 'driver/start', {
+        'mode': 'push_sweep', 'duration_s': 10.0, 'confirm': 'YES',
+    }).status_code == 202
+    assert post(console, base, 'track-only', {
+        'confirm': 'YES', 'duration_s': 10.0,
+    }).status_code == 202
+    pending2 = wait_for(console, lambda s: s['pending'] is not None)
+    assert post(console, base, 'confirm', {'confirm': 'YES', 'id': pending2['pending']['id']}).status_code == 200
+    wait_for(console, lambda s: s['task'] == 'track-only' and s['driver']['active'])
+
+    assert post(console, base, 'estop/trigger').status_code == 200
+    stopped = wait_for(console, lambda s: not s['driver']['active'] and s['task'] is None)
+    assert stopped['estop_latched'] is True
+    assert console.stop_event.is_set() and console.driver_stop_event.is_set()
