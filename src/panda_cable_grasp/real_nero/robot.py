@@ -32,7 +32,27 @@ class MockNeroBackend:
     def set_gripper(self,width_m,force_n): self.width=float(width_m)
     def state(self): return RobotState(list(self.q),[-.30,.20,.10,0,0,0],self.width,'mock','mock',[False]*7,[False]*7,time.perf_counter_ns(),time.time_ns(),100.)
 
-_can_guard_lock = threading.Lock()
+_can_guard_lock = threading.RLock()
+_active_can_guards: dict[tuple[str, int], 'RealNeroBackend'] = {}
+_can_original_sends: dict[type, tuple[object, object]] = {}
+
+
+def _resolve_guard_backend(instance):
+    with _can_guard_lock:
+        guards = list(_active_can_guards.values())
+        if not guards:
+            return None
+        if instance is not None:
+            matched = [b for b in guards if b._owns_transport(instance)]
+            if len(matched) == 1:
+                return matched[0]
+        if len(guards) == 1:
+            return guards[0]
+        tid = threading.get_ident()
+        owners = [b for b in guards if b._tx_owner == tid]
+        if len(owners) == 1:
+            return owners[0]
+        return None
 
 class RealNeroBackend:
     """CAN output is denied except within validated, explicit write operations."""
@@ -40,6 +60,29 @@ class RealNeroBackend:
         if type(read_only) is not bool: raise ValueError('read_only must be a boolean')
         self.read_only=read_only; self._tx_owner=None; self._emergency_hold=False; self._prepared=False; self._trajectory_motion_started=False; self._allow_singularity=False; self._governor=None; self._last_state=None; self._operation_max_error=0.; self._singularity_warned=False
         self.cfg=cfg; self.tx_frames=0; self.blocked_tx_attempts=0; self.robot=None; self._patches=[]; self._seen={}; self._refreshed=set(); self._status_sequence=0
+        self._guard_key=None; self._resolved_channel=None
+    def _owns_transport(self, instance):
+        if instance is None or self._guard_key is None:
+            return False
+        iface = getattr(instance, '_interface', None)
+        ch = getattr(instance, '_channel', None)
+        if iface is not None and ch is not None:
+            try:
+                return (str(iface), int(ch)) == self._guard_key
+            except (TypeError, ValueError):
+                pass
+        for attr in ('_index', 'channel_info', 'channel'):
+            val = getattr(instance, attr, None)
+            if type(val) is int:
+                return (str(self.cfg.can_interface), val) == self._guard_key
+        if self.robot is not None:
+            for comm_attr in ('_comm', 'comm'):
+                comm = getattr(self.robot, comm_attr, None)
+                if comm is instance:
+                    return True
+                if comm is not None and (getattr(comm, 'send_bus', None) is instance or getattr(comm, 'recv_bus', None) is instance):
+                    return True
+        return False
     def _block(self,*args,**kwargs):
         self.blocked_tx_attempts+=1
         raise PermissionError('CAN transmit blocked in stage 1')
@@ -67,33 +110,49 @@ class RealNeroBackend:
     def _connect_once(self):
         from pyAgxArm import AgxArmFactory, create_agx_arm_config
         from pyAgxArm.protocols.can_protocol.comms.can_comm import CanCommImpl
-        from .usb_can import bootstrap_libusb, patch_gs_usb_shutdown
+        from .usb_can import bootstrap_libusb, patch_gs_usb_shutdown, resolve_gs_usb_channel
         bootstrap_libusb()
         patch_gs_usb_shutdown()
         from can.interfaces.gs_usb import GsUsbBus
         if self.robot is not None or self._patches:
             raise RuntimeError('backend already connected')
-        if not _can_guard_lock.acquire(blocking=False):
-            raise RuntimeError('another read-only CAN guard is active')
-        self._guard_owned = True
-        try:
+        if getattr(self.cfg, 'can_serial', None):
+            channel = int(resolve_gs_usb_channel(self.cfg.can_serial))
+        else:
+            channel = int(self.cfg.channel)
+        self._resolved_channel = channel
+        guard_key = (str(self.cfg.can_interface), channel)
+        with _can_guard_lock:
+            if guard_key in _active_can_guards:
+                raise RuntimeError(f'another CAN guard is active for {guard_key}')
+            _active_can_guards[guard_key] = self
+            self._guard_key = guard_key
             # Guard both entry points before SDK construction and retain the guards
-            # until the receive thread and adapter have completely shut down.
+            # until all active receive threads and adapters have completely shut down.
             for cls in (CanCommImpl, GsUsbBus):
-                original = cls.send
-                def deny(instance, *args, _self=self, _original=original, _cls=cls, **kwargs):
-                    if _self.read_only or _self._tx_owner != threading.get_ident():
-                        return _self._block(*args, **kwargs)
-                    if _self._governor is None or (_self._governor.latch.latched and not _self._emergency_hold):
-                        return _self._block(*args, **kwargs)
-                    result = _original(instance, *args, **kwargs)
-                    if _cls is GsUsbBus:
-                        _self.tx_frames += 1
-                    return result
-                cls.send = deny
-                self._patches.append((cls, original, deny))
+                if cls not in _can_original_sends:
+                    original = cls.send
+                    def deny(instance, *args, _original=original, _cls=cls, **kwargs):
+                        target = _resolve_guard_backend(instance)
+                        if target is None:
+                            with _can_guard_lock:
+                                for b in _active_can_guards.values():
+                                    b.blocked_tx_attempts += 1
+                            raise PermissionError('CAN transmit blocked in stage 1')
+                        if target.read_only or target._tx_owner != threading.get_ident():
+                            return target._block(*args, **kwargs)
+                        if target._governor is None or (target._governor.latch.latched and not target._emergency_hold):
+                            return target._block(*args, **kwargs)
+                        result = _original(instance, *args, **kwargs)
+                        if _cls is GsUsbBus:
+                            target.tx_frames += 1
+                        return result
+                    cls.send = deny
+                    _can_original_sends[cls] = (original, deny)
+                self._patches.append((cls, *_can_original_sends[cls]))
+        try:
             config = create_agx_arm_config(robot='nero', interface=self.cfg.can_interface,
-                                           channel=int(self.cfg.channel), bitrate=self.cfg.bitrate,
+                                           channel=channel, bitrate=self.cfg.bitrate,
                                            receive_own_messages=False, local_loopback=False)
             self.robot = AgxArmFactory.create_arm(config)
             self.effector = self.robot.init_effector(self.robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
@@ -151,12 +210,16 @@ class RealNeroBackend:
             self.robot.disconnect()
         self.robot=None
         self._prepared=False; self._seen.clear(); self._refreshed.clear(); self._status_sequence=0
-        for cls,old,deny in reversed(self._patches):
-            if cls.send is deny: cls.send=old
-        self._patches.clear()
-        if getattr(self, '_guard_owned', False):
-            self._guard_owned = False
-            _can_guard_lock.release()
+        with _can_guard_lock:
+            if self._guard_key is not None and _active_can_guards.get(self._guard_key) is self:
+                _active_can_guards.pop(self._guard_key, None)
+            self._guard_key = None
+            self._patches.clear()
+            if not _active_can_guards:
+                for cls, (old, deny) in reversed(list(_can_original_sends.items())):
+                    if cls.send is deny:
+                        cls.send = old
+                _can_original_sends.clear()
     def set_governor(self, governor):
         from .safety import SafetyGovernor
         if not isinstance(governor,SafetyGovernor): raise TypeError('SafetyGovernor required')
